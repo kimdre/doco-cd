@@ -233,3 +233,28 @@ services:
 
 When I now trigger a deployment, doco-cd will automatically decrypt the `secrets.enc.env` file using the provided age key 
 and deploy the container with the environment variables in it.
+
+!!! tip "Use the decrypted values as Compose secrets"
+    Add the encrypted dotenv file to `env_files` in the [deploy config](../Deploy-Settings.md).
+    A top-level secret can then read a value with the `environment` attribute:
+
+    ```yaml title=".doco-cd.yml"
+    name: myapp
+    env_files:
+      - secrets.enc.env
+    ```
+
+    ```yaml title="docker-compose.yml"
+    services:
+      app:
+        image: myapp:latest
+        secrets:
+          - db_password
+
+    secrets:
+      db_password:
+        environment: DB_PASSWORD
+    ```
+
+    This works for Docker (Standalone) and [Docker Swarm](Swarm-Mode.md#values-from-variables-and-inline-content) deployments.
+    A service-level `env_file` does not set variables for top-level secrets.
