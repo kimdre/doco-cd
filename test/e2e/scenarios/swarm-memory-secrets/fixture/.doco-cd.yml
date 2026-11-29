@@ -1,0 +1,4 @@
+name: e2e-swarm-memory-secrets
+working_dir: deploy
+swarm:
+  enabled: true
