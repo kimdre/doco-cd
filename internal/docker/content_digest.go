@@ -209,6 +209,99 @@ func contentObjectValue(project *types.Project, obj types.FileObjectConfig, pkiE
 	return value, true
 }
 
+// swarmObjectValues returns the values of the top-level secrets and configs with
+// an `environment` or `content` source, by object key.
+//
+// The Swarm loader does not support these sources. doco-cd creates these
+// objects from memory with the returned values. External and file-based
+// objects are not included.
+//
+// The error names the object and the variable only. It never contains a value.
+func swarmObjectValues(project *types.Project) (secrets, configs map[string][]byte, err error) {
+	if project == nil {
+		return nil, nil, nil
+	}
+
+	resolve := func(kind, key string, obj types.FileObjectConfig) ([]byte, bool, error) {
+		if obj.External || (obj.Content == "" && obj.Environment == "") {
+			return nil, false, nil
+		}
+
+		if obj.Content != "" {
+			return []byte(obj.Content), true, nil
+		}
+
+		value, found := project.Environment[obj.Environment]
+		if !found {
+			return nil, false, fmt.Errorf("%s %q uses environment variable %q, but the variable is not set", kind, key, obj.Environment)
+		}
+
+		return []byte(value), true, nil
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(project.Secrets)) {
+		value, ok, resolveErr := resolve(contentDigestKindSecret, key, types.FileObjectConfig(project.Secrets[key]))
+		if resolveErr != nil {
+			return nil, nil, resolveErr
+		}
+
+		if !ok {
+			continue
+		}
+
+		if secrets == nil {
+			secrets = make(map[string][]byte)
+		}
+
+		secrets[key] = value
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(project.Configs)) {
+		value, ok, resolveErr := resolve(contentDigestKindConfig, key, types.FileObjectConfig(project.Configs[key]))
+		if resolveErr != nil {
+			return nil, nil, resolveErr
+		}
+
+		if !ok {
+			continue
+		}
+
+		if configs == nil {
+			configs = make(map[string][]byte)
+		}
+
+		configs[key] = value
+	}
+
+	return secrets, configs, nil
+}
+
+// swarmContentDigest returns a digest of all values that Swarm creates from memory.
+// The Swarm project hash includes it, because the marshaled project does not contain
+// secret values or configs that use an environment variable.
+// It returns an empty string when the project has no such objects.
+func swarmContentDigest(project *types.Project) string {
+	entries := make([]string, 0, len(project.Secrets)+len(project.Configs))
+
+	for key, obj := range project.Secrets {
+		if value, ok := contentObjectValue(project, types.FileObjectConfig(obj), nil, nil); ok {
+			entries = append(entries, contentDigestEntry(contentDigestKindSecret, key, value))
+		}
+	}
+
+	for key, obj := range project.Configs {
+		if value, ok := contentObjectValue(project, types.FileObjectConfig(obj), nil, nil); ok {
+			entries = append(entries, contentDigestEntry(contentDigestKindConfig, key, value))
+		}
+	}
+
+	if len(entries) == 0 {
+		return ""
+	}
+
+	return contentDigest(entries)
+}
+
 // contentDigestEntry identifies the object and hashes its value.
 func contentDigestEntry(kind, name, value string) string {
 	sum := sha256.Sum256([]byte(value))

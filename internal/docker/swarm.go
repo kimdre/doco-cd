@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -292,6 +293,13 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 		defer cleanup()
 	}
 
+	// Secrets and configs with an environment or content source have no file.
+	// doco-cd keeps their values in memory and creates the Swarm objects from them.
+	secretValues, configValues, err := swarmObjectValues(project)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	opts := options.Deploy{
 		Composefiles:     composefiles,
 		Namespace:        deployConfig.Name,
@@ -300,6 +308,8 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 		Prune:            deployConfig.RemoveOrphans,
 		Detach:           false,
 		Environment:      project.Environment,
+		SecretValues:     secretValues,
+		ConfigValues:     configValues,
 		Timeout:          deployConfig.Timeout.Duration(),
 	}
 
@@ -308,11 +318,11 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 		return nil, nil, fmt.Errorf("failed to load compose file: %w", err)
 	}
 
-	if err = SetConfigHashPrefixes(cfg, opts.Namespace); err != nil {
+	if err = setConfigHashPrefixes(cfg, opts.Namespace, opts.ConfigValues); err != nil {
 		return nil, nil, fmt.Errorf("failed to set config hash prefixes: %w", err)
 	}
 
-	if err = SetSecretHashPrefixes(cfg, opts.Namespace); err != nil {
+	if err = setSecretHashPrefixes(cfg, opts.Namespace, opts.SecretValues); err != nil {
 		return nil, nil, fmt.Errorf("failed to set secret hash prefixes: %w", err)
 	}
 
@@ -506,20 +516,23 @@ func addSwarmSecretLabels(stack *composetypes.Config, deployConfig *deploy.Confi
 // SetConfigHashPrefixes generates hashes for the config definitions in the stack config
 // and adds them to the config names as suffixes to trigger a redeployment when they change (Only works in Docker Swarm mode).
 func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
-	for i, c := range stack.Configs {
+	return setConfigHashPrefixes(stack, namespace, nil)
+}
+
+// setConfigHashPrefixes works like SetConfigHashPrefixes. For a config with an
+// entry in values, it hashes the value instead of the file, and the default
+// name uses the config key.
+func setConfigHashPrefixes(stack *composetypes.Config, namespace string, values map[string][]byte) error {
+	for key, c := range stack.Configs {
 		if c.External.External {
 			// Skip external configs, they are not managed by the stack
 			continue
 		}
 
-		var content io.Reader
-
-		contentBytes, err := os.ReadFile(c.File)
+		content, baseName, err := hashPrefixSource(key, c.File, values, "config")
 		if err != nil {
-			return fmt.Errorf("failed to read config file %s: %w", c.File, err)
+			return err
 		}
-
-		content = strings.NewReader(string(contentBytes))
 
 		hash, err := generateShortHash(content)
 		if err != nil {
@@ -527,7 +540,7 @@ func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
 		}
 
 		if c.Name == "" {
-			c.Name = fmt.Sprintf("%s_%s", namespace, filepath.Base(c.File))
+			c.Name = fmt.Sprintf("%s_%s", namespace, baseName)
 		}
 
 		if err := validateSwarmBaseNameLength(c.Name, "config"); err != nil {
@@ -537,7 +550,7 @@ func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
 		oldName := c.Name
 		nameWithHash := fmt.Sprintf("%s_%s", c.Name, hash)
 		c.Name = nameWithHash
-		stack.Configs[i] = c
+		stack.Configs[key] = c
 
 		// Check for services that use this config and update their config references
 		for j, service := range stack.Services {
@@ -556,20 +569,23 @@ func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
 // SetSecretHashPrefixes generates hashes for the secret definitions in the stack config
 // and adds them to the secret names as suffixes to trigger a redeployment when they change (Only works in Docker Swarm mode).
 func SetSecretHashPrefixes(stack *composetypes.Config, namespace string) error {
-	for i, s := range stack.Secrets {
+	return setSecretHashPrefixes(stack, namespace, nil)
+}
+
+// setSecretHashPrefixes works like SetSecretHashPrefixes. For a secret with an
+// entry in values, it hashes the value instead of the file, and the default
+// name uses the secret key.
+func setSecretHashPrefixes(stack *composetypes.Config, namespace string, values map[string][]byte) error {
+	for key, s := range stack.Secrets {
 		if s.External.External {
 			// Skip external secrets, they are not managed by the stack
 			continue
 		}
 
-		var content io.Reader
-
-		contentBytes, err := os.ReadFile(s.File)
+		content, baseName, err := hashPrefixSource(key, s.File, values, "secret")
 		if err != nil {
-			return fmt.Errorf("failed to read secret file %s: %w", s.File, err)
+			return err
 		}
-
-		content = strings.NewReader(string(contentBytes))
 
 		hash, err := generateShortHash(content)
 		if err != nil {
@@ -577,7 +593,7 @@ func SetSecretHashPrefixes(stack *composetypes.Config, namespace string) error {
 		}
 
 		if s.Name == "" {
-			s.Name = fmt.Sprintf("%s_%s", namespace, filepath.Base(s.File))
+			s.Name = fmt.Sprintf("%s_%s", namespace, baseName)
 		}
 
 		if err := validateSwarmBaseNameLength(s.Name, "secret"); err != nil {
@@ -587,7 +603,7 @@ func SetSecretHashPrefixes(stack *composetypes.Config, namespace string) error {
 		oldName := s.Name
 		nameWithHash := fmt.Sprintf("%s_%s", s.Name, hash)
 		s.Name = nameWithHash
-		stack.Secrets[i] = s
+		stack.Secrets[key] = s
 
 		// Check for services that use this secret and update their secret references
 		for j, service := range stack.Services {
@@ -601,6 +617,22 @@ func SetSecretHashPrefixes(stack *composetypes.Config, namespace string) error {
 	}
 
 	return nil
+}
+
+// hashPrefixSource returns the data to hash and the default base name for a
+// Swarm secret or config. A value from the environment or content source wins
+// over the file. Its base name is the object key, because it has no file.
+func hashPrefixSource(key, file string, values map[string][]byte, kind string) (io.Reader, string, error) {
+	if value, ok := values[key]; ok {
+		return bytes.NewReader(value), key, nil
+	}
+
+	contentBytes, err := os.ReadFile(file)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read %s file %s: %w", kind, file, err)
+	}
+
+	return bytes.NewReader(contentBytes), filepath.Base(file), nil
 }
 
 // generateShortHash generates a short hash from the provided data reader.

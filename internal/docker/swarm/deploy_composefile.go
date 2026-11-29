@@ -61,19 +61,27 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		return err
 	}
 
-	secrets, err := convert.Secrets(namespace, config.Secrets)
+	fileSecrets, memorySecrets := splitMemorySecrets(namespace, config.Secrets, opts.SecretValues)
+
+	secrets, err := convert.Secrets(namespace, fileSecrets)
 	if err != nil {
 		return err
 	}
+
+	secrets = append(secrets, memorySecrets...)
 
 	if err = createSecrets(ctx, dockerCli, secrets); err != nil {
 		return err
 	}
 
-	configs, err := convert.Configs(namespace, config.Configs)
+	fileConfigs, memoryConfigs := splitMemoryConfigs(namespace, config.Configs, opts.ConfigValues)
+
+	configs, err := convert.Configs(namespace, fileConfigs)
 	if err != nil {
 		return err
 	}
+
+	configs = append(configs, memoryConfigs...)
 
 	if err = createConfigs(ctx, dockerCli, configs); err != nil {
 		return err
@@ -182,6 +190,92 @@ func validateExternalNetworks(ctx context.Context, apiClient client.NetworkAPICl
 	}
 
 	return nil
+}
+
+// splitMemorySecrets separates the secrets that doco-cd creates from memory values.
+// It returns the other secrets for convert.Secrets and the specs of the memory secrets.
+// Secrets with a driver stay with convert.Secrets, because the driver supplies the data.
+// The config keeps all secrets, so service references still resolve.
+func splitMemorySecrets(namespace convert.Namespace, secrets map[string]composetypes.SecretConfig, values map[string][]byte) (map[string]composetypes.SecretConfig, []swarmTypes.SecretSpec) {
+	if len(values) == 0 {
+		return secrets, nil
+	}
+
+	fileSecrets := make(map[string]composetypes.SecretConfig, len(secrets))
+
+	var specs []swarmTypes.SecretSpec
+
+	for _, key := range slices.Sorted(maps.Keys(secrets)) {
+		secret := secrets[key]
+
+		value, ok := values[key]
+		if !ok || secret.External.External || secret.Driver != "" {
+			fileSecrets[key] = secret
+			continue
+		}
+
+		spec := swarmTypes.SecretSpec{
+			Annotations: memoryObjectAnnotations(namespace, key, composetypes.FileObjectConfig(secret)),
+			Data:        slices.Clone(value),
+		}
+		if secret.TemplateDriver != "" {
+			spec.Templating = &swarmTypes.Driver{Name: secret.TemplateDriver}
+		}
+
+		specs = append(specs, spec)
+	}
+
+	return fileSecrets, specs
+}
+
+// splitMemoryConfigs separates the configs that doco-cd creates from memory values.
+// It returns the other configs for convert.Configs and the specs of the memory configs.
+// The config keeps all configs, so service references still resolve.
+func splitMemoryConfigs(namespace convert.Namespace, configs map[string]composetypes.ConfigObjConfig, values map[string][]byte) (map[string]composetypes.ConfigObjConfig, []swarmTypes.ConfigSpec) {
+	if len(values) == 0 {
+		return configs, nil
+	}
+
+	fileConfigs := make(map[string]composetypes.ConfigObjConfig, len(configs))
+
+	var specs []swarmTypes.ConfigSpec
+
+	for _, key := range slices.Sorted(maps.Keys(configs)) {
+		cfg := configs[key]
+
+		value, ok := values[key]
+		if !ok || cfg.External.External {
+			fileConfigs[key] = cfg
+			continue
+		}
+
+		spec := swarmTypes.ConfigSpec{
+			Annotations: memoryObjectAnnotations(namespace, key, composetypes.FileObjectConfig(cfg)),
+			Data:        slices.Clone(value),
+		}
+		if cfg.TemplateDriver != "" {
+			spec.Templating = &swarmTypes.Driver{Name: cfg.TemplateDriver}
+		}
+
+		specs = append(specs, spec)
+	}
+
+	return fileConfigs, specs
+}
+
+// memoryObjectAnnotations returns the same name and labels as convert.Secrets and
+// convert.Configs. The labels are a copy, so the compose config does not change.
+func memoryObjectAnnotations(namespace convert.Namespace, key string, obj composetypes.FileObjectConfig) swarmTypes.Annotations {
+	name := obj.Name
+	if name == "" {
+		name = namespace.Scope(key)
+	}
+
+	labels := make(map[string]string, len(obj.Labels)+1)
+	maps.Copy(labels, obj.Labels)
+	labels[convert.LabelNamespace] = namespace.Name()
+
+	return swarmTypes.Annotations{Name: name, Labels: labels}
 }
 
 func createSecrets(ctx context.Context, dockerCLI command.Cli, secrets []swarmTypes.SecretSpec) error {

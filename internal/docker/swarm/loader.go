@@ -43,6 +43,10 @@ func LoadComposefile(dockerCli command.Cli, opts options.Deploy, environment map
 	// Add additional env vars into the environment for variable interpolation
 	maps.Copy(configDetails.Environment, environment)
 
+	// The Swarm schema does not allow these sources. doco-cd creates the objects from memory.
+	strippedSecrets := stripMemoryObjectSources(configDetails.ConfigFiles, "secrets")
+	strippedConfigs := stripMemoryObjectSources(configDetails.ConfigFiles, "configs")
+
 	dicts := getDictsFrom(configDetails.ConfigFiles)
 
 	config, err := loader.Load(configDetails, optsFunc)
@@ -52,6 +56,14 @@ func LoadComposefile(dockerCli command.Cli, opts options.Deploy, environment map
 			return nil, fmt.Errorf("compose file contains unsupported options:\n\n%s", propertyWarnings(fpe.Properties))
 		}
 
+		return nil, err
+	}
+
+	if err = applyMemorySecrets(config, strippedSecrets, opts.SecretValues); err != nil {
+		return nil, err
+	}
+
+	if err = applyMemoryConfigs(config, strippedConfigs, opts.ConfigValues); err != nil {
 		return nil, err
 	}
 
@@ -89,6 +101,83 @@ func getDictsFrom(configFiles []types.ConfigFile) []map[string]any {
 	}
 
 	return dicts
+}
+
+// stripMemoryObjectSources removes the `environment` and `content` keys from the
+// top-level objects in a section ("secrets" or "configs") of the raw compose files.
+// The Swarm schema rejects these keys. It returns the keys of the changed objects.
+func stripMemoryObjectSources(configFiles []types.ConfigFile, section string) map[string]struct{} {
+	stripped := make(map[string]struct{})
+
+	for _, configFile := range configFiles {
+		objects, ok := configFile.Config[section].(map[string]any)
+		if !ok {
+			continue
+		}
+
+		for key, raw := range objects {
+			obj, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+
+			_, hasEnvironment := obj["environment"]
+			_, hasContent := obj["content"]
+
+			if !hasEnvironment && !hasContent {
+				continue
+			}
+
+			delete(obj, "environment")
+			delete(obj, "content")
+
+			stripped[key] = struct{}{}
+		}
+	}
+
+	return stripped
+}
+
+// applyMemorySecrets clears the file path of the stripped secrets. The loader sets
+// the working directory as path when the file is empty. The deployer creates these
+// secrets from values. Each stripped secret must have a value.
+func applyMemorySecrets(config *types.Config, stripped map[string]struct{}, values map[string][]byte) error {
+	for key := range stripped {
+		obj, ok := config.Secrets[key]
+		if !ok || obj.External.External {
+			continue
+		}
+
+		if _, ok = values[key]; !ok {
+			return fmt.Errorf("secret %q uses an environment or content source, but doco-cd has no value for it", key)
+		}
+
+		obj.File = ""
+		config.Secrets[key] = obj
+	}
+
+	return nil
+}
+
+// applyMemoryConfigs clears the file path of the stripped configs. The loader sets
+// the working directory as path when the file is empty. The deployer creates these
+// configs from values. Each stripped config must have a value.
+func applyMemoryConfigs(config *types.Config, stripped map[string]struct{}, values map[string][]byte) error {
+	for key := range stripped {
+		obj, ok := config.Configs[key]
+		if !ok || obj.External.External {
+			continue
+		}
+
+		if _, ok = values[key]; !ok {
+			return fmt.Errorf("config %q uses an environment or content source, but doco-cd has no value for it", key)
+		}
+
+		obj.File = ""
+		config.Configs[key] = obj
+	}
+
+	return nil
 }
 
 func propertyWarnings(properties map[string]string) string {
