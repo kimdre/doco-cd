@@ -9,6 +9,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,13 +33,17 @@ import (
 	"go.yaml.in/yaml/v4"
 
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/docker/jsonstream"
 	"github.com/kimdre/doco-cd/internal/restapi"
 )
 
 // repoDir is the doco-cd repo root, relative to this package (test/e2e).
 const repoDir = "../.."
 
-const e2eStopTimeout = time.Second
+const (
+	e2eStopTimeout = time.Second
+	daemonHTTPPort = "80/tcp"
+)
 
 // Harness owns one gitserver + one doco-cd container built from the working
 // tree, plus the host-side git repo the daemon polls. Every scenario gets
@@ -74,6 +80,8 @@ type Harness struct {
 	net      *testcontainers.DockerNetwork
 	gitSrv   testcontainers.Container
 	daemon   testcontainers.Container
+	// daemonEndpoint caches the API base URL of the current daemon container.
+	daemonEndpoint string
 
 	selfUpdate           bool
 	selfStack            string
@@ -110,7 +118,19 @@ var (
 
 	buildGitServerImageOnce = sync.OnceValues(buildGitServerImage)
 	buildDaemonImageOnce    = sync.OnceValues(buildDaemonImage)
+	buildPreloadArchiveOnce = sync.OnceValues(buildPreloadArchive)
+
+	// preloadArchivePath is the archive that buildPreloadArchive created.
+	// TestMain removes it. It is empty when no scenario built the archive.
+	preloadArchivePath atomic.Pointer[string]
 )
+
+// remotePreloadImages are the fixture images that scenarios deploy to the
+// remote Docker daemon. Each remote daemon starts with an empty image store.
+// The harness saves these images from the host daemon once and loads them into
+// each remote daemon, so parallel scenarios do not pull them from Docker Hub
+// and hit its rate limit.
+var remotePreloadImages = []string{"alpine:3.22", "alpine:3.21"}
 
 // NewHarness prepares a harness for the given scenario. Call Start to bring
 // up the gitserver + doco-cd containers.
@@ -397,6 +417,22 @@ func (h *Harness) Start() {
 	h.startDaemon(pollPath)
 }
 
+// SignalDaemon sends a signal such as "SIGHUP" to the running doco-cd container.
+func (h *Harness) SignalDaemon(signal string) {
+	h.t.Helper()
+
+	if h.daemon == nil {
+		h.t.Fatal("doco-cd daemon is not running")
+	}
+
+	daemonID := h.daemon.GetContainerID()
+	h.logf("sending %s to doco-cd container %s", signal, shortContainerID(daemonID))
+
+	if _, err := h.docker.ContainerKill(h.ctx, daemonID, client.ContainerKillOptions{Signal: signal}); err != nil {
+		h.t.Fatalf("send %s to doco-cd container: %v", signal, err)
+	}
+}
+
 // KillAndRestartDaemon forcibly removes the daemon container, then starts a
 // replacement with the same scenario data volume and poll configuration.
 func (h *Harness) KillAndRestartDaemon() {
@@ -478,7 +514,7 @@ func (h *Harness) startDaemon(pollConfigPath string) {
 
 	var exposedPorts []string
 	if h.apiKey != "" {
-		exposedPorts = []string{"80/tcp"}
+		exposedPorts = []string{daemonHTTPPort}
 	}
 
 	daemon, err := testcontainers.GenericContainer(h.ctx, testcontainers.GenericContainerRequest{
@@ -513,7 +549,43 @@ func (h *Harness) startDaemon(pollConfigPath string) {
 	}
 
 	h.daemon = daemon
+	h.daemonEndpoint = ""
 	h.logContainerStart("doco-cd", daemon)
+}
+
+// DaemonEndpoint returns the cached HTTP base URL of the doco-cd API.
+// The first lookup retries if Docker does not report the published port.
+func (h *Harness) DaemonEndpoint() string {
+	h.t.Helper()
+
+	if h.daemon == nil {
+		h.t.Fatal("doco-cd daemon is not running")
+	}
+
+	if h.daemonEndpoint != "" {
+		return h.daemonEndpoint
+	}
+
+	ctx, cancel := context.WithTimeout(h.t.Context(), 15*time.Second)
+	defer cancel()
+
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		endpoint, err := h.daemon.PortEndpoint(ctx, daemonHTTPPort, "http")
+		if err == nil {
+			h.daemonEndpoint = endpoint
+
+			return endpoint
+		}
+
+		select {
+		case <-ctx.Done():
+			h.t.Fatalf("get daemon API endpoint: %v (last error: %v)", ctx.Err(), err)
+		case <-ticker.C:
+		}
+	}
 }
 
 // daemonEnv returns the daemon container environment: the harness defaults
@@ -584,6 +656,8 @@ func (h *Harness) startRemoteDocker() {
 		h.t.Fatalf("ping remote Docker daemon: %v", err)
 	}
 
+	h.preloadRemoteImages(remoteDocker)
+
 	h.remoteDaemon = remote
 
 	h.remoteDocker = remoteDocker
@@ -621,6 +695,140 @@ func (h *Harness) writeDockerContextConfig() {
 func prewarmImages() {
 	go func() { _, _ = buildGitServerImageOnce() }()
 	go func() { _, _ = buildDaemonImageOnce() }()
+	go func() { _, _ = buildPreloadArchiveOnce() }()
+}
+
+// buildPreloadArchive saves remotePreloadImages from the host daemon into a
+// tar file once per test process. Scenarios load this file and do not read the
+// host images again, because parallel scenarios can prune them from the host.
+func buildPreloadArchive() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	dockerCli, err := client.New(client.FromEnv)
+	if err != nil {
+		return "", fmt.Errorf("create docker client: %w", err)
+	}
+
+	defer func() { _ = dockerCli.Close() }()
+
+	if err := pullMissingImages(ctx, dockerCli, remotePreloadImages); err != nil {
+		return "", err
+	}
+
+	archive, err := os.CreateTemp("", "doco-cd-e2e-preload-*.tar")
+	if err != nil {
+		return "", fmt.Errorf("create preload archive: %w", err)
+	}
+
+	path := archive.Name()
+	preloadArchivePath.Store(&path)
+
+	if err := saveImages(ctx, dockerCli, remotePreloadImages, archive); err != nil {
+		_ = archive.Close()
+		_ = os.Remove(path)
+
+		return "", err
+	}
+
+	if err := archive.Close(); err != nil {
+		_ = os.Remove(path)
+
+		return "", fmt.Errorf("close preload archive: %w", err)
+	}
+
+	return path, nil
+}
+
+// pullMissingImages pulls the refs that are not present on the daemon.
+func pullMissingImages(ctx context.Context, dockerCli *client.Client, refs []string) error {
+	for _, ref := range refs {
+		if _, err := dockerCli.ImageInspect(ctx, ref); err == nil {
+			continue
+		}
+
+		resp, err := dockerCli.ImagePull(ctx, ref, client.ImagePullOptions{})
+		if err != nil {
+			return fmt.Errorf("pull %s: %w", ref, err)
+		}
+
+		err = jsonstream.ErrorReader(ctx, resp)
+		_ = resp.Close()
+
+		if err != nil {
+			return fmt.Errorf("pull %s: %w", ref, err)
+		}
+	}
+
+	return nil
+}
+
+// saveImages writes an image save of refs to dst. The save has no platform
+// filter, so it keeps the image index. Swarm pins services to the index digest
+// and pulls the image again if the remote daemon does not have that digest.
+func saveImages(ctx context.Context, dockerCli *client.Client, refs []string, dst io.Writer) error {
+	saved, err := dockerCli.ImageSave(ctx, refs)
+	if err != nil {
+		return fmt.Errorf("save images: %w", err)
+	}
+
+	defer func() { _ = saved.Close() }()
+
+	if _, err := io.Copy(dst, saved); err != nil {
+		return fmt.Errorf("save images: %w", err)
+	}
+
+	return nil
+}
+
+// removePreloadArchive deletes the preload archive if the test process created
+// one.
+func removePreloadArchive() {
+	if path := preloadArchivePath.Load(); path != nil {
+		_ = os.Remove(*path)
+	}
+}
+
+// preloadRemoteImages loads the preload archive into the remote daemon. The
+// load is best effort: a failure only logs a warning, and the remote daemon
+// pulls the missing images on demand.
+func (h *Harness) preloadRemoteImages(remoteDocker *client.Client) {
+	h.t.Helper()
+
+	path, err := buildPreloadArchiveOnce()
+	if err != nil {
+		h.logf("warning: build image preload archive: %v", err)
+
+		return
+	}
+
+	if err := loadImageArchive(h.ctx, remoteDocker, path); err != nil {
+		h.logf("warning: preload images into remote Docker daemon: %v", err)
+	}
+}
+
+// loadImageArchive loads the image tar file at path into the daemon.
+func loadImageArchive(ctx context.Context, dockerCli *client.Client, path string) error {
+	// #nosec G304: path comes from buildPreloadArchive.
+	archive, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open preload archive: %w", err)
+	}
+
+	defer func() { _ = archive.Close() }()
+
+	loaded, err := dockerCli.ImageLoad(ctx, archive, client.ImageLoadWithQuiet(true))
+	if err != nil {
+		return fmt.Errorf("load images: %w", err)
+	}
+
+	defer func() { _ = loaded.Close() }()
+
+	if err := jsonstream.ErrorReader(ctx, loaded); err != nil {
+		return fmt.Errorf("load images: %w", err)
+	}
+
+	return nil
 }
 
 // buildGitServerImage builds the static gitserver image once for the test

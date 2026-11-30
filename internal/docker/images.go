@@ -40,8 +40,21 @@ const (
 	// TestRemoteDockerImage is the Docker-in-Docker image version used in e2e tests.
 	// Tracked by Renovate for automated updates .
 	// Needs to be outside of test/ directory because Renovate ignores test/ by default.
-	TestRemoteDockerImage = "docker:29-dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c"
+	TestRemoteDockerImage = "docker:29-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
+	// DefaultSwarmHelperImage is the image for Swarm helper jobs such as image-prune.
+	// The digest pins the image index for all supported platforms. Renovate updates it.
+	DefaultSwarmHelperImage = "docker:29-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25"
 )
+
+// resolveSwarmHelperImage returns the image for Swarm helper jobs.
+// An empty image selects DefaultSwarmHelperImage.
+func resolveSwarmHelperImage(image string) string {
+	if image = strings.TrimSpace(image); image != "" {
+		return image
+	}
+
+	return DefaultSwarmHelperImage
+}
 
 var (
 	registryManifestAccepts = strings.Join([]string{

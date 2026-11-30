@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -52,49 +53,33 @@ var (
 	ErrGlobalSwarmServiceNotScalable = errors.New("global-mode swarm service cannot be scaled")
 )
 
-// writeResolvedComposeFile marshals the already-resolved project (with any Git/OCI
-// includes merged in) to a temporary compose file and returns its path along with a
-// cleanup function that removes it.
-func writeResolvedComposeFile(project *types.Project) (string, func(), error) {
+func marshalResolvedSwarmCompose(project *types.Project, secrets, configs map[string][]byte) ([]byte, error) {
+	// The Swarm loader takes these definitions from the project. Omit their
+	// values from the YAML passed to the legacy parser.
+	resolved := *project
+	resolved.Secrets = maps.Clone(project.Secrets)
+	resolved.Configs = maps.Clone(project.Configs)
+
+	for key := range secrets {
+		delete(resolved.Secrets, key)
+	}
+
+	for key := range configs {
+		delete(resolved.Configs, key)
+	}
+
 	// MarshalYAML (rather than MarshalJSON) is required here: fields such as
 	// Command/Entrypoint can't use `omitempty` for JSON (compose-go needs to
 	// distinguish an explicitly empty value from an unset one across file
 	// merges), so unset commands would round-trip as a literal JSON `null`,
 	// which the Docker CLI's stack schema rejects. YAML marshaling honors
 	// each field's IsZero()/omitempty and simply omits unset fields instead.
-	content, err := project.MarshalYAML()
+	content, err := resolved.MarshalYAML()
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to marshal resolved compose project: %w", err)
+		return nil, fmt.Errorf("failed to marshal resolved compose project: %w", err)
 	}
 
-	content, err = normalizeComposeForSwarmSchema(content)
-	if err != nil {
-		return "", nil, err
-	}
-
-	file, err := os.CreateTemp("", "doco-cd-swarm-compose-*.yaml")
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to create resolved compose file: %w", err)
-	}
-
-	cleanup := func() {
-		_ = os.Remove(file.Name())
-	}
-
-	if _, err = file.Write(content); err != nil {
-		_ = file.Close()
-
-		cleanup()
-
-		return "", nil, fmt.Errorf("failed to write resolved compose file: %w", err)
-	}
-
-	if err = file.Close(); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("failed to close resolved compose file: %w", err)
-	}
-
-	return file.Name(), cleanup, nil
+	return normalizeComposeForSwarmSchema(content)
 }
 
 // normalizeComposeForSwarmSchema adapts a compose-go-marshaled project document so
@@ -267,6 +252,11 @@ func SwarmServiceReplicas(ctx context.Context, dockerCLI command.Cli, serviceNam
 func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	deployConfig *deploy.Config, externalWorkingDir string,
 ) (*composetypes.Config, *options.Deploy, error) {
+	secretValues, configValues, err := swarmObjectValues(project)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// The Docker CLI's own stack loader used below doesn't understand the
 	// Compose Specification's "include" directive, so a file that still
 	// contains a literal "include:" key would be rejected by that loader's
@@ -274,45 +264,36 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	// already-resolved project (with includes merged in) for the original
 	// files; the common, include-free case keeps using project.ComposeFiles
 	// directly and is unaffected by the resolved-project round trip.
-	composefiles := project.ComposeFiles
-
-	var cleanup func()
+	var resolved []byte
 
 	if composeFilesUseInclude(project.ComposeFiles) {
-		resolvedComposeFile, resolvedCleanup, err := writeResolvedComposeFile(project)
+		resolved, err = marshalResolvedSwarmCompose(project, secretValues, configValues)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to write resolved compose file: %w", err)
+			return nil, nil, fmt.Errorf("failed to prepare resolved compose file: %w", err)
 		}
-
-		composefiles = []string{resolvedComposeFile}
-		cleanup = resolvedCleanup
-	}
-
-	if cleanup != nil {
-		defer cleanup()
 	}
 
 	opts := options.Deploy{
-		Composefiles:     composefiles,
 		Namespace:        deployConfig.Name,
 		ResolveImage:     swarmInternal.ResolveImageAlways,
 		SendRegistryAuth: true,
 		Prune:            deployConfig.RemoveOrphans,
 		Detach:           false,
-		Environment:      project.Environment,
+		SecretValues:     secretValues,
+		ConfigValues:     configValues,
 		Timeout:          deployConfig.Timeout.Duration(),
 	}
 
-	cfg, err := swarmInternal.LoadComposefile(dockerCli, opts, deployConfig.Internal.Environment, externalWorkingDir)
+	cfg, err := swarmInternal.LoadComposefile(dockerCli, project, deployConfig.Internal.Environment, externalWorkingDir, resolved)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load compose file: %w", err)
 	}
 
-	if err = SetConfigHashPrefixes(cfg, opts.Namespace); err != nil {
+	if err = setConfigHashPrefixes(cfg, opts.Namespace, opts.ConfigValues); err != nil {
 		return nil, nil, fmt.Errorf("failed to set config hash prefixes: %w", err)
 	}
 
-	if err = SetSecretHashPrefixes(cfg, opts.Namespace); err != nil {
+	if err = setSecretHashPrefixes(cfg, opts.Namespace, opts.SecretValues); err != nil {
 		return nil, nil, fmt.Errorf("failed to set secret hash prefixes: %w", err)
 	}
 
@@ -506,20 +487,23 @@ func addSwarmSecretLabels(stack *composetypes.Config, deployConfig *deploy.Confi
 // SetConfigHashPrefixes generates hashes for the config definitions in the stack config
 // and adds them to the config names as suffixes to trigger a redeployment when they change (Only works in Docker Swarm mode).
 func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
-	for i, c := range stack.Configs {
+	return setConfigHashPrefixes(stack, namespace, nil)
+}
+
+// setConfigHashPrefixes works like SetConfigHashPrefixes. For a config with an
+// entry in values, it hashes the value instead of the file, and the default
+// name uses the config key.
+func setConfigHashPrefixes(stack *composetypes.Config, namespace string, values map[string][]byte) error {
+	for key, c := range stack.Configs {
 		if c.External.External {
 			// Skip external configs, they are not managed by the stack
 			continue
 		}
 
-		var content io.Reader
-
-		contentBytes, err := os.ReadFile(c.File)
+		content, baseName, err := hashPrefixSource(key, c.File, values, "config")
 		if err != nil {
-			return fmt.Errorf("failed to read config file %s: %w", c.File, err)
+			return err
 		}
-
-		content = strings.NewReader(string(contentBytes))
 
 		hash, err := generateShortHash(content)
 		if err != nil {
@@ -527,27 +511,16 @@ func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
 		}
 
 		if c.Name == "" {
-			c.Name = fmt.Sprintf("%s_%s", namespace, filepath.Base(c.File))
+			c.Name = fmt.Sprintf("%s_%s", namespace, baseName)
 		}
 
 		if err := validateSwarmBaseNameLength(c.Name, "config"); err != nil {
 			return err
 		}
 
-		oldName := c.Name
-		nameWithHash := fmt.Sprintf("%s_%s", c.Name, hash)
-		c.Name = nameWithHash
-		stack.Configs[i] = c
-
-		// Check for services that use this config and update their config references
-		for j, service := range stack.Services {
-			for k, cfg := range service.Configs {
-				if cfg.Source == oldName {
-					// Update the config reference in the service
-					stack.Services[j].Configs[k].Source = nameWithHash
-				}
-			}
-		}
+		// The converter looks up the config by key, then uses its hashed name.
+		c.Name = fmt.Sprintf("%s_%s", c.Name, hash)
+		stack.Configs[key] = c
 	}
 
 	return nil
@@ -556,20 +529,23 @@ func SetConfigHashPrefixes(stack *composetypes.Config, namespace string) error {
 // SetSecretHashPrefixes generates hashes for the secret definitions in the stack config
 // and adds them to the secret names as suffixes to trigger a redeployment when they change (Only works in Docker Swarm mode).
 func SetSecretHashPrefixes(stack *composetypes.Config, namespace string) error {
-	for i, s := range stack.Secrets {
+	return setSecretHashPrefixes(stack, namespace, nil)
+}
+
+// setSecretHashPrefixes works like SetSecretHashPrefixes. For a secret with an
+// entry in values, it hashes the value instead of the file, and the default
+// name uses the secret key.
+func setSecretHashPrefixes(stack *composetypes.Config, namespace string, values map[string][]byte) error {
+	for key, s := range stack.Secrets {
 		if s.External.External {
 			// Skip external secrets, they are not managed by the stack
 			continue
 		}
 
-		var content io.Reader
-
-		contentBytes, err := os.ReadFile(s.File)
+		content, baseName, err := hashPrefixSource(key, s.File, values, "secret")
 		if err != nil {
-			return fmt.Errorf("failed to read secret file %s: %w", s.File, err)
+			return err
 		}
-
-		content = strings.NewReader(string(contentBytes))
 
 		hash, err := generateShortHash(content)
 		if err != nil {
@@ -577,30 +553,34 @@ func SetSecretHashPrefixes(stack *composetypes.Config, namespace string) error {
 		}
 
 		if s.Name == "" {
-			s.Name = fmt.Sprintf("%s_%s", namespace, filepath.Base(s.File))
+			s.Name = fmt.Sprintf("%s_%s", namespace, baseName)
 		}
 
 		if err := validateSwarmBaseNameLength(s.Name, "secret"); err != nil {
 			return err
 		}
 
-		oldName := s.Name
-		nameWithHash := fmt.Sprintf("%s_%s", s.Name, hash)
-		s.Name = nameWithHash
-		stack.Secrets[i] = s
-
-		// Check for services that use this secret and update their secret references
-		for j, service := range stack.Services {
-			for k, secret := range service.Secrets {
-				if secret.Source == oldName {
-					// Update the secret reference in the service
-					stack.Services[j].Secrets[k].Source = nameWithHash
-				}
-			}
-		}
+		s.Name = fmt.Sprintf("%s_%s", s.Name, hash)
+		stack.Secrets[key] = s
 	}
 
 	return nil
+}
+
+// hashPrefixSource returns the data to hash and the default base name for a
+// Swarm secret or config. A value from the environment or content source wins
+// over the file. Its base name is the object key, because it has no file.
+func hashPrefixSource(key, file string, values map[string][]byte, kind string) (io.Reader, string, error) {
+	if value, ok := values[key]; ok {
+		return bytes.NewReader(value), key, nil
+	}
+
+	contentBytes, err := os.ReadFile(file)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read %s file %s: %w", kind, file, err)
+	}
+
+	return bytes.NewReader(contentBytes), filepath.Base(file), nil
 }
 
 // generateShortHash generates a short hash from the provided data reader.

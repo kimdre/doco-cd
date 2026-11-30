@@ -28,7 +28,7 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 
 	opts.Logger = req.stackLog
 	opts.ForceUpdateServices = staleArtifactServices(req.request.DetectedChanges)
-	opts.SelfService = swarmSelfService(deployConfig)
+	opts.SelfService = SwarmSelfService(deployConfig)
 
 	var handover *selfupdate.SwarmHandover
 
@@ -109,7 +109,7 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 		req.phase.Set("pruning images on swarm nodes")
 		req.stackLog.Info("prune images on swarm nodes")
 
-		if err = RunImagePruneJob(ctx, req.request.DockerCLI, req.stackLog); err != nil {
+		if err = RunImagePruneJob(ctx, req.request.DockerCLI, req.request.SwarmHelperImage, req.stackLog); err != nil {
 			return fmt.Errorf("failed to run image prune job: %w", err)
 		}
 	}
@@ -117,8 +117,9 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 	return nil
 }
 
-// swarmSelfService limits handovers to this instance's service on the local Swarm.
-func swarmSelfService(deployConfig *deploy.Config) string {
+// SwarmSelfService returns the full name of this instance's service if the
+// deployment targets its stack on the local Swarm.
+func SwarmSelfService(deployConfig *deploy.Config) string {
 	identity := SelfUpdateConfig().Identity
 	if !identity.Swarm || !IsSelfStack(deployConfig) {
 		return ""

@@ -1,0 +1,18 @@
+services:
+  app:
+    image: alpine:3.22
+    init: true
+    command: ["sleep", "600"]
+    secrets:
+      - db_password
+    configs:
+      - source: app_config
+        target: /app_config
+
+secrets:
+  db_password:
+    environment: DB_PASSWORD
+
+configs:
+  app_config:
+    content: "config-v1"
