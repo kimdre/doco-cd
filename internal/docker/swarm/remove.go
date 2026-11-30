@@ -33,28 +33,50 @@ func RunRemove(ctx context.Context, dockerCli command.Cli, opts options.Remove) 
 			return err
 		}
 
-		var secrets []swarm.Secret
+		var (
+			secrets       []swarm.Secret
+			sharedSecrets []sharedObject
+		)
+
 		if versions.GreaterThanOrEqualTo(apiClient.ClientVersion(), "1.25") {
 			secrets, err = getStackSecrets(ctx, apiClient, namespace)
 			if err != nil {
 				return err
 			}
-		}
 
-		var configs []swarm.Config
-		if versions.GreaterThanOrEqualTo(apiClient.ClientVersion(), "1.30") {
-			configs, err = getStackConfigs(ctx, apiClient, namespace)
+			sharedSecrets, err = listSharedObjects(ctx, secretStore(apiClient), namespace)
 			if err != nil {
 				return err
 			}
 		}
 
-		if len(services)+len(networks)+len(secrets)+len(configs) == 0 {
+		var (
+			configs       []swarm.Config
+			sharedConfigs []sharedObject
+		)
+
+		if versions.GreaterThanOrEqualTo(apiClient.ClientVersion(), "1.30") {
+			configs, err = getStackConfigs(ctx, apiClient, namespace)
+			if err != nil {
+				return err
+			}
+
+			sharedConfigs, err = listSharedObjects(ctx, configStore(apiClient), namespace)
+			if err != nil {
+				return err
+			}
+		}
+
+		if len(services)+len(networks)+len(secrets)+len(configs)+len(sharedSecrets)+len(sharedConfigs) == 0 {
 			_, _ = fmt.Fprintln(dockerCli.Err(), "Nothing found in stack:", namespace)
 			continue
 		}
 
 		hasError := removeServices(ctx, dockerCli, services, opts.Logger)
+		// Release shared objects after the services are gone. Swarm refuses to
+		// remove an object while a service uses it.
+		hasError = releaseSharedObjects(ctx, secretStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedSecrets) || hasError
+		hasError = releaseSharedObjects(ctx, configStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedConfigs) || hasError
 		hasError = removeSecrets(ctx, dockerCli, secrets) || hasError
 		hasError = removeConfigs(ctx, dockerCli, configs) || hasError
 		hasError = removeNetworks(ctx, dockerCli, networks) || hasError
