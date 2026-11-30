@@ -1,0 +1,25 @@
+services:
+  app:
+    image: alpine:3.22
+    init: true
+    command: ["sleep", "600"]
+    secrets:
+      - source: shared_value
+        target: shared_value
+    configs:
+      - source: shared_settings
+        target: /shared_settings
+
+secrets:
+  shared_value:
+    name: e2e-swarm-shared-objects_value
+    environment: SHARED_VALUE
+    labels:
+      cd.doco.swarm.shared: "true"
+
+configs:
+  shared_settings:
+    name: e2e-swarm-shared-objects_settings
+    content: "setting=${SHARED_VALUE}"
+    labels:
+      cd.doco.swarm.shared: "true"

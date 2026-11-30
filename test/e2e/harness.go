@@ -66,6 +66,9 @@ type Harness struct {
 	extraStacks  []string
 	env          map[string]string
 
+	// teardownHooks run after the scenario stacks are removed.
+	teardownHooks []func()
+
 	// preCommitHook runs after the fixture is copied into the worktree but
 	// before the initial commit, for scenarios that need to inject a value
 	// only known once the scenario network exists (e.g. PushOCIArtifact's
@@ -239,6 +242,15 @@ func (h *Harness) TrackVolume(name string) {
 func (h *Harness) TrackStack(name string) {
 	h.t.Helper()
 	h.extraStacks = append(h.extraStacks, name)
+}
+
+// OnTeardown registers a function that runs at teardown after the scenario
+// stacks are removed. Use it for resources that "docker stack rm" does not
+// remove. The function can run after the test has ended, so it must not use
+// the test log.
+func (h *Harness) OnTeardown(hook func()) {
+	h.t.Helper()
+	h.teardownHooks = append(h.teardownHooks, hook)
 }
 
 // SetEnv adds an environment variable to the test daemon, overriding the
@@ -1017,6 +1029,10 @@ func (h *Harness) teardownInternal() {
 		}
 
 		h.cleanupStacks()
+
+		for _, hook := range h.teardownHooks {
+			hook()
+		}
 
 		for _, volume := range h.volumes {
 			if _, err := h.docker.VolumeRemove(h.ctx, volume, client.VolumeRemoveOptions{Force: true}); err != nil {

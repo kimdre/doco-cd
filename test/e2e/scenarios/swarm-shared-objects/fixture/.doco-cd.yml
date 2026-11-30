@@ -1,0 +1,9 @@
+name: e2e-swarm-shared-objects-a
+working_dir: a
+swarm:
+  enabled: true
+---
+name: e2e-swarm-shared-objects-b
+working_dir: b
+swarm:
+  enabled: true
