@@ -103,7 +103,7 @@ or provision the object separately and reference it with `external: true` in eac
 
 ### Shared secrets and configs
 
-Several stacks can use the same secret or config when it has the label `cd.doco.swarm.shared: "true"`.
+Several stacks can use the same secret or config when it has the label `#!yaml cd.doco.swarm.shared: "true"`.
 A shared object must meet these conditions:
 
 - It uses an `environment` or `content` source. Objects from a `file` and `external` objects cannot be shared.
@@ -127,7 +127,7 @@ A shared object must meet these conditions:
 doco-cd names a shared object `<name>_<hash>`. The hash comes from the value, so stacks with the same value use the same object.
 Stacks with different values use different objects.
 
-doco-cd adds the label `cd.doco.swarm.owner.<stack>: "true"` to a shared object for each stack that uses it.
+doco-cd adds the label `#!yaml cd.doco.swarm.owner.<stack>: "true"` to a shared object for each stack that uses it.
 A shared object does not get the `com.docker.stack.namespace` label of a stack.
 The stack that creates the object sets its labels. Other stacks only add their owner label.
 
