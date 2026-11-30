@@ -2,6 +2,7 @@ package docker
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	agekey "filippo.io/age"
 	"github.com/compose-spec/compose-go/v2/cli"
+	"github.com/compose-spec/compose-go/v2/loader"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/getsops/sops/v3/age"
 	gogit "github.com/go-git/go-git/v5"
@@ -476,6 +478,28 @@ func TestLoadCompose_EncryptedExtendsFileLayouts(t *testing.T) {
 	}
 }
 
+// fakeResourceLoader loads a reference with prefix from the directory dir.
+type fakeResourceLoader struct {
+	prefix, dir string
+}
+
+func (l fakeResourceLoader) Accept(resource string) bool {
+	return strings.HasPrefix(resource, l.prefix)
+}
+
+func (l fakeResourceLoader) Load(_ context.Context, resource string) (string, error) {
+	name := strings.TrimPrefix(resource, l.prefix)
+	if name == "fail" {
+		return "", errors.New("load failed")
+	}
+
+	return filepath.Join(l.dir, name), nil
+}
+
+func (l fakeResourceLoader) Dir(resource string) string {
+	return filepath.Dir(filepath.Join(l.dir, strings.TrimPrefix(resource, l.prefix)))
+}
+
 func TestFindEncryptedExtendsFile(t *testing.T) {
 	t.Parallel()
 
@@ -502,12 +526,17 @@ func TestFindEncryptedExtendsFile(t *testing.T) {
 		"invalid.yaml":       "services: [\n",
 		"no-service.yaml":    "services:\n  app:\n    extends:\n      file: sub/encrypted.yaml\n",
 		"absolute.yaml":      fmt.Sprintf(extendsComposeFile, filepath.Join(dir, "sub", "encrypted.yaml")),
+		"remote-chain.yaml":  fmt.Sprintf(extendsComposeFile, "fake://sub/encrypted.yaml"),
+		"remote-fail.yaml":   fmt.Sprintf(extendsComposeFile, "fake://fail"),
+		"remote-nested.yaml": fmt.Sprintf(extendsComposeFile, "fake://sub/relative.yaml"),
+		"sub/relative.yaml":  fmt.Sprintf(extendsBaseFile, "encrypted.yaml"),
 	})
 
 	tests := []struct {
-		file    string
-		service string
-		want    string
+		file       string
+		service    string
+		want       string
+		wantRemote string
 	}{
 		{file: "plain.yaml", service: "base"},
 		{file: "cycle-a.yaml", service: "base"},
@@ -522,7 +551,12 @@ func TestFindEncryptedExtendsFile(t *testing.T) {
 		{file: "invalid.yaml", service: "base"},
 		{file: "no-service.yaml", service: "app"},
 		{file: "absolute.yaml", service: "app", want: "sub/encrypted.yaml"},
+		{file: "remote-chain.yaml", service: "app", want: "sub/encrypted.yaml", wantRemote: "fake://sub/encrypted.yaml"},
+		{file: "remote-fail.yaml", service: "app"},
+		{file: "remote-nested.yaml", service: "app", want: "sub/encrypted.yaml", wantRemote: "fake://sub/relative.yaml"},
 	}
+
+	loaders := []loader.ResourceLoader{fakeResourceLoader{prefix: "fake://", dir: dir}}
 
 	for _, tt := range tests {
 		t.Run(tt.file+"/"+tt.service, func(t *testing.T) {
@@ -533,8 +567,40 @@ func TestFindEncryptedExtendsFile(t *testing.T) {
 				want = filepath.Join(dir, tt.want)
 			}
 
-			if got := findEncryptedExtendsFile(filepath.Join(dir, tt.file), tt.service, map[string]bool{}); got != want {
-				t.Fatalf("findEncryptedExtendsFile() = %q, want %q", got, want)
+			walk := extendsWalk{ctx: t.Context(), loaders: loaders, visited: map[string]bool{}}
+
+			got, remote := walk.find(filepath.Join(dir, tt.file), "", tt.service)
+			if got != want || remote != tt.wantRemote {
+				t.Fatalf("find() = %q, %q, want %q, %q", got, remote, want, tt.wantRemote)
+			}
+		})
+	}
+}
+
+func TestExtendsWalkResolve(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	walk := extendsWalk{ctx: t.Context(), loaders: []loader.ResourceLoader{fakeResourceLoader{prefix: "fake://", dir: dir}}}
+
+	tests := []struct {
+		ref, dir, parentRemote string
+		want, wantRemote       string
+	}{
+		{ref: filepath.Join(dir, "a.yaml"), parentRemote: "fake://p.yaml", want: filepath.Join(dir, "a.yaml")},
+		{ref: "fake://a.yaml", want: filepath.Join(dir, "a.yaml"), wantRemote: "fake://a.yaml"},
+		{ref: "fake://fail", dir: dir},
+		{ref: "oci://example.com/compose:latest"},
+		{ref: "a.yaml", dir: dir, parentRemote: "fake://p.yaml", want: filepath.Join(dir, "a.yaml"), wantRemote: "fake://p.yaml"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.ref, func(t *testing.T) {
+			t.Parallel()
+
+			got, remote := walk.resolve(tt.ref, tt.dir, tt.parentRemote)
+			if got != tt.want || remote != tt.wantRemote {
+				t.Fatalf("resolve() = %q, %q, want %q, %q", got, remote, tt.want, tt.wantRemote)
 			}
 		})
 	}
@@ -560,17 +626,20 @@ func TestEncryptedFileReason(t *testing.T) {
 	tests := []struct {
 		name          string
 		file          string
+		remote        bool
 		wantEncrypted bool
 	}{
 		{name: "missing file", file: "missing.yaml"},
 		{name: "directory", file: "sub"},
 		{name: "plaintext file", file: "plain.yaml"},
 		{name: "encrypted file", file: "encrypted.yaml", wantEncrypted: true},
+		{name: "encrypted remote file", file: "encrypted.yaml", remote: true, wantEncrypted: true},
 	}
 
 	reasons := []string{
 		"no SOPS key is configured",
 		"it was not decrypted when doco-cd fetched the source",
+		"it was not decrypted when doco-cd loaded the remote reference",
 		"SOPS could not retrieve the data key",
 		"decryption failed",
 	}
@@ -579,7 +648,7 @@ func TestEncryptedFileReason(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			reason, encrypted := encryptedFileReason(filepath.Join(dir, tt.file))
+			reason, encrypted := encryptedFileReason(filepath.Join(dir, tt.file), tt.remote)
 			if encrypted != tt.wantEncrypted {
 				t.Fatalf("encryptedFileReason() encrypted = %t, want %t", encrypted, tt.wantEncrypted)
 			}
@@ -991,5 +1060,148 @@ func commitTestRepository(t *testing.T, dir string, files map[string]string) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+const remoteExtendsReference = "git://example.test/repo.git#main:base.yaml"
+
+// TestLoadCompose_EncryptedRemoteExtendsFile loads extends files from a Git repository that an
+// in-process Git server provides. Publish decrypts the remote files only when a SOPS key is configured.
+func TestLoadCompose_EncryptedRemoteExtendsFile(t *testing.T) {
+	child := os.Getenv(encryptedIncludeTestChild) == "1"
+	if !child {
+		t.Parallel()
+	}
+
+	fixture, err := os.ReadFile("testdata/encrypted-extends-base.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	typedFixture, err := os.ReadFile("testdata/encrypted-extends-typed.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		// remote are the files of the remote repository, local the files next to compose.yaml.
+		remote, local map[string]string
+		setupKey      func(t *testing.T)
+		// wantEncrypted is the encrypted file in the remote repository, or empty when the load succeeds.
+		wantEncrypted string
+		wantReference string
+		wantReason    string
+	}{
+		{
+			name:          "remote extends file without key",
+			remote:        map[string]string{"base.yaml": string(fixture)},
+			local:         map[string]string{"compose.yaml": fmt.Sprintf(extendsComposeFile, remoteExtendsReference)},
+			wantEncrypted: "base.yaml",
+			wantReference: remoteExtendsReference,
+			wantReason:    "no SOPS key is configured",
+		},
+		{
+			name:          "typed values in remote extends file without key",
+			remote:        map[string]string{"base.yaml": string(typedFixture)},
+			local:         map[string]string{"compose.yaml": fmt.Sprintf(extendsComposeFile, remoteExtendsReference)},
+			wantEncrypted: "base.yaml",
+			wantReference: remoteExtendsReference,
+			wantReason:    "no SOPS key is configured",
+		},
+		{
+			name:     "remote extends file decrypted by publish",
+			remote:   map[string]string{"base.yaml": string(fixture)},
+			local:    map[string]string{"compose.yaml": fmt.Sprintf(extendsComposeFile, remoteExtendsReference)},
+			setupKey: encryption.SetupAgeKeyEnvVar,
+		},
+		{
+			name:   "local extends file extends remote reference",
+			remote: map[string]string{"base.yaml": string(fixture)},
+			local: map[string]string{
+				"compose.yaml": fmt.Sprintf(extendsComposeFile, "middle.yaml"),
+				"middle.yaml":  "services:\n  base:\n    extends:\n      file: " + remoteExtendsReference + "\n      service: base\n",
+			},
+			wantEncrypted: "base.yaml",
+			wantReference: remoteExtendsReference,
+			wantReason:    "no SOPS key is configured",
+		},
+		{
+			name: "remote extends file extends file in same repository",
+			remote: map[string]string{
+				"middle.yaml":     "services:\n  base:\n    extends:\n      file: sub/base.yaml\n      service: base\n",
+				"sub/base.yaml":   string(fixture),
+				"sub/unused.yaml": "services: {}\n",
+			},
+			local: map[string]string{
+				"compose.yaml": fmt.Sprintf(extendsComposeFile, "git://example.test/repo.git#main:middle.yaml"),
+			},
+			wantEncrypted: "sub/base.yaml",
+			wantReference: "git://example.test/repo.git#main:middle.yaml",
+			wantReason:    "no SOPS key is configured",
+		},
+		{
+			// Publish does not decrypt files in excluded directories.
+			name:   "remote extends file in excluded directory",
+			remote: map[string]string{".github/base.yaml": string(fixture)},
+			local: map[string]string{
+				"compose.yaml": fmt.Sprintf(extendsComposeFile, "git://example.test/repo.git#main:.github/base.yaml"),
+			},
+			setupKey:      encryption.SetupAgeKeyEnvVar,
+			wantEncrypted: ".github/base.yaml",
+			wantReference: "git://example.test/repo.git#main:.github/base.yaml",
+			wantReason:    "it was not decrypted when doco-cd loaded the remote reference",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if !child {
+				runEncryptedIncludeTest(t)
+
+				return
+			}
+
+			if tt.setupKey != nil {
+				tt.setupKey(t)
+			}
+
+			restoreTransport := installLocalGitTransport(t, createGitRepoWithCompose(t, tt.remote))
+			defer restoreTransport()
+
+			dir := t.TempDir()
+			writeTestFiles(t, dir, tt.local)
+
+			project, err := LoadCompose(t.Context(), nil, dir, dir, "encrypted-remote-extends",
+				[]string{filepath.Join(dir, "compose.yaml")}, nil, nil, map[string]string{}, ComposeLoadOptions{})
+
+			if tt.wantEncrypted == "" {
+				if err != nil {
+					t.Fatalf("LoadCompose() error = %v", err)
+				}
+
+				if image := project.Services["app"].Image; image != "alpine" {
+					t.Fatalf("service app image = %q, want %q", image, "alpine")
+				}
+
+				return
+			}
+
+			if !errors.Is(err, ErrComposeFileEncrypted) {
+				t.Fatalf("LoadCompose() error = %v, want ErrComposeFileEncrypted", err)
+			}
+
+			msg := err.Error()
+			for _, want := range []string{
+				filepath.Join(filepath.Dir(dir), gitIncludeCacheDirectory),
+				string(filepath.Separator) + filepath.FromSlash(tt.wantEncrypted) + ": " + tt.wantReason,
+				"extends of service app",
+				"loaded from remote reference " + tt.wantReference,
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("LoadCompose() error = %q, want it to contain %q", msg, want)
+				}
+			}
+		})
 	}
 }

@@ -34,7 +34,7 @@ func explainEncryptedComposeFile(err error) error {
 		return err
 	}
 
-	reason, encrypted := encryptedFileReason(file)
+	reason, encrypted := encryptedFileReason(file, false)
 	if !encrypted {
 		return err
 	}
@@ -43,7 +43,8 @@ func explainEncryptedComposeFile(err error) error {
 }
 
 // encryptedFileReason reports whether the regular file is still SOPS-encrypted, and why it was not decrypted.
-func encryptedFileReason(file string) (string, bool) {
+// remote means that a remote resource loader loaded file into its cache.
+func encryptedFileReason(file string, remote bool) (string, bool) {
 	if !filesystem.IsFile(file) {
 		return "", false
 	}
@@ -66,6 +67,9 @@ func encryptedFileReason(file string) (string, bool) {
 	_, decryptErr := encryption.DecryptContent(content, format)
 
 	switch {
+	case decryptErr == nil && remote:
+		return "it was not decrypted when doco-cd loaded the remote reference; " +
+			"doco-cd decrypts the files of a Git reference when it fetches the repository, and does not decrypt the files of an OCI reference", true
 	case decryptErr == nil:
 		ignored := filesystem.IgnoreDirs.ToSlice()
 		slices.Sort(ignored)
@@ -103,7 +107,7 @@ func composeValidationFile(err error) string {
 }
 
 // checkEncryptedExtendsFiles returns an error when a service of project contains SOPS-encrypted values
-// and a local file reached through `extends: file:` is still SOPS-encrypted.
+// and a file reached through `extends: file:` is still SOPS-encrypted.
 //
 // compose-go reads only the services section of an extends file and does not validate it,
 // so an encrypted extends file loads without an error and its encrypted values become the service configuration.
@@ -136,7 +140,7 @@ func explainEncryptedLoadError(ctx context.Context, options *cli.ProjectOptions,
 	return explained
 }
 
-// findEncryptedExtendsInProject loads the project without extends and follows each local extends entry.
+// findEncryptedExtendsInProject loads the project without extends and follows each extends entry.
 // It returns ErrComposeFileEncrypted for the first SOPS-encrypted file. cause is the load error to wrap, or nil.
 func findEncryptedExtendsInProject(ctx context.Context, options *cli.ProjectOptions, cause error) error {
 	// Load the project again without applying extends, so that each service keeps its
@@ -157,50 +161,96 @@ func findEncryptedExtendsInProject(ctx context.Context, options *cli.ProjectOpti
 		return fmt.Errorf("failed to load compose project to check extends files: %w", err)
 	}
 
-	visited := map[string]bool{}
+	walk := extendsWalk{ctx: ctx, loaders: options.ResourceLoaders, visited: map[string]bool{}}
 
 	for _, name := range slices.Sorted(maps.Keys(unextended.Services)) {
 		extends := unextended.Services[name].Extends
-		if extends == nil || extends.File == "" || !filepath.IsAbs(extends.File) {
+		if extends == nil || extends.File == "" {
 			continue
 		}
 
-		file := findEncryptedExtendsFile(extends.File, extends.Service, visited)
+		// compose-go resolves a local extends path to an absolute path, and keeps a remote reference unchanged.
+		file, remote := walk.resolve(extends.File, "", "")
+
+		file, remote = walk.find(file, remote, extends.Service)
 		if file == "" {
 			continue
 		}
 
-		reason, _ := encryptedFileReason(file)
+		reason, _ := encryptedFileReason(file, remote != "")
 
-		if cause != nil {
-			return fmt.Errorf("%w: %s: %s (reached through extends of service %s, original error: %w)",
-				ErrComposeFileEncrypted, file, reason, name, cause)
+		source := "reached through extends of service " + name
+		if remote != "" {
+			source += ", loaded from remote reference " + redactResourceForLog(remote)
 		}
 
-		return fmt.Errorf("%w: %s: %s (reached through extends of service %s)", ErrComposeFileEncrypted, file, reason, name)
+		if cause != nil {
+			return fmt.Errorf("%w: %s: %s (%s, original error: %w)", ErrComposeFileEncrypted, file, reason, source, cause)
+		}
+
+		return fmt.Errorf("%w: %s: %s (%s)", ErrComposeFileEncrypted, file, reason, source)
 	}
 
 	return nil
 }
 
-// findEncryptedExtendsFile returns file if it is still SOPS-encrypted. Otherwise, it follows the extends
-// entry of service in file. compose-go resolves a relative `extends: file:` path relative to the directory of file.
-// The visited keys are file and service, separated by a NUL byte.
-func findEncryptedExtendsFile(file, service string, visited map[string]bool) string {
-	key := file + "\x00" + service
-	if visited[key] || !filesystem.IsFile(file) {
-		return ""
+// extendsWalk follows `extends: file:` references the same way compose-go loads them.
+type extendsWalk struct {
+	ctx context.Context
+	// loaders are the remote resource loaders of the project options.
+	loaders []loader.ResourceLoader
+	// visited keys are file and service, separated by a NUL byte.
+	visited map[string]bool
+}
+
+// resolve returns the local path of the extends file reference ref, and the remote reference that loaded it.
+// Like compose-go, it tries the remote resource loaders first and resolves a relative path relative to dir.
+// parentRemote is the remote reference that loaded the file in dir, or empty.
+// resolve returns an empty path when no loader accepts a relative reference and dir is empty, or when a loader fails.
+func (w *extendsWalk) resolve(ref, dir, parentRemote string) (string, string) {
+	if filepath.IsAbs(ref) {
+		return ref, ""
 	}
 
-	visited[key] = true
+	for _, l := range w.loaders {
+		if !l.Accept(ref) {
+			continue
+		}
+
+		// The first load of the project loaded the same reference. For a Git reference, Load fetches the ref again
+		// and reuses the published artifact. The check runs only after doco-cd found SOPS-encrypted values.
+		local, err := l.Load(w.ctx, ref)
+		if err != nil {
+			return "", ""
+		}
+
+		return local, ref
+	}
+
+	if dir == "" {
+		return "", ""
+	}
+
+	return filepath.Join(dir, ref), parentRemote
+}
+
+// find returns file and remote if file is still SOPS-encrypted. Otherwise, it follows the extends entry of service in file.
+// remote is the remote reference that loaded file, or empty. find returns empty strings when no file is encrypted.
+func (w *extendsWalk) find(file, remote, service string) (string, string) {
+	key := file + "\x00" + service
+	if file == "" || w.visited[key] || !filesystem.IsFile(file) {
+		return "", ""
+	}
+
+	w.visited[key] = true
 
 	content, err := os.ReadFile(file) // #nosec G304: path is a regular file named by an extends entry.
 	if err != nil {
-		return ""
+		return "", ""
 	}
 
 	if _, encrypted := encryption.DetectFormat(content, file); encrypted {
-		return file
+		return file, remote
 	}
 
 	var model struct {
@@ -210,29 +260,26 @@ func findEncryptedExtendsFile(file, service string, visited map[string]bool) str
 	}
 
 	if err = yaml.Unmarshal(content, &model); err != nil {
-		return ""
+		return "", ""
 	}
 
 	switch extends := model.Services[service].Extends.(type) {
 	case string:
-		return findEncryptedExtendsFile(file, extends, visited)
+		return w.find(file, remote, extends)
 	case map[string]any:
 		next, ok := extends["service"].(string)
 		if !ok || next == "" {
-			return ""
+			return "", ""
 		}
 
-		nextFile := file
+		nextFile, nextRemote := file, remote
 
 		if f, ok := extends["file"].(string); ok && f != "" {
-			nextFile = f
-			if !filepath.IsAbs(nextFile) {
-				nextFile = filepath.Join(filepath.Dir(file), nextFile)
-			}
+			nextFile, nextRemote = w.resolve(f, filepath.Dir(file), remote)
 		}
 
-		return findEncryptedExtendsFile(nextFile, next, visited)
+		return w.find(nextFile, nextRemote, next)
 	default:
-		return ""
+		return "", ""
 	}
 }

@@ -40,13 +40,17 @@ If an included Compose file fails validation because it is still SOPS-encrypted,
 - `decryption failed`: decryption failed for another reason, for example a failed integrity (MAC) check.
 - `it was not decrypted when doco-cd fetched the source`: doco-cd can decrypt the file now.
   Check whether it is outside the source tree, matches `.gitignore`, or is in an excluded directory.
+- `it was not decrypted when doco-cd loaded the remote reference`: doco-cd can decrypt the file now,
+  but the file came from a remote `extends: file:` reference and is still encrypted in the cache.
 
 The diagnostic does not change the file or continue the deployment.
 
 Compose does not validate a file reached through `extends: file:`, and it reads only the `services` section of that file.
 A still-encrypted extends file loads without an error and gives the service its encrypted values, for example `image: ENC[AES256_GCM,...]`.
-If the loaded services contain SOPS-encrypted values, doco-cd follows the local `extends: file:` chain of each service,
+If the loaded services contain SOPS-encrypted values, doco-cd follows the `extends: file:` chain of each service,
 and fails the deployment with the same diagnostic for the first file that is still SOPS-encrypted.
+The chain includes files from remote Git and OCI references. The diagnostic names the cached file and the remote reference that loaded it.
+doco-cd decrypts the files of a remote Git reference when it fetches the repository, and does not decrypt the files of a remote OCI reference.
 Compose cannot load fields such as `deploy.replicas`, `tty`, or `ports` when their values are encrypted strings, so the project fails to load before this check.
 In that case, doco-cd reports the same diagnostic and appends the original Compose error.
 
