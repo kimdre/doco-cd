@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
+	"time"
 
 	"github.com/docker/cli/cli/command"
 	"github.com/moby/moby/api/types/network"
@@ -168,28 +170,19 @@ func removeConfigs(ctx context.Context, dockerCLI command.Cli, configs []swarm.C
 	return hasError
 }
 
-var numberedStates = map[swarm.TaskState]int64{
-	swarm.TaskStateNew:       1,
-	swarm.TaskStateAllocated: 2,
-	swarm.TaskStatePending:   3,
-	swarm.TaskStateAssigned:  4,
-	swarm.TaskStateAccepted:  5,
-	swarm.TaskStatePreparing: 6,
-	swarm.TaskStateReady:     7,
-	swarm.TaskStateStarting:  8,
-	swarm.TaskStateRunning:   9,
-	swarm.TaskStateComplete:  10,
-	swarm.TaskStateShutdown:  11,
-	swarm.TaskStateFailed:    12,
-	swarm.TaskStateRejected:  13,
-}
-
 func terminalState(state swarm.TaskState) bool {
-	return numberedStates[state] > numberedStates[swarm.TaskStateRunning]
+	switch state {
+	case swarm.TaskStateComplete, swarm.TaskStateShutdown, swarm.TaskStateFailed,
+		swarm.TaskStateRejected, swarm.TaskStateRemove, swarm.TaskStateOrphaned:
+		return true
+	default:
+		return false
+	}
 }
 
 func waitOnTasks(ctx context.Context, apiClient client.APIClient, namespace string) error {
-	terminalStatesReached := 0
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
 
 	for {
 		tasks, err := getStackTasks(ctx, apiClient, namespace)
@@ -197,17 +190,14 @@ func waitOnTasks(ctx context.Context, apiClient client.APIClient, namespace stri
 			return fmt.Errorf("failed to get tasks: %w", err)
 		}
 
-		for _, task := range tasks {
-			if terminalState(task.Status.State) {
-				terminalStatesReached++
-				break
-			}
+		if !slices.ContainsFunc(tasks, func(task swarm.Task) bool { return !terminalState(task.Status.State) }) {
+			return nil
 		}
 
-		if terminalStatesReached == len(tasks) {
-			break
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
 		}
 	}
-
-	return nil
 }
