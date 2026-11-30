@@ -227,6 +227,10 @@ func swarmObjectValues(project *types.Project) (secrets, configs map[string][]by
 			return nil, false, nil
 		}
 
+		if obj.Driver != "" {
+			return nil, false, fmt.Errorf("%s %q cannot use a driver with an environment or content source", kind, key)
+		}
+
 		if obj.Content != "" {
 			return []byte(obj.Content), true, nil
 		}

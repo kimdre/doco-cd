@@ -53,49 +53,33 @@ var (
 	ErrGlobalSwarmServiceNotScalable = errors.New("global-mode swarm service cannot be scaled")
 )
 
-// writeResolvedComposeFile marshals the already-resolved project (with any Git/OCI
-// includes merged in) to a temporary compose file and returns its path along with a
-// cleanup function that removes it.
-func writeResolvedComposeFile(project *types.Project) (string, func(), error) {
+func marshalResolvedSwarmCompose(project *types.Project, secrets, configs map[string][]byte) ([]byte, error) {
+	// The Swarm loader takes these definitions from the project. Omit their
+	// values from the YAML passed to the legacy parser.
+	resolved := *project
+	resolved.Secrets = maps.Clone(project.Secrets)
+	resolved.Configs = maps.Clone(project.Configs)
+
+	for key := range secrets {
+		delete(resolved.Secrets, key)
+	}
+
+	for key := range configs {
+		delete(resolved.Configs, key)
+	}
+
 	// MarshalYAML (rather than MarshalJSON) is required here: fields such as
 	// Command/Entrypoint can't use `omitempty` for JSON (compose-go needs to
 	// distinguish an explicitly empty value from an unset one across file
 	// merges), so unset commands would round-trip as a literal JSON `null`,
 	// which the Docker CLI's stack schema rejects. YAML marshaling honors
 	// each field's IsZero()/omitempty and simply omits unset fields instead.
-	content, err := project.MarshalYAML()
+	content, err := resolved.MarshalYAML()
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to marshal resolved compose project: %w", err)
+		return nil, fmt.Errorf("failed to marshal resolved compose project: %w", err)
 	}
 
-	content, err = normalizeComposeForSwarmSchema(content)
-	if err != nil {
-		return "", nil, err
-	}
-
-	file, err := os.CreateTemp("", "doco-cd-swarm-compose-*.yaml")
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to create resolved compose file: %w", err)
-	}
-
-	cleanup := func() {
-		_ = os.Remove(file.Name())
-	}
-
-	if _, err = file.Write(content); err != nil {
-		_ = file.Close()
-
-		cleanup()
-
-		return "", nil, fmt.Errorf("failed to write resolved compose file: %w", err)
-	}
-
-	if err = file.Close(); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("failed to close resolved compose file: %w", err)
-	}
-
-	return file.Name(), cleanup, nil
+	return normalizeComposeForSwarmSchema(content)
 }
 
 // normalizeComposeForSwarmSchema adapts a compose-go-marshaled project document so
@@ -268,6 +252,11 @@ func SwarmServiceReplicas(ctx context.Context, dockerCLI command.Cli, serviceNam
 func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	deployConfig *deploy.Config, externalWorkingDir string,
 ) (*composetypes.Config, *options.Deploy, error) {
+	secretValues, configValues, err := swarmObjectValues(project)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// The Docker CLI's own stack loader used below doesn't understand the
 	// Compose Specification's "include" directive, so a file that still
 	// contains a literal "include:" key would be rejected by that loader's
@@ -275,45 +264,27 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	// already-resolved project (with includes merged in) for the original
 	// files; the common, include-free case keeps using project.ComposeFiles
 	// directly and is unaffected by the resolved-project round trip.
-	composefiles := project.ComposeFiles
-
-	var cleanup func()
+	var resolved []byte
 
 	if composeFilesUseInclude(project.ComposeFiles) {
-		resolvedComposeFile, resolvedCleanup, err := writeResolvedComposeFile(project)
+		resolved, err = marshalResolvedSwarmCompose(project, secretValues, configValues)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to write resolved compose file: %w", err)
+			return nil, nil, fmt.Errorf("failed to prepare resolved compose file: %w", err)
 		}
-
-		composefiles = []string{resolvedComposeFile}
-		cleanup = resolvedCleanup
-	}
-
-	if cleanup != nil {
-		defer cleanup()
-	}
-
-	// Secrets and configs with an environment or content source have no file.
-	// doco-cd keeps their values in memory and creates the Swarm objects from them.
-	secretValues, configValues, err := swarmObjectValues(project)
-	if err != nil {
-		return nil, nil, err
 	}
 
 	opts := options.Deploy{
-		Composefiles:     composefiles,
 		Namespace:        deployConfig.Name,
 		ResolveImage:     swarmInternal.ResolveImageAlways,
 		SendRegistryAuth: true,
 		Prune:            deployConfig.RemoveOrphans,
 		Detach:           false,
-		Environment:      project.Environment,
 		SecretValues:     secretValues,
 		ConfigValues:     configValues,
 		Timeout:          deployConfig.Timeout.Duration(),
 	}
 
-	cfg, err := swarmInternal.LoadComposefile(dockerCli, opts, deployConfig.Internal.Environment, externalWorkingDir)
+	cfg, err := swarmInternal.LoadComposefile(dockerCli, project, deployConfig.Internal.Environment, externalWorkingDir, resolved)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load compose file: %w", err)
 	}
@@ -547,20 +518,9 @@ func setConfigHashPrefixes(stack *composetypes.Config, namespace string, values 
 			return err
 		}
 
-		oldName := c.Name
-		nameWithHash := fmt.Sprintf("%s_%s", c.Name, hash)
-		c.Name = nameWithHash
+		// The converter looks up the config by key, then uses its hashed name.
+		c.Name = fmt.Sprintf("%s_%s", c.Name, hash)
 		stack.Configs[key] = c
-
-		// Check for services that use this config and update their config references
-		for j, service := range stack.Services {
-			for k, cfg := range service.Configs {
-				if cfg.Source == oldName {
-					// Update the config reference in the service
-					stack.Services[j].Configs[k].Source = nameWithHash
-				}
-			}
-		}
 	}
 
 	return nil
@@ -600,20 +560,8 @@ func setSecretHashPrefixes(stack *composetypes.Config, namespace string, values 
 			return err
 		}
 
-		oldName := s.Name
-		nameWithHash := fmt.Sprintf("%s_%s", s.Name, hash)
-		s.Name = nameWithHash
+		s.Name = fmt.Sprintf("%s_%s", s.Name, hash)
 		stack.Secrets[key] = s
-
-		// Check for services that use this secret and update their secret references
-		for j, service := range stack.Services {
-			for k, secret := range service.Secrets {
-				if secret.Source == oldName {
-					// Update the secret reference in the service
-					stack.Services[j].Secrets[k].Source = nameWithHash
-				}
-			}
-		}
 	}
 
 	return nil

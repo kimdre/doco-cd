@@ -194,7 +194,6 @@ func validateExternalNetworks(ctx context.Context, apiClient client.NetworkAPICl
 
 // splitMemorySecrets separates the secrets that doco-cd creates from memory values.
 // It returns the other secrets for convert.Secrets and the specs of the memory secrets.
-// Secrets with a driver stay with convert.Secrets, because the driver supplies the data.
 // The config keeps all secrets, so service references still resolve.
 func splitMemorySecrets(namespace convert.Namespace, secrets map[string]composetypes.SecretConfig, values map[string][]byte) (map[string]composetypes.SecretConfig, []swarmTypes.SecretSpec) {
 	if len(values) == 0 {
@@ -209,7 +208,7 @@ func splitMemorySecrets(namespace convert.Namespace, secrets map[string]composet
 		secret := secrets[key]
 
 		value, ok := values[key]
-		if !ok || secret.External.External || secret.Driver != "" {
+		if !ok || secret.External.External {
 			fileSecrets[key] = secret
 			continue
 		}
@@ -263,19 +262,39 @@ func splitMemoryConfigs(namespace convert.Namespace, configs map[string]composet
 	return fileConfigs, specs
 }
 
-// memoryObjectAnnotations returns the same name and labels as convert.Secrets and
-// convert.Configs. The labels are a copy, so the compose config does not change.
+// memoryObjectLabel marks secrets and configs that doco-cd creates from an
+// environment or content source. checkMemoryObjectOwner uses it.
+const memoryObjectLabel = "cd.doco.swarm.memory_object"
+
+// memoryObjectAnnotations returns the name and labels for a memory object.
+// The stack namespace label lets prune and stack removal find the object.
 func memoryObjectAnnotations(namespace convert.Namespace, key string, obj composetypes.FileObjectConfig) swarmTypes.Annotations {
 	name := obj.Name
 	if name == "" {
 		name = namespace.Scope(key)
 	}
 
-	labels := make(map[string]string, len(obj.Labels)+1)
+	labels := make(map[string]string, len(obj.Labels)+2)
 	maps.Copy(labels, obj.Labels)
 	labels[convert.LabelNamespace] = namespace.Name()
+	labels[memoryObjectLabel] = "true"
 
 	return swarmTypes.Annotations{Name: name, Labels: labels}
+}
+
+// checkMemoryObjectOwner prevents an update from transferring ownership.
+// Check both specs so a file-based definition cannot take over a memory object.
+func checkMemoryObjectOwner(kind string, desired, current swarmTypes.Annotations) error {
+	if desired.Labels[memoryObjectLabel] != "true" && current.Labels[memoryObjectLabel] != "true" {
+		return nil
+	}
+
+	stack := desired.Labels[convert.LabelNamespace]
+	if stack != "" && current.Labels[convert.LabelNamespace] == stack {
+		return nil
+	}
+
+	return fmt.Errorf("%s %q already exists and is not owned by stack %q; choose a different name", kind, desired.Name, stack)
 }
 
 func createSecrets(ctx context.Context, dockerCLI command.Cli, secrets []swarmTypes.SecretSpec) error {
@@ -285,6 +304,10 @@ func createSecrets(ctx context.Context, dockerCLI command.Cli, secrets []swarmTy
 		result, err := apiClient.SecretInspect(ctx, secretSpec.Name, client.SecretInspectOptions{})
 		switch {
 		case err == nil:
+			if err = checkMemoryObjectOwner("secret", secretSpec.Annotations, result.Secret.Spec.Annotations); err != nil {
+				return err
+			}
+
 			// secret already exists, then we update that
 			if _, err := apiClient.SecretUpdate(ctx, result.Secret.ID, client.SecretUpdateOptions{
 				Version: result.Secret.Version,
@@ -313,6 +336,10 @@ func createConfigs(ctx context.Context, dockerCLI command.Cli, configs []swarmTy
 		result, err := apiClient.ConfigInspect(ctx, configSpec.Name, client.ConfigInspectOptions{})
 		switch {
 		case err == nil:
+			if err = checkMemoryObjectOwner("config", configSpec.Annotations, result.Config.Spec.Annotations); err != nil {
+				return err
+			}
+
 			// config already exists, then we update that
 			if _, err := apiClient.ConfigUpdate(ctx, result.Config.ID, client.ConfigUpdateOptions{
 				Version: result.Config.Version,

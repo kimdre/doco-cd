@@ -54,7 +54,12 @@ SOPS-[encrypted](Encryption.md) dotenv files are decrypted before use.
 doco-cd sends the value to the Swarm API from memory. It does not write a secret or config file for it.
 
 Without an explicit `name`, the Swarm object is named `<stack>_<key>_<hash>`, where `<key>` is the key in the top-level `secrets` or `configs` section.
+With an explicit `name`, the Swarm object is named `<name>_<hash>`.
 When the value changes, the hash changes. doco-cd then creates a new object, updates the services that use it and prunes old revisions as described above.
+
+These objects are managed by one stack. Use a unique `name` for each stack, or let doco-cd name the object.
+A deployment fails if it would take over an object already owned by another stack.
+To share one object across stacks, provision it separately and reference it with `external: true` in each stack.
 
 !!! example "Swarm secret from a SOPS-encrypted dotenv file"
     Encrypt the dotenv file with SOPS:
@@ -91,6 +96,7 @@ When the value changes, the hash changes. doco-cd then creates a new object, upd
 
 !!! note
     - If a variable that a secret or config uses is not set, the deployment fails. The error names the variable but not a value.
+    - `driver` cannot be combined with `environment` or `content`.
     - The hash in the name is a shortened SHA-256 hash of the value. Everyone who can list secrets or configs in the Swarm can read it.
       Use secret values that are hard to guess, because a short or common value can be found from its hash.
 

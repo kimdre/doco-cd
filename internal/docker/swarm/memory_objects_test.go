@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
+	compose "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/compose/convert"
 	composetypes "github.com/docker/cli/cli/compose/types"
 	"github.com/docker/cli/cli/streams"
+	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
-
-	"github.com/kimdre/doco-cd/internal/docker/options"
 )
 
 type loaderTestCLI struct {
@@ -32,71 +32,6 @@ func newLoaderTestCLI(stderr io.Writer) command.Cli {
 		in:  streams.NewIn(io.NopCloser(strings.NewReader(""))),
 		err: streams.NewOut(stderr),
 	}
-}
-
-func TestStripMemoryObjectSources(t *testing.T) {
-	t.Parallel()
-
-	configFiles := []composetypes.ConfigFile{
-		{Config: map[string]any{
-			"secrets": map[string]any{
-				"from_env":     map[string]any{"environment": "DB_PASSWORD", "name": "db"},
-				"from_file":    map[string]any{"file": "./secret.txt"},
-				"from_content": map[string]any{"content": "inline"},
-				"invalid":      "not-a-map",
-			},
-		}},
-		{Config: map[string]any{"services": map[string]any{}}},
-	}
-
-	stripped := stripMemoryObjectSources(configFiles, "secrets")
-
-	assert.DeepEqual(t, stripped, map[string]struct{}{"from_env": {}, "from_content": {}})
-
-	secrets := configFiles[0].Config["secrets"].(map[string]any)
-	assert.DeepEqual(t, secrets["from_env"], map[string]any{"name": "db"})
-	assert.DeepEqual(t, secrets["from_content"], map[string]any{})
-	assert.DeepEqual(t, secrets["from_file"], map[string]any{"file": "./secret.txt"})
-	assert.Check(t, is.Len(stripMemoryObjectSources(configFiles, "configs"), 0))
-}
-
-func TestApplyMemorySecrets(t *testing.T) {
-	t.Parallel()
-
-	config := &composetypes.Config{Secrets: map[string]composetypes.SecretConfig{
-		"memory":   {File: "/work"},
-		"external": {External: composetypes.External{External: true}},
-		"file":     {File: "/work/secret.txt"},
-	}}
-
-	stripped := map[string]struct{}{"memory": {}, "external": {}, "missing": {}}
-
-	err := applyMemorySecrets(config, stripped, map[string][]byte{"memory": []byte("value")})
-	assert.NilError(t, err)
-	assert.Check(t, is.Equal(config.Secrets["memory"].File, ""))
-	assert.Check(t, is.Equal(config.Secrets["file"].File, "/work/secret.txt"))
-
-	err = applyMemorySecrets(config, stripped, nil)
-	assert.ErrorContains(t, err, `secret "memory" uses an environment or content source`)
-}
-
-func TestApplyMemoryConfigs(t *testing.T) {
-	t.Parallel()
-
-	config := &composetypes.Config{Configs: map[string]composetypes.ConfigObjConfig{
-		"memory": {File: "/work"},
-		"file":   {File: "/work/app.conf"},
-	}}
-
-	stripped := map[string]struct{}{"memory": {}}
-
-	err := applyMemoryConfigs(config, stripped, map[string][]byte{"memory": []byte("value")})
-	assert.NilError(t, err)
-	assert.Check(t, is.Equal(config.Configs["memory"].File, ""))
-	assert.Check(t, is.Equal(config.Configs["file"].File, "/work/app.conf"))
-
-	err = applyMemoryConfigs(config, stripped, map[string][]byte{})
-	assert.ErrorContains(t, err, `config "memory" uses an environment or content source`)
 }
 
 func TestSplitMemorySecrets(t *testing.T) {
@@ -117,7 +52,6 @@ func TestSplitMemorySecrets(t *testing.T) {
 		"scoped":   value,
 		"named":    []byte("other"),
 		"external": []byte("ignored"),
-		"driver":   []byte("ignored"),
 	}
 
 	fileSecrets, specs := splitMemorySecrets(namespace, secrets, values)
@@ -133,7 +67,7 @@ func TestSplitMemorySecrets(t *testing.T) {
 	assert.Check(t, specs[0].Templating == nil)
 
 	assert.Check(t, is.Equal(specs[1].Name, "stack_scoped"))
-	assert.DeepEqual(t, specs[1].Labels, map[string]string{"team": "ops", convert.LabelNamespace: "stack"})
+	assert.DeepEqual(t, specs[1].Labels, map[string]string{"team": "ops", convert.LabelNamespace: "stack", memoryObjectLabel: "true"})
 	assert.Assert(t, specs[1].Templating != nil)
 	assert.Check(t, is.Equal(specs[1].Templating.Name, "golang"))
 
@@ -179,7 +113,7 @@ func TestSplitMemoryConfigs(t *testing.T) {
 	assert.Assert(t, is.Len(specs, 1))
 	assert.Check(t, is.Equal(specs[0].Name, "stack_memory"))
 	assert.Check(t, is.Equal(string(specs[0].Data), "key=value"))
-	assert.DeepEqual(t, specs[0].Labels, map[string]string{convert.LabelNamespace: "stack"})
+	assert.DeepEqual(t, specs[0].Labels, map[string]string{convert.LabelNamespace: "stack", memoryObjectLabel: "true"})
 	assert.Assert(t, specs[0].Templating != nil)
 	assert.Check(t, is.Equal(specs[0].Templating.Name, "golang"))
 }
@@ -208,26 +142,58 @@ configs:
 	err := os.WriteFile(composeFile, []byte(content), 0o600)
 	assert.NilError(t, err)
 
-	opts := options.Deploy{
-		Composefiles: []string{composeFile},
-		Namespace:    "stack",
-		SecretValues: map[string][]byte{"db_password": []byte("s3cret")},
-		ConfigValues: map[string][]byte{"app_config": []byte("key=value\n")},
+	project := &compose.Project{
+		ComposeFiles: []string{composeFile},
+		Secrets:      compose.Secrets{"db_password": {Environment: "DB_PASSWORD", Name: "named_secret"}},
+		Configs:      compose.Configs{"app_config": {Content: "key=value\n"}},
 	}
 
 	var stderr bytes.Buffer
 
-	config, err := LoadComposefile(newLoaderTestCLI(&stderr), opts, nil, dir)
+	config, err := LoadComposefile(newLoaderTestCLI(&stderr), project, nil, dir, nil)
 	assert.NilError(t, err)
 
 	assert.Check(t, is.Equal(config.Secrets["db_password"].File, ""))
+	assert.Check(t, is.Equal(config.Secrets["db_password"].Name, "named_secret"))
 	assert.Check(t, is.Equal(config.Configs["app_config"].File, ""))
 	assert.Check(t, is.Len(config.Services, 1))
 	assert.Check(t, is.Len(config.Services[0].Secrets, 1))
 	assert.Check(t, is.Len(config.Services[0].Configs, 1))
+}
 
-	opts.SecretValues = nil
+func TestCheckMemoryObjectOwner(t *testing.T) {
+	t.Parallel()
 
-	_, err = LoadComposefile(newLoaderTestCLI(&stderr), opts, nil, dir)
-	assert.ErrorContains(t, err, `secret "db_password" uses an environment or content source`)
+	memorySpec := func(stack string) swarmTypes.Annotations {
+		return memoryObjectAnnotations(convert.NewNamespace(stack), "settings", composetypes.FileObjectConfig{Name: "settings_00000000"})
+	}
+	fileSpec := func(stack string) swarmTypes.Annotations {
+		return swarmTypes.Annotations{Name: "settings_00000000", Labels: map[string]string{convert.LabelNamespace: stack}}
+	}
+
+	for _, tt := range []struct {
+		name    string
+		desired swarmTypes.Annotations
+		current swarmTypes.Annotations
+		reject  bool
+	}{
+		{name: "same stack", desired: memorySpec("a"), current: memorySpec("a")},
+		{name: "other memory owner", desired: memorySpec("b"), current: memorySpec("a"), reject: true},
+		{name: "other file owner", desired: memorySpec("b"), current: fileSpec("a"), reject: true},
+		{name: "unmanaged object", desired: memorySpec("b"), current: swarmTypes.Annotations{}, reject: true},
+		{name: "file cannot take over memory", desired: fileSpec("b"), current: memorySpec("a"), reject: true},
+		{name: "file to memory in same stack", desired: memorySpec("a"), current: fileSpec("a")},
+		{name: "file only unchanged", desired: fileSpec("b"), current: fileSpec("a")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := checkMemoryObjectOwner("secret", tt.desired, tt.current)
+			if tt.reject {
+				assert.ErrorContains(t, err, "is not owned by stack")
+			} else {
+				assert.NilError(t, err)
+			}
+		})
+	}
 }

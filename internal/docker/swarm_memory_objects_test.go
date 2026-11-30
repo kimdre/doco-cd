@@ -1,11 +1,16 @@
 package docker
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/cli/cli/command"
 	composetypes "github.com/docker/cli/cli/compose/types"
+
+	"github.com/kimdre/doco-cd/internal/config/deploy"
 )
 
 func TestSwarmObjectValues(t *testing.T) {
@@ -80,6 +85,19 @@ func TestSwarmObjectValues_EmptyEnvironmentValue(t *testing.T) {
 	value, ok := configs["app_config"]
 	if !ok || len(value) != 0 {
 		t.Fatalf("expected an empty value for a set but empty variable, got %q (present=%t)", value, ok)
+	}
+}
+
+func TestSwarmObjectValues_RejectsDriverWithEnvironment(t *testing.T) {
+	t.Parallel()
+
+	project := &types.Project{
+		Secrets: types.Secrets{"db_password": {Environment: "DB_PASSWORD", Driver: "vault"}},
+	}
+
+	_, _, err := swarmObjectValues(project)
+	if err == nil || !strings.Contains(err.Error(), `secret "db_password" cannot use a driver with an environment or content source`) {
+		t.Fatalf("expected a conflicting source error, got %v", err)
 	}
 }
 
@@ -161,17 +179,17 @@ func memoryObjectStack() *composetypes.Config {
 	return &composetypes.Config{
 		Secrets: map[string]composetypes.SecretConfig{
 			"db_password": {},
-			"named":       {Name: "custom_secret"},
+			"named":       {Name: "named"},
 		},
 		Configs: map[string]composetypes.ConfigObjConfig{
-			"app_config": {},
+			"app_config": {Name: "app_config"},
 		},
 		Services: []composetypes.ServiceConfig{
 			{
 				Name: "api",
 				Secrets: []composetypes.ServiceSecretConfig{
 					{Source: "db_password"},
-					{Source: "custom_secret"},
+					{Source: "named"},
 				},
 				Configs: []composetypes.ServiceConfigObjConfig{
 					{Source: "app_config"},
@@ -209,7 +227,7 @@ func TestSetHashPrefixes_MemoryValues(t *testing.T) {
 
 	for key, prefix := range map[string]string{
 		"db_password": "ns_db_password_",
-		"named":       "custom_secret_",
+		"named":       "named_",
 	} {
 		got := first.Secrets[key].Name
 		if !strings.HasPrefix(got, prefix) || len(got) != len(prefix)+8 {
@@ -217,13 +235,16 @@ func TestSetHashPrefixes_MemoryValues(t *testing.T) {
 		}
 	}
 
-	if got := first.Configs["app_config"].Name; !strings.HasPrefix(got, "ns_app_config_") || len(got) != len("ns_app_config_")+8 {
-		t.Fatalf("expected config name ns_app_config_<hash8>, got %q", got)
+	if got := first.Configs["app_config"].Name; !strings.HasPrefix(got, "app_config_") || len(got) != len("app_config_")+8 {
+		t.Fatalf("expected config name app_config_<hash8>, got %q", got)
 	}
 
-	// An explicit name is the service reference. It gets the same hash suffix.
-	if got, want := first.Services[0].Secrets[1].Source, first.Secrets["named"].Name; got != want {
-		t.Fatalf("expected service reference %q, got %q", want, got)
+	if got := first.Services[0].Secrets[1].Source; got != "named" {
+		t.Fatalf("secret reference must keep the Compose key, got %q", got)
+	}
+
+	if got := first.Services[0].Configs[0].Source; got != "app_config" {
+		t.Fatalf("config reference must keep the Compose key, got %q", got)
 	}
 
 	same := load(t, "secret-1", "debug: false")
@@ -255,6 +276,173 @@ func TestSetHashPrefixes_FileObjectsStillReadFile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed to read secret file") {
 		t.Fatalf("expected a file read error for a file-based secret, got %v", err)
 	}
+}
+
+func TestLoadSwarmStack_MemorySourceOverrides(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSwarmFixture(t, dir, "compose.yaml", `services:
+  app:
+    image: alpine:3.22
+    secrets: [password]
+    configs: [settings]
+secrets:
+  password:
+    environment: NOT_NEEDED
+configs:
+  settings:
+    content: replaced
+`)
+	writeSwarmFixture(t, dir, "override.yaml", `secrets:
+  password: !override
+    file: ./password.txt
+configs:
+  settings: !override
+    file: ./settings.txt
+`)
+	writeSwarmFixture(t, dir, "password.txt", "test-password")
+	writeSwarmFixture(t, dir, "settings.txt", "test-settings")
+
+	cli, project := loadSwarmFixture(t, dir, nil, "compose.yaml", "override.yaml")
+
+	stack, opts, err := LoadSwarmStack(cli, project, &deploy.Config{Name: "test"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(opts.SecretValues) != 0 || len(opts.ConfigValues) != 0 {
+		t.Fatal("file overrides must not resolve memory values")
+	}
+
+	if got, want := stack.Secrets["password"].File, filepath.Join(dir, "password.txt"); got != want {
+		t.Fatalf("secret file = %q, want %q", got, want)
+	}
+
+	if got, want := stack.Configs["settings"].File, filepath.Join(dir, "settings.txt"); got != want {
+		t.Fatalf("config file = %q, want %q", got, want)
+	}
+}
+
+func TestLoadSwarmStack_MemorySourceExternalOverride(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSwarmFixture(t, dir, "compose.yaml", `services:
+  app:
+    image: alpine:3.22
+    secrets: [password, token]
+secrets:
+  password:
+    environment: NOT_NEEDED
+  token:
+    environment: NOT_NEEDED
+`)
+	writeSwarmFixture(t, dir, "override.yaml", `secrets:
+  password: !override
+    external: true
+  token: !override
+    external: true
+    name: shared_token
+`)
+
+	cli, project := loadSwarmFixture(t, dir, nil, "compose.yaml", "override.yaml")
+
+	stack, opts, err := LoadSwarmStack(cli, project, &deploy.Config{Name: "test"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(opts.SecretValues) != 0 {
+		t.Fatal("external overrides must not resolve memory values")
+	}
+
+	// External objects keep their name without a hash suffix.
+	for key, want := range map[string]string{"password": "password", "token": "shared_token"} {
+		secret := stack.Secrets[key]
+		if !secret.External.External || secret.Name != want {
+			t.Fatalf("secret %q = %+v, want external with name %q", key, secret, want)
+		}
+	}
+}
+
+func TestLoadSwarmStack_IncludedMemoryObjects(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeSwarmFixture(t, dir, "compose.yaml", "include: [included.yaml]\n")
+	writeSwarmFixture(t, dir, "included.yaml", `services:
+  app:
+    image: alpine:3.22
+    secrets: [password]
+    configs: [settings]
+secrets:
+  password:
+    name: password
+    environment: TEST_VALUE
+configs:
+  settings:
+    name: settings
+    content: "value=${TEST_VALUE}"
+`)
+
+	const testValue = "synthetic-include-value"
+
+	cli, project := loadSwarmFixture(t, dir, map[string]string{"TEST_VALUE": testValue}, "compose.yaml")
+
+	stack, opts, err := LoadSwarmStack(cli, project, &deploy.Config{Name: "test"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(opts.SecretValues["password"]); got != testValue {
+		t.Fatalf("secret value = %q, want %q", got, testValue)
+	}
+
+	if got, want := string(opts.ConfigValues["settings"]), "value="+testValue; got != want {
+		t.Fatalf("config value = %q, want %q", got, want)
+	}
+
+	if !strings.HasPrefix(stack.Secrets["password"].Name, "password_") || !strings.HasPrefix(stack.Configs["settings"].Name, "settings_") {
+		t.Fatal("included objects must keep their explicit names with a hash suffix")
+	}
+
+	if svc := stack.Services[0]; svc.Secrets[0].Source != "password" || svc.Configs[0].Source != "settings" {
+		t.Fatal("service references must keep their Compose keys")
+	}
+
+	resolved, err := marshalResolvedSwarmCompose(project, opts.SecretValues, opts.ConfigValues)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(resolved), testValue) {
+		t.Fatal("resolved YAML must not contain memory object values")
+	}
+}
+
+func writeSwarmFixture(t *testing.T, dir, name, content string) {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func loadSwarmFixture(t *testing.T, dir string, env map[string]string, files ...string) (command.Cli, *types.Project) {
+	t.Helper()
+
+	cli, err := command.NewDockerCli()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	project, err := LoadCompose(t.Context(), cli, dir, dir, "test", files, nil, nil, env, ComposeLoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cli, project
 }
 
 func TestDeploymentProjectHash_SwarmMemoryObjectValues(t *testing.T) {

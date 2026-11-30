@@ -11,14 +11,12 @@ import (
 
 // Deploy holds docker stack deploy options.
 type Deploy struct {
-	Composefiles     []string
 	Namespace        string
 	ResolveImage     string
 	SendRegistryAuth bool
 	Prune            bool
 	Detach           bool
 	Quiet            bool
-	Environment      map[string]string
 	// SecretValues holds the values of secrets with an `environment` or `content`
 	// source, by secret key. doco-cd creates these secrets from memory.
 	// Never log these values.
