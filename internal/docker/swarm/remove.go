@@ -73,10 +73,12 @@ func RunRemove(ctx context.Context, dockerCli command.Cli, opts options.Remove) 
 		}
 
 		hasError := removeServices(ctx, dockerCli, services, opts.Logger)
-		// Release shared objects after the services are gone. Swarm refuses to
-		// remove an object while a service uses it.
-		hasError = releaseSharedObjects(ctx, secretStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedSecrets) || hasError
-		hasError = releaseSharedObjects(ctx, configStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedConfigs) || hasError
+		// Keep the owner labels if a service could not be removed.
+		if !hasError {
+			hasError = releaseSharedObjects(ctx, secretStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedSecrets)
+			hasError = releaseSharedObjects(ctx, configStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedConfigs) || hasError
+		}
+
 		hasError = removeSecrets(ctx, dockerCli, secrets) || hasError
 		hasError = removeConfigs(ctx, dockerCli, configs) || hasError
 		hasError = removeNetworks(ctx, dockerCli, networks) || hasError

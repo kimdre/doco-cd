@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"maps"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/docker/cli/cli/compose/convert"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -25,6 +27,24 @@ const (
 	// sharedObjectAttempts limits the retries after a concurrent change of a shared object.
 	sharedObjectAttempts = 5
 )
+
+// Swarm does not check the object version on delete. Serialize claims and
+// releases for the same object name within this doco-cd instance.
+var (
+	sharedObjectLockSeed = maphash.MakeSeed()
+	sharedObjectLocks    = func() [64]*semaphore.Weighted {
+		var locks [64]*semaphore.Weighted
+		for i := range locks {
+			locks[i] = semaphore.NewWeighted(1)
+		}
+
+		return locks
+	}()
+)
+
+func sharedObjectLock(kind, name string) *semaphore.Weighted {
+	return sharedObjectLocks[maphash.String(sharedObjectLockSeed, kind+"\x00"+name)%uint64(len(sharedObjectLocks))]
+}
 
 // SharedObjectEnabled reports whether labels mark a secret or config as shared.
 // It returns an error for a label value that is not a boolean.
@@ -241,6 +261,12 @@ func claimSharedLabels(kind string, desired, current swarmTypes.Annotations, sta
 // Several stacks can deploy at the same time. A version-checked label update
 // and a retry after a conflict make sure that no owner label gets lost.
 func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Writer, desired swarmTypes.Annotations, stack string, create func(context.Context) error) error {
+	lock := sharedObjectLock(store.kind, desired.Name)
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer lock.Release(1)
+
 	for range sharedObjectAttempts {
 		current, err := store.inspect(ctx, desired.Name)
 
@@ -308,13 +334,25 @@ func sharedObjectChanged(ctx context.Context, store sharedObjectStore, obj share
 // The last user removes the object. Swarm refuses to remove an object while a
 // service uses it, and the error is returned to the caller.
 //
-// A small race exists: another stack can claim the object after the last
-// user read it and before it removes it. The deployment of the other stack
-// then fails because the object is missing, and its next attempt creates the
-// object again.
-func releaseSharedObject(ctx context.Context, store sharedObjectStore, obj sharedObject, stack string) error {
+// Reload the object under the lock because the list can have stale owners.
+func releaseSharedObject(ctx context.Context, store sharedObjectStore, listed sharedObject, stack string) error {
+	lock := sharedObjectLock(store.kind, listed.Annotations.Name)
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer lock.Release(1)
+
+	obj, err := store.inspect(ctx, listed.ID)
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
 	for range sharedObjectAttempts {
-		if !hasSharedOwner(obj.Annotations.Labels, stack) {
+		if !isSharedObject(obj.Annotations.Labels) || !hasSharedOwner(obj.Annotations.Labels, stack) {
 			return nil
 		}
 

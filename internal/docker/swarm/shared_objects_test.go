@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -222,6 +223,7 @@ func TestMemoryObjectAnnotationsShared(t *testing.T) {
 		Labels: map[string]string{
 			SharedObjectLabel:         "1",
 			"team":                    "ops",
+			convert.LabelNamespace:    "stale-stack",
 			sharedOwnerLabel("other"): "true",
 			sharedOwnerLabelPrefix:    "true",
 		},
@@ -495,6 +497,17 @@ func TestReleaseSharedObject(t *testing.T) {
 		assert.NilError(t, releaseSharedObject(ctx, f.store(), obj, "a"))
 	})
 
+	t.Run("another owner claimed after listing", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFakeSharedStore()
+		obj := f.add("shared_password_00000000", sharedLabels("a"))
+		f.setLabels(obj.ID, sharedLabels("a", "b"))
+
+		assert.NilError(t, releaseSharedObject(ctx, f.store(), obj, "a"))
+		assert.Check(t, is.DeepEqual(sharedOwners(f.objects[obj.ID].Annotations.Labels), []string{"b"}))
+	})
+
 	t.Run("object in use", func(t *testing.T) {
 		t.Parallel()
 
@@ -532,6 +545,93 @@ func TestReleaseSharedObject(t *testing.T) {
 		assert.NilError(t, releaseSharedObject(ctx, f.store(), obj, "a"))
 		assert.Check(t, is.Len(f.objects, 0))
 	})
+}
+
+func TestSharedObjectClaimWaitsForLastOwnerRemoval(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		desired := sharedAnnotations("b")
+		f := newFakeSharedStore()
+		obj := f.add(desired.Name, sharedLabels("a"))
+		store := f.store()
+		remove := store.remove
+		removing, finishRemove := make(chan struct{}), make(chan struct{})
+		store.remove = func(ctx context.Context, id string) error {
+			close(removing)
+			<-finishRemove
+
+			return remove(ctx, id)
+		}
+
+		released := make(chan error, 1)
+
+		go func() { released <- releaseSharedObject(ctx, store, obj, "a") }()
+
+		<-removing
+
+		claimed := make(chan error, 1)
+
+		go func() { claimed <- ensureSharedObject(ctx, store, io.Discard, desired, "b", f.createFunc(desired)) }()
+
+		synctest.Wait()
+		assert.Check(t, len(claimed) == 0, "claim completed before delete")
+		close(finishRemove)
+
+		assert.NilError(t, <-released)
+		assert.NilError(t, <-claimed)
+
+		current, err := store.inspect(ctx, desired.Name)
+		assert.NilError(t, err)
+		assert.Check(t, current.ID != obj.ID)
+		assert.Check(t, is.DeepEqual(sharedOwners(current.Annotations.Labels), []string{"b"}))
+	})
+}
+
+func TestStackObjectsInUseIncludesPreviousSpec(t *testing.T) {
+	t.Parallel()
+
+	spec := func(id string) swarmTypes.ServiceSpec {
+		return swarmTypes.ServiceSpec{
+			TaskTemplate: swarmTypes.TaskSpec{
+				ContainerSpec: &swarmTypes.ContainerSpec{
+					Secrets: []*swarmTypes.SecretReference{nil, {SecretID: "secret-" + id}},
+					Configs: []*swarmTypes.ConfigReference{nil, {ConfigID: "config-" + id}},
+				},
+			},
+		}
+	}
+
+	apiClient := &serviceIdentityClient{
+		services: []swarmTypes.Service{
+			{Spec: spec("current"), PreviousSpec: new(spec("previous"))},
+			{},
+		},
+	}
+
+	for _, store := range []sharedObjectStore{secretStore(apiClient), configStore(apiClient)} {
+		refs, err := stackObjectsInUse(t.Context(), apiClient, store, "stack")
+		assert.NilError(t, err)
+		assert.DeepEqual(t, refs, map[string]bool{store.kind + "-current": true, store.kind + "-previous": true})
+	}
+}
+
+func TestPruneSharedObjectsKeepsObjectsInUse(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSharedStore()
+	old := f.add("shared_old", sharedLabels("a"))
+	f.add("shared_new", sharedLabels("a"))
+	f.inUse[old.ID] = true
+
+	apiClient := &serviceIdentityClient{}
+	revisionGroup := func(string) string { return "shared" }
+	assert.NilError(t, pruneSharedObjects(t.Context(), apiClient, f.store(), "a", 1, revisionGroup))
+
+	retained, ok := f.get(old.ID)
+	assert.Check(t, ok)
+	assert.Check(t, hasSharedOwner(retained.Annotations.Labels, "a"))
 }
 
 func TestListAndReleaseSharedObjects(t *testing.T) {

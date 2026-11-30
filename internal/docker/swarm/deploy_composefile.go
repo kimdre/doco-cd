@@ -282,6 +282,7 @@ func memoryObjectAnnotations(namespace convert.Namespace, key string, obj compos
 
 	// LoadSwarmStack already rejected invalid label values.
 	if shared, _ := SharedObjectEnabled(obj.Labels); shared {
+		delete(labels, convert.LabelNamespace)
 		maps.DeleteFunc(labels, func(key, _ string) bool {
 			return strings.HasPrefix(key, sharedOwnerLabelPrefix)
 		})

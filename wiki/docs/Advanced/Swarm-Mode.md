@@ -142,6 +142,7 @@ If a service still uses the object, doco-cd keeps it and tries again at the next
 A retention of `-1` disables this pruning.
 
 When doco-cd destroys a stack, it removes the owner label of the stack from all its shared objects. The last owner removes the object.
+Manage stacks that share objects with one doco-cd instance. Separate instances do not coordinate claims and removals.
 
 To convert an object of one stack to a shared object, add the label in that stack and deploy it. Then add the object to the other stacks.
 A deployment fails if it tries to share an object that another stack owns without the label.
