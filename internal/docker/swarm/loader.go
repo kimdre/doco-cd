@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -11,18 +12,23 @@ import (
 	"sort"
 	"strings"
 
+	compose "github.com/compose-spec/compose-go/v2/types"
 	"github.com/distribution/reference"
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/compose/loader"
 	"github.com/docker/cli/cli/compose/schema"
 	"github.com/docker/cli/cli/compose/types"
-
-	"github.com/kimdre/doco-cd/internal/docker/options"
 )
 
-// LoadComposefile parse the composefile specified in the cli and returns its Config and version.
-func LoadComposefile(dockerCli command.Cli, opts options.Deploy, environment map[string]string, workingDir string) (*types.Config, error) {
-	configDetails, err := GetConfigDetails(opts.Composefiles, dockerCli.In())
+// LoadComposefile loads either the original files or the resolved YAML for a
+// project with includes. The resolved YAML stays in memory.
+func LoadComposefile(dockerCli command.Cli, project *compose.Project, environment map[string]string, workingDir string, resolved []byte) (*types.Config, error) {
+	files, input := project.ComposeFiles, io.Reader(dockerCli.In())
+	if resolved != nil {
+		files, input = []string{"-"}, bytes.NewReader(resolved)
+	}
+
+	configDetails, err := GetConfigDetails(files, input)
 	if err != nil {
 		return nil, err
 	}
@@ -38,10 +44,13 @@ func LoadComposefile(dockerCli command.Cli, opts options.Deploy, environment map
 	}
 
 	// Set any environment variables passed in via .env file
-	maps.Copy(configDetails.Environment, opts.Environment)
+	maps.Copy(configDetails.Environment, project.Environment)
 
 	// Add additional env vars into the environment for variable interpolation
 	maps.Copy(configDetails.Environment, environment)
+
+	secrets := extractResolvedObjects[compose.SecretConfig, types.SecretConfig](configDetails.ConfigFiles, "secrets", project.Secrets)
+	configs := extractResolvedObjects[compose.ConfigObjConfig, types.ConfigObjConfig](configDetails.ConfigFiles, "configs", project.Configs)
 
 	dicts := getDictsFrom(configDetails.ConfigFiles)
 
@@ -54,6 +63,9 @@ func LoadComposefile(dockerCli command.Cli, opts options.Deploy, environment map
 
 		return nil, err
 	}
+
+	maps.Copy(config.Secrets, secrets)
+	maps.Copy(config.Configs, configs)
 
 	unsupportedProperties := loader.GetUnsupportedProperties(dicts...)
 	if len(unsupportedProperties) > 0 {
@@ -89,6 +101,71 @@ func getDictsFrom(configFiles []types.ConfigFile) []map[string]any {
 	}
 
 	return dicts
+}
+
+// extractResolvedObjects takes definitions that use a memory source from the
+// merged project. The legacy loader rejects these sources and does not apply
+// Compose overrides like !override or !reset to their definitions.
+func extractResolvedObjects[Source compose.SecretConfig | compose.ConfigObjConfig, Target types.SecretConfig | types.ConfigObjConfig](
+	configFiles []types.ConfigFile, section string, objects map[string]Source,
+) map[string]Target {
+	keys := make(map[string]struct{})
+
+	for key, object := range objects {
+		obj := compose.FileObjectConfig(object)
+		if obj.Environment != "" || obj.Content != "" {
+			keys[key] = struct{}{}
+		}
+	}
+
+	for _, configFile := range configFiles {
+		definitions, _ := configFile.Config[section].(map[string]any)
+
+		for key, raw := range definitions {
+			obj, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+
+			_, hasEnvironment := obj["environment"]
+			_, hasContent := obj["content"]
+
+			if hasEnvironment || hasContent {
+				keys[key] = struct{}{}
+			}
+		}
+	}
+
+	resolved := make(map[string]Target, len(keys))
+
+	for _, configFile := range configFiles {
+		definitions, _ := configFile.Config[section].(map[string]any)
+		maps.DeleteFunc(definitions, func(key string, _ any) bool {
+			_, replace := keys[key]
+			return replace
+		})
+	}
+
+	for key := range keys {
+		object, ok := objects[key]
+		if !ok {
+			continue
+		}
+
+		obj := compose.FileObjectConfig(object)
+		resolved[key] = Target(types.FileObjectConfig{
+			Name:           obj.Name,
+			File:           obj.File,
+			External:       types.External{External: bool(obj.External)},
+			Labels:         maps.Clone(types.Labels(obj.Labels)),
+			Extras:         maps.Clone(map[string]any(obj.Extensions)),
+			Driver:         obj.Driver,
+			DriverOpts:     maps.Clone(obj.DriverOpts),
+			TemplateDriver: obj.TemplateDriver,
+		})
+	}
+
+	return resolved
 }
 
 func propertyWarnings(properties map[string]string) string {

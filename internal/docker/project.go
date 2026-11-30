@@ -186,5 +186,16 @@ func DeploymentProjectHash(p *types.Project, sourceRoot string, swarmMode bool) 
 		return "", fmt.Errorf("failed to marshal project for hashing: %w", err)
 	}
 
-	return digest.SHA256.FromBytes(normalizeSourceRoot(b, sourceRoot)).Encoded(), nil
+	b = normalizeSourceRoot(b, sourceRoot)
+
+	// Swarm creates environment and content objects from memory. The marshaled
+	// project does not contain these values, so add their digest. Compose uses
+	// the content digest label instead.
+	if swarmMode {
+		if contentSum := swarmContentDigest(pCopy); contentSum != "" {
+			b = append(b, "\n"+contentSum...)
+		}
+	}
+
+	return digest.SHA256.FromBytes(b).Encoded(), nil
 }

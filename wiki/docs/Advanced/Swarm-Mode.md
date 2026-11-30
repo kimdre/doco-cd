@@ -41,6 +41,65 @@ For example, if you deploy a stack named `myapp` with a config named `db-setting
 
 If you later change the content of the config to `hello universe`, doco-cd will create a new config named `myapp_db-settings_0b5c6934`, redeploy the service/container with the new config and then prune older config revisions according to the configured retention.
 
+### Values from variables and inline content
+
+Besides `file`, Swarm stacks support these sources for top-level secrets and configs:
+
+- `environment`: secrets and configs read the value from a variable.
+- `content`: configs use the inline value.
+
+doco-cd resolves the variable from the [deploy config](../Deploy-Settings.md) `environment`, the `env_files`
+(default `.env`) and [external secrets](../External-Secrets/index.md).
+SOPS-[encrypted](Encryption.md) dotenv files are decrypted before use.
+doco-cd sends the value to the Swarm API from memory. It does not write a secret or config file for it.
+
+Without an explicit `name`, the Swarm object is named `<stack>_<key>_<hash>`, where `<key>` is the key in the top-level `secrets` or `configs` section.
+With an explicit `name`, the Swarm object is named `<name>_<hash>`.
+When the value changes, the hash changes. doco-cd then creates a new object, updates the services that use it and prunes old revisions as described above.
+
+These objects are managed by one stack. Use a unique `name` for each stack, or let doco-cd name the object.
+A deployment fails if it would take over an object already owned by another stack.
+To share one object across stacks, provision it separately and reference it with `external: true` in each stack.
+
+!!! example "Swarm secret from a SOPS-encrypted dotenv file"
+    Encrypt the dotenv file with SOPS:
+
+    ```sh
+    sops encrypt --age age1g3lcl... --input-type dotenv --output-type dotenv .env.plain > .env
+    ```
+
+    ```dotenv title=".env (before encryption)"
+    DB_PASSWORD=some-secret-password
+    ```
+
+    ```yaml title="docker-compose.yml"
+    services:
+      app:
+        image: myapp:latest
+        secrets:
+          - db_password
+        configs:
+          - source: app_settings
+            target: /etc/app/settings.conf
+
+    secrets:
+      db_password:
+        environment: DB_PASSWORD # Read from the decrypted .env file
+
+    configs:
+      app_settings:
+        content: |
+          log_level=info
+    ```
+
+    For a stack named `myapp`, doco-cd creates a secret named like `myapp_db_password_<hash>` and a config named like `myapp_app_settings_<hash>`.
+
+!!! note
+    - If a variable that a secret or config uses is not set, the deployment fails. The error names the variable but not a value.
+    - `driver` cannot be combined with `environment` or `content`.
+    - The hash in the name is a shortened SHA-256 hash of the value. Everyone who can list secrets or configs in the Swarm can read it.
+      Use secret values that are hard to guess, because a short or common value can be found from its hash.
+
 ## Image pruning
 
 With `prune_images` enabled, doco-cd runs a global job on every node after a deployment.

@@ -125,7 +125,9 @@ This change alone does not recreate unrelated services.
     - For `environment`-backed secrets and configs that use a `pki-role:` certificate, key, or full chain,
       doco-cd uses the reference in the digest. Reissuing the certificate does not change the label.
       [Automatic certificate rotation](Openbao.md#automatic-certificate-rotation) recreates these services.
-    - This applies to Docker (Standalone) deployments only. Docker Swarm deployments do not get this label.
+    - This label applies to Docker (Standalone) deployments only. Docker Swarm deployments do not get this label.
+      Swarm creates the secret or config with a hash of the value in its name, and rotates it when the value changes.
+      See [Values from variables and inline content](../Advanced/Swarm-Mode.md#values-from-variables-and-inline-content).
     - After an upgrade to a doco-cd version with this label, doco-cd redeploys affected projects one time
       and recreates the services that consume such secrets or configs.
 

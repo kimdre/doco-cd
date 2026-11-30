@@ -11,16 +11,22 @@ import (
 
 // Deploy holds docker stack deploy options.
 type Deploy struct {
-	Composefiles     []string
 	Namespace        string
 	ResolveImage     string
 	SendRegistryAuth bool
 	Prune            bool
 	Detach           bool
 	Quiet            bool
-	Environment      map[string]string
-	Timeout          time.Duration
-	Logger           *slog.Logger
+	// SecretValues holds the values of secrets with an `environment` or `content`
+	// source, by secret key. doco-cd creates these secrets from memory.
+	// Never log these values.
+	SecretValues map[string][]byte
+	// ConfigValues holds the values of configs with an `environment` or `content`
+	// source, by config key. doco-cd creates these configs from memory.
+	// Never log these values.
+	ConfigValues map[string][]byte
+	Timeout      time.Duration
+	Logger       *slog.Logger
 	// ForceUpdateServices names the services whose unchanged tasks must be recreated.
 	ForceUpdateServices []string
 	// SelfService is this instance's full Swarm service name. An accepted update
