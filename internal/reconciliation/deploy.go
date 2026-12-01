@@ -63,7 +63,7 @@ func (m *Manager) Deploy(ctx context.Context, req DeployRequest) error {
 	// Test runs use testName only to make stacks unique and do not need background
 	// Docker event watchers that can outlive the test and race with TempDir cleanup.
 	if req.TestName == "" {
-		deferred := deferLockedStacks(gate.deferred(), results)
+		deferred := deferUnstartedStacks(gate.deferred(), results)
 
 		if m.newerPauseObservation(req) {
 			// Keep the newer control intent, but remember operations admitted
@@ -222,7 +222,13 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 	gitChanges := stages.NewGitChangeCache()
 	gitAncestry := stages.NewGitAncestryCache()
 
-	for _, deployCfg := range req.DeployConfigs {
+	// Build the depends_on order before the test name override below changes the names.
+	order, err := newDependencyWaiter(req.DeployConfigs)
+	if err != nil {
+		return nil, err
+	}
+
+	for i, deployCfg := range req.DeployConfigs {
 		deployLog := req.Logger.
 			WithGroup("deploy").
 			With(slog.String("stack", deployCfg.Name))
@@ -241,11 +247,19 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 			deployCfg.Name = test.ConvertTestName(req.TestName)
 		}
 
-		if err := m.admitPause(req, deployCfg, nil); err != nil {
-			deployLog.Debug("deployment skipped", logger.ErrAttr(err))
-			gate.record(deployCfg, err)
+		skipErr := m.admitPause(req, deployCfg, nil)
+		if skipErr == nil && !stages.WebhookEventFilterMatches(req.JobTrigger, deployCfg.WebhookEventFilter, req.Payload) {
+			skipErr = stages.WebhookFilterMismatch(deployCfg.WebhookEventFilter, req.Payload)
+		}
 
-			resultCh <- stackResult{config: deployCfg, name: deployCfg.Name, context: deployCfg.Context, err: err}
+		if skipErr != nil {
+			deployLog.Debug("deployment skipped", logger.ErrAttr(skipErr))
+			gate.record(deployCfg, skipErr)
+
+			// Resolve known skips before waiting so they cannot block their dependents.
+			order.finish(i, skipErr)
+
+			resultCh <- stackResult{config: deployCfg, name: deployCfg.Name, context: deployCfg.Context, err: skipErr}
 
 			continue
 		}
@@ -254,9 +268,14 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 
 		wg.Add(1)
 
-		go func(dc *deployConfig.Config) {
+		go func(i int, dc *deployConfig.Config) {
+			var deployErr error
+
 			defer wg.Done()
 			defer m.deployments.finish(req.Repository.Name, dc.Context, dc.Name)
+			// Release the dependents on every path, also after a panic.
+			// Without this, a dependent would wait forever.
+			defer func() { order.finish(i, deployErr) }()
 
 			// A panic here (e.g. from a lower-level library bug) must never take
 			// down the whole process: it would abort every other concurrently
@@ -266,32 +285,51 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 				if recovered := recover(); recovered != nil {
 					logger.LogRecoveredPanic(deployLog, "stack deployment", recovered)
 
-					resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: fmt.Errorf("panic during deployment of stack %q: %v", dc.Name, recovered)}
+					deployErr = fmt.Errorf("panic during deployment of stack %q: %v", dc.Name, recovered)
+
+					resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr}
 				}
 			}()
+
+			// Wait before the stack lock and the limiters are taken, so a waiting
+			// deployment does not block other deployments.
+			if deps := order.dependencies(i); len(deps) > 0 {
+				deployLog.Debug("waiting for dependencies", slog.Any("depends_on", deps))
+
+				if deployErr = order.wait(ctx, i); deployErr != nil {
+					deployLog.Warn("deployment not started because a dependency did not deploy", logger.ErrAttr(deployErr))
+					gate.record(dc, deployErr)
+
+					resultCh <- stackResult{
+						config: dc, name: dc.Name, context: dc.Context, err: deployErr, dependencyBlocked: true,
+					}
+
+					return
+				}
+			}
 
 			contextName := docker.NormalizeContextName(dc.Context)
 
 			entry, ok := contextCLIs[contextName]
 			if !ok || entry.err != nil {
-				err := entry.err
-				if !ok || err == nil {
-					err = fmt.Errorf("no docker client available for context %q", docker.DisplayContextName(contextName))
+				deployErr = entry.err
+				if !ok || deployErr == nil {
+					deployErr = fmt.Errorf("no docker client available for context %q", docker.DisplayContextName(contextName))
 				}
 
-				gate.record(dc, err)
+				gate.record(dc, deployErr)
 
-				resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: err}
+				resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr}
 
 				return
 			}
 
-			err := m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, dc, gitChanges, gitAncestry, gate)
+			deployErr = m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, dc, gitChanges, gitAncestry, gate)
 
-			gate.record(dc, err)
+			gate.record(dc, deployErr)
 
-			resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: err}
-		}(deployCfg)
+			resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr}
+		}(i, deployCfg)
 	}
 
 	// Wait for all deployments to complete
@@ -320,17 +358,18 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 
 // stackResult is the result of deploying one stack of a request.
 type stackResult struct {
-	config  *deployConfig.Config
-	name    string
-	context string
-	err     error
+	config            *deployConfig.Config
+	name              string
+	context           string
+	err               error
+	dependencyBlocked bool
 }
 
-// deferLockedStacks keeps reconciliation on the deployed revision when a poll
-// skipped a locked stack, even if no sync window is configured.
-func deferLockedStacks(deferred map[*deployConfig.Config]struct{}, results []stackResult) map[*deployConfig.Config]struct{} {
+// deferUnstartedStacks keeps recovery on the previous revision. Otherwise
+// reconciliation could apply an update that a stack lock or dependency blocked.
+func deferUnstartedStacks(deferred map[*deployConfig.Config]struct{}, results []stackResult) map[*deployConfig.Config]struct{} {
 	for _, result := range results {
-		if !errors.Is(result.err, stages.ErrStackLocked) {
+		if !result.dependencyBlocked && !errors.Is(result.err, stages.ErrStackLocked) {
 			continue
 		}
 
@@ -561,10 +600,6 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 	)
 	if err != nil {
 		return err
-	}
-
-	if !stageMgr.MatchesWebhookEventFilter() {
-		return stageMgr.WebhookFilterMismatch()
 	}
 
 	if dc.Destroy.Enabled {

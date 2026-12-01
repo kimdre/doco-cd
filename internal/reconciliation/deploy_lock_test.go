@@ -86,7 +86,7 @@ func TestReconciliationKeepsRevisionOfStackSkippedByPoll(t *testing.T) {
 	previous := &job{info: syncWindowTestRequest("deployed", "", old)}
 	req := syncWindowTestRequest("polled", "", busy, free, discovered)
 
-	deferred := deferLockedStacks(nil, []stackResult{
+	deferred := deferUnstartedStacks(nil, []stackResult{
 		{config: busy, err: stages.StackLocked("scheduled job backup")},
 		{config: free},
 		{config: discovered, err: stages.StackLocked("project action restart")},

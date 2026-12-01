@@ -157,6 +157,7 @@ The docker compose deployment can be configured inside the [deployment configura
 | `auto_discovery`    | boolean \| object     | Enables [autodiscovery](#auto-discovery) of services to deploy in the working directory by scanning for subdirectories with Docker Compose files (see the `compose_files` setting). Use `auto_discovery: true` as shorthand to enable it with default options, or use the object form to customize settings such as `depth` and `delete`. See [Auto-Discovery Settings](#auto-discovery-settings).                                                                                                                                                                                                                             | see [Auto-Discovery Settings](#auto-discovery-settings)                                                                |
 | `retry`             | object                | Limits automatic retries of a failed desired revision/configuration and optionally delays retries. See [Retry settings](#retry-settings).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Unlimited retries, no delay                                                                                            |
 | `pause`             | boolean               | Freeze deployment updates without stopping workloads. Last-deployed recovery still follows `reconciliation.enabled`. See [Pause settings](#pause-settings). | `false` |
+| `depends_on`        | array of strings      | Names of other deployments in the same run and Docker context that must deploy before this one starts. See [Dependency settings](#dependency-settings). | `[]` |
 | `external_secrets_paths` | array of objects | Provider paths to fetch all secrets from in bulk, so you do not have to list every secret in `external_secrets`. Each entry has a `path`, an optional `prefix` and an optional `recursive` flag. See [Fetching Secrets in Bulk](External-Secrets/index.md#fetching-secrets-in-bulk). | `[]` |
 | `reconciliation`    | boolean \| object     | Enables event-driven reconciliation for deployments. Use `#!yaml reconciliation: true` as shorthand to enable reconciliation with default options, or use the object form to customize settings. See [reconciliation settings](#reconciliation-settings).                                                                                                                                                                                                                                                                                                                                                                      | see [Reconciliation Settings](#reconciliation-settings)                                                                |
 
@@ -577,6 +578,67 @@ Pause differs from [preserving a service's running state](#preserve-a-services-r
 [retry suppression](#retry-settings), or time-based sync windows.
 Runs whose deployments are all paused are reported as `skipped`, not failed; mixed runs succeed if active work succeeds,
 and real failures take precedence.
+
+### Dependency Settings
+
+By default, doco-cd deploys all deployments of a run in parallel.
+Use `depends_on` to start a deployment only after other deployments of the same run have finished.
+Each entry is the `name` of another deployment.
+
+```yaml title=".doco-cd.yml"
+name: database
+---
+name: backend
+depends_on:
+  - database
+---
+name: frontend
+depends_on:
+  - backend
+```
+
+In this example, doco-cd deploys `database` first, then `backend`, and then `frontend`.
+Deployments without dependencies still start immediately and in parallel.
+A deployment that waits for its dependencies does not use a
+deployment slot ([`MAX_CONCURRENT_DEPLOYMENTS`](#app-configuration)) and does not hold the stack lock.
+
+!!! note
+    `depends_on` only orders the deployments of doco-cd. It does not wait for services to become healthy.
+    Use the Compose [`depends_on`](https://docs.docker.com/reference/compose-file/services/#depends_on)
+    service attribute for the startup order of containers.
+
+#### Outcomes
+
+- A dependency that deploys successfully, is unchanged, is [paused](#pause-settings), is deferred by a
+  [sync window](Advanced/Sync-Windows.md), or is skipped (for example by a webhook filter, stack lock, or
+  [retry policy](#retry-settings)) lets its dependents start. A [self-update](Advanced/Self-Updating.md)
+  handover also lets them start.
+- A dependency that fails blocks its dependents. The block is transitive: in the example above,
+  a failed `database` deployment blocks `backend` and also `frontend`.
+  Blocked deployments do not start, and the run is reported as failed.
+  Reconciliation uses the last deployed revision for blocked stacks. If a blocked stack has no
+  previous deployment, reconciliation does not create it. The next deployment run checks the dependencies again.
+- If the run is canceled while a deployment waits, the deployment does not start.
+- A dependency that is not part of the current run, for example because a webhook only
+  triggered other deployments, does not block anything.
+
+#### Rules
+
+- Names resolve within the same Docker [`context`](#available-settings). A deployment cannot depend on a deployment in another context.
+- doco-cd rejects the deployment configuration if `depends_on` contains an unknown name, an empty name,
+  the deployment's own name, a duplicate entry, or a dependency cycle.
+- When both deployments have [destroy](#destroy-settings) enabled, the order is reversed: doco-cd destroys
+  the dependent first and the dependency afterwards. If only one of them is destroyed, the order stays as configured.
+
+#### With auto-discovery
+
+`depends_on` can be set in [nested config overrides](#nested-config-overrides) of auto-discovered stacks.
+doco-cd checks the names after discovery, so they can refer to discovered stacks and to other documents of the base config.
+
+A `depends_on` list in the base config applies to every discovered stack. A discovered stack ignores its own name in that list.
+Use `depends_on: []` in a nested config to clear the inherited list.
+If the base list names more than one discovered stack, these stacks depend on each other and doco-cd rejects the cycle.
+In that case, set `depends_on` in the nested `.doco-cd.yml` files instead.
 
 ### Retry Settings
 

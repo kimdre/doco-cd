@@ -59,6 +59,11 @@ var (
 	// operation, for example a running scheduled job, holds the stack lock. It
 	// wraps ErrSkipDeployment, so the next poll tries the stack again.
 	ErrStackLocked = fmt.Errorf("stack locked: %w", ErrSkipDeployment)
+
+	// ErrDependencyFailed is returned when a deployment does not start because a
+	// deployment in its depends_on list failed. It does not wrap ErrSkipDeployment:
+	// the stack is not up to date, so the run counts as failed.
+	ErrDependencyFailed = errors.New("dependency failed")
 )
 
 // SyncWindowBlockedError describes stacks whose deployment was deferred by

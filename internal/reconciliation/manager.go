@@ -570,9 +570,8 @@ func (r *deploymentTracker) isInProgress(repository, context, stack string) bool
 }
 
 // addJob replaces the reconciliation job of the request's repository with one
-// watching the stacks of req. Stacks in deferred were not deployed because a
-// sync window blocked them or another operation held the stack lock.
-// The webhook event filter can also defer a stack.
+// watching the stacks of req. Stacks in deferred keep their previous recovery
+// config because the current deployment did not start.
 //
 // A request whose revision predates the one of the current job does not replace
 // it unless a forced deployment succeeded. A successful rollback replaces only

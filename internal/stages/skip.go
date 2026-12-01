@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/webhook"
 )
 
 // Short reasons for skipped deployments, shown in commit statuses.
@@ -66,17 +67,21 @@ func StackLocked(holder string) error {
 	return &SkipError{Reason: SkipReasonStackLocked, Detail: holder, err: ErrStackLocked}
 }
 
-// WebhookFilterMismatch returns an ErrWebhookFilterMismatch naming the
-// deployment's webhook filter and the webhook reference.
 func (s *StageManager) WebhookFilterMismatch() error {
+	return WebhookFilterMismatch(s.DeployConfig.WebhookEventFilter, s.Payload)
+}
+
+// WebhookFilterMismatch returns an ErrWebhookFilterMismatch with the filter
+// and the webhook reference.
+func WebhookFilterMismatch(filter string, payload *webhook.ParsedPayload) error {
 	ref := ""
-	if s.Payload != nil {
-		ref = s.Payload.Ref
+	if payload != nil {
+		ref = payload.Ref
 	}
 
 	return &SkipError{
 		Reason: SkipReasonWebhookFilter,
-		Detail: fmt.Sprintf("%s does not match %s", MarkdownCode(s.DeployConfig.WebhookEventFilter), MarkdownCode(ref)),
+		Detail: fmt.Sprintf("%s does not match %s", MarkdownCode(filter), MarkdownCode(ref)),
 		err:    ErrWebhookFilterMismatch,
 	}
 }

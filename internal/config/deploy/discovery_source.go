@@ -127,16 +127,18 @@ func sameAutoDiscoveryOwner(previous, current AutoDiscoveryOrigin) bool {
 		return false
 	}
 
-	normalizeContext := func(name string) string {
-		name = strings.TrimSpace(name)
-		if strings.EqualFold(name, "default") {
-			return ""
-		}
+	return normalizeContextName(previous.Context) == normalizeContextName(current.Context)
+}
 
-		return name
+// normalizeContextName mirrors docker.NormalizeContextName, which this
+// package cannot import. The default context becomes "".
+func normalizeContextName(name string) string {
+	name = strings.TrimSpace(name)
+	if strings.EqualFold(name, "default") {
+		return ""
 	}
 
-	return normalizeContext(previous.Context) == normalizeContext(current.Context)
+	return name
 }
 
 // Owns reports whether relDir, a stack's working directory relative to the source root, lies within
@@ -240,6 +242,12 @@ func newDiscoverySource(repoRoot, reference, mirrorRoot, primaryRevision string,
 	}
 
 	return s, nil
+}
+
+// validateDependencies allows missing names in a recovery snapshot. The
+// snapshot loads only one source, so dependencies from other sources can be absent.
+func (s *discoverySource) validateDependencies(configs []*Config) error {
+	return validateDependencies(configs, s.opts.DiscoverySnapshot != nil)
 }
 
 // discover returns the deployment configs c discovers.

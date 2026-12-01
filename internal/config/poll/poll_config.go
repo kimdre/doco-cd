@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -145,6 +146,13 @@ func (c *Config) Validate() error {
 
 		if err := deploy.ValidateUniqueProjectNames(c.Deployments); err != nil {
 			return err
+		}
+
+		// Auto-discovery adds names later. Then the dependency check runs after expansion.
+		if !slices.ContainsFunc(c.Deployments, func(d *deploy.Config) bool { return d.AutoDiscovery.Enabled }) {
+			if err := deploy.ValidateDependencies(c.Deployments); err != nil {
+				return err
+			}
 		}
 	}
 
