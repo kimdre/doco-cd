@@ -17,6 +17,8 @@ import (
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 	"golang.org/x/sync/semaphore"
+
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 )
 
 const (
@@ -106,6 +108,22 @@ type sharedObject struct {
 	Version     swarmTypes.Version
 	CreatedAt   time.Time
 	Annotations swarmTypes.Annotations
+	Templating  *swarmTypes.Driver
+}
+
+type sharedObjectSpec struct {
+	swarmTypes.Annotations
+
+	Data       []byte
+	Templating *swarmTypes.Driver
+}
+
+func sameTemplateDriver(a, b *swarmTypes.Driver) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return a.Name == b.Name && maps.Equal(a.Options, b.Options)
 }
 
 // sharedObjectStore gives secrets and configs one interface for the shared object logic.
@@ -113,8 +131,8 @@ type sharedObjectStore struct {
 	kind string
 	// inspect finds an object by name or ID.
 	inspect func(ctx context.Context, ref string) (sharedObject, error)
-	// updateLabels replaces the labels of an object. Swarm rejects the update when the version is old.
-	updateLabels func(ctx context.Context, obj sharedObject, labels map[string]string) error
+	// Swarm rejects stale versions and checks the stored data if data is not nil.
+	updateLabels func(ctx context.Context, obj sharedObject, labels map[string]string, data []byte) error
 	remove       func(ctx context.Context, id string) error
 	// listByLabel lists the objects that have the label key.
 	listByLabel func(ctx context.Context, key string) ([]sharedObject, error)
@@ -123,11 +141,11 @@ type sharedObjectStore struct {
 }
 
 func secretObject(s swarmTypes.Secret) sharedObject {
-	return sharedObject{ID: s.ID, Version: s.Version, CreatedAt: s.CreatedAt, Annotations: s.Spec.Annotations}
+	return sharedObject{ID: s.ID, Version: s.Version, CreatedAt: s.CreatedAt, Annotations: s.Spec.Annotations, Templating: s.Spec.Templating}
 }
 
 func configObject(c swarmTypes.Config) sharedObject {
-	return sharedObject{ID: c.ID, Version: c.Version, CreatedAt: c.CreatedAt, Annotations: c.Spec.Annotations}
+	return sharedObject{ID: c.ID, Version: c.Version, CreatedAt: c.CreatedAt, Annotations: c.Spec.Annotations, Templating: c.Spec.Templating}
 }
 
 func secretStore(apiClient client.APIClient) sharedObjectStore {
@@ -141,11 +159,10 @@ func secretStore(apiClient client.APIClient) sharedObjectStore {
 
 			return secretObject(result.Secret), nil
 		},
-		updateLabels: func(ctx context.Context, obj sharedObject, labels map[string]string) error {
-			// Swarm only changes the labels of a secret. Data stays nil, so the value is not sent again.
+		updateLabels: func(ctx context.Context, obj sharedObject, labels map[string]string, data []byte) error {
 			_, err := apiClient.SecretUpdate(ctx, obj.ID, client.SecretUpdateOptions{
 				Version: obj.Version,
-				Spec:    swarmTypes.SecretSpec{Annotations: swarmTypes.Annotations{Name: obj.Annotations.Name, Labels: labels}},
+				Spec:    swarmTypes.SecretSpec{Annotations: swarmTypes.Annotations{Name: obj.Annotations.Name, Labels: labels}, Data: data},
 			})
 
 			return err
@@ -191,11 +208,10 @@ func configStore(apiClient client.APIClient) sharedObjectStore {
 
 			return configObject(result.Config), nil
 		},
-		updateLabels: func(ctx context.Context, obj sharedObject, labels map[string]string) error {
-			// Swarm only changes the labels of a config. Data stays nil, so the value is not sent again.
+		updateLabels: func(ctx context.Context, obj sharedObject, labels map[string]string, data []byte) error {
 			_, err := apiClient.ConfigUpdate(ctx, obj.ID, client.ConfigUpdateOptions{
 				Version: obj.Version,
-				Spec:    swarmTypes.ConfigSpec{Annotations: swarmTypes.Annotations{Name: obj.Annotations.Name, Labels: labels}},
+				Spec:    swarmTypes.ConfigSpec{Annotations: swarmTypes.Annotations{Name: obj.Annotations.Name, Labels: labels}, Data: data},
 			})
 
 			return err
@@ -260,7 +276,12 @@ func claimSharedLabels(kind string, desired, current swarmTypes.Annotations, sta
 // ensureSharedObject creates a shared object or adds stack as a user of the existing object.
 // Several stacks can deploy at the same time. A version-checked label update
 // and a retry after a conflict make sure that no owner label gets lost.
-func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Writer, desired swarmTypes.Annotations, stack string, create func(context.Context) error) error {
+func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Writer, desired sharedObjectSpec, stack string, create func(context.Context) error) error {
+	// Swarm rejects empty objects on create but treats empty data as absent on update.
+	if len(desired.Data) == 0 {
+		return fmt.Errorf("shared %s %q must have non-empty data", store.kind, desired.Name)
+	}
+
 	lock := sharedObjectLock(store.kind, desired.Name)
 	if err := lock.Acquire(ctx, 1); err != nil {
 		return err
@@ -289,16 +310,21 @@ func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Wri
 			return fmt.Errorf("failed to inspect shared %s %s: %w", store.kind, desired.Name, err)
 		}
 
-		labels, err := claimSharedLabels(store.kind, desired, current.Annotations, stack)
+		labels, err := claimSharedLabels(store.kind, desired.Annotations, current.Annotations, stack)
 		if err != nil {
 			return err
 		}
 
-		if labels == nil {
-			return nil
+		if !sameTemplateDriver(desired.Templating, current.Templating) {
+			return fmt.Errorf("cannot reuse shared %s %q: template drivers differ; use the same template driver or choose a different name", store.kind, desired.Name)
 		}
 
-		err = store.updateLabels(ctx, current, labels)
+		// Check the full value even if the stack already owns this short hash.
+		if labels == nil {
+			labels = current.Annotations.Labels
+		}
+
+		err = store.updateLabels(ctx, current, labels, desired.Data)
 		if err == nil {
 			return nil
 		}
@@ -309,7 +335,7 @@ func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Wri
 		}
 
 		if !changed {
-			return fmt.Errorf("failed to update shared %s %s: %w", store.kind, desired.Name, err)
+			return fmt.Errorf("failed to claim shared %s %q with matching data: %w", store.kind, desired.Name, err)
 		}
 	}
 
@@ -368,7 +394,7 @@ func releaseSharedObject(ctx context.Context, store sharedObjectStore, listed sh
 		labels := maps.Clone(obj.Annotations.Labels)
 		delete(labels, sharedOwnerLabel(stack))
 
-		err := store.updateLabels(ctx, obj, labels)
+		err := store.updateLabels(ctx, obj, labels, nil)
 		if err == nil {
 			return nil
 		}
@@ -421,10 +447,10 @@ func releaseSharedObjects(ctx context.Context, store sharedObjectStore, out, err
 }
 
 // sharedRevisionsToRelease selects the shared revisions that a stack no longer keeps.
-// It groups the objects with revisionGroup. In each group it keeps the revisions
-// that the stack uses, then the newest revisions up to keepTotal.
+// It keeps revisions in use. For groups still declared as shared, it also
+// keeps the newest revisions up to keepTotal.
 // Label updates change the version index, so the creation time sets the order.
-func sharedRevisionsToRelease(objects []sharedObject, inUse map[string]bool, keepTotal int, revisionGroup func(string) string) []sharedObject {
+func sharedRevisionsToRelease(objects []sharedObject, inUse map[string]bool, keepTotal int, declaredGroups set.Set[string], revisionGroup func(string) string) []sharedObject {
 	groups := make(map[string][]sharedObject)
 
 	for _, obj := range objects {
@@ -444,11 +470,14 @@ func sharedRevisionsToRelease(objects []sharedObject, inUse map[string]bool, kee
 			return strings.Compare(a.ID, b.ID)
 		})
 
-		remaining := keepTotal
+		remaining := 0
+		if declaredGroups.Contains(key) {
+			remaining = keepTotal
 
-		for _, obj := range group {
-			if inUse[obj.ID] {
-				remaining--
+			for _, obj := range group {
+				if inUse[obj.ID] {
+					remaining--
+				}
 			}
 		}
 
@@ -496,19 +525,21 @@ func stackObjectsInUse(ctx context.Context, apiClient client.APIClient, store sh
 
 // PruneSharedSecrets releases the old revisions of the shared secrets of a stack.
 // It keeps the revisions that the services of the stack use, then the newest
-// revisions up to keepTotal. revisionGroup returns the name without the content hash.
-func PruneSharedSecrets(ctx context.Context, apiClient client.APIClient, stack string, keepTotal int, revisionGroup func(string) string) error {
-	return pruneSharedObjects(ctx, apiClient, secretStore(apiClient), stack, keepTotal, revisionGroup)
+// revisions up to keepTotal for groups still declared as shared.
+// revisionGroup returns the name without the content hash.
+func PruneSharedSecrets(ctx context.Context, apiClient client.APIClient, stack string, keepTotal int, declaredGroups set.Set[string], revisionGroup func(string) string) error {
+	return pruneSharedObjects(ctx, apiClient, secretStore(apiClient), stack, keepTotal, declaredGroups, revisionGroup)
 }
 
 // PruneSharedConfigs releases the old revisions of the shared configs of a stack.
 // It keeps the revisions that the services of the stack use, then the newest
-// revisions up to keepTotal. revisionGroup returns the name without the content hash.
-func PruneSharedConfigs(ctx context.Context, apiClient client.APIClient, stack string, keepTotal int, revisionGroup func(string) string) error {
-	return pruneSharedObjects(ctx, apiClient, configStore(apiClient), stack, keepTotal, revisionGroup)
+// revisions up to keepTotal for groups still declared as shared.
+// revisionGroup returns the name without the content hash.
+func PruneSharedConfigs(ctx context.Context, apiClient client.APIClient, stack string, keepTotal int, declaredGroups set.Set[string], revisionGroup func(string) string) error {
+	return pruneSharedObjects(ctx, apiClient, configStore(apiClient), stack, keepTotal, declaredGroups, revisionGroup)
 }
 
-func pruneSharedObjects(ctx context.Context, apiClient client.APIClient, store sharedObjectStore, stack string, keepTotal int, revisionGroup func(string) string) error {
+func pruneSharedObjects(ctx context.Context, apiClient client.APIClient, store sharedObjectStore, stack string, keepTotal int, declaredGroups set.Set[string], revisionGroup func(string) string) error {
 	objects, err := listSharedObjects(ctx, store, stack)
 	if err != nil || len(objects) == 0 {
 		return err
@@ -519,7 +550,7 @@ func pruneSharedObjects(ctx context.Context, apiClient client.APIClient, store s
 		return err
 	}
 
-	for _, obj := range sharedRevisionsToRelease(objects, inUse, keepTotal, revisionGroup) {
+	for _, obj := range sharedRevisionsToRelease(objects, inUse, keepTotal, declaredGroups, revisionGroup) {
 		if err = releaseSharedObject(ctx, store, obj, stack); err != nil {
 			// A service of another stack can still use the revision. Keep it for now.
 			if isInUseError(err) {

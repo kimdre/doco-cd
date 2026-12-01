@@ -23,6 +23,7 @@ import (
 	dockerClient "github.com/moby/moby/client"
 	"go.yaml.in/yaml/v4"
 
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 
@@ -697,9 +698,22 @@ func stripSwarmContentHashSuffix(name string) string {
 	return swarmContentHashSuffixPattern.ReplaceAllString(name, "")
 }
 
+func declaredSharedSwarmGroups[T composetypes.SecretConfig | composetypes.ConfigObjConfig](objects map[string]T) set.Set[string] {
+	groups := set.New[string]()
+
+	for _, object := range objects {
+		obj := composetypes.FileObjectConfig(object)
+		if shared, _ := swarmInternal.SharedObjectEnabled(obj.Labels); shared && !obj.External.External {
+			groups.Add(stripSwarmContentHashSuffix(obj.Name))
+		}
+	}
+
+	return groups
+}
+
 // PruneStackConfigs removes old revisions of configs in a Docker Swarm stack,
 // keeping only the specified number of recent revisions.
-func PruneStackConfigs(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int) error {
+func PruneStackConfigs(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int, definitions map[string]composetypes.ConfigObjConfig) error {
 	if keepOldRevisions < 0 {
 		return nil
 	}
@@ -743,12 +757,12 @@ func PruneStackConfigs(ctx context.Context, client dockerClient.APIClient, names
 		}
 	}
 
-	return swarmInternal.PruneSharedConfigs(ctx, client, namespace, keepTotalRevisions, stripSwarmContentHashSuffix)
+	return swarmInternal.PruneSharedConfigs(ctx, client, namespace, keepTotalRevisions, declaredSharedSwarmGroups(definitions), stripSwarmContentHashSuffix)
 }
 
 // PruneStackSecrets removes old revisions of secrets in a Docker Swarm stack,
 // keeping only the specified number of recent revisions.
-func PruneStackSecrets(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int) error {
+func PruneStackSecrets(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int, definitions map[string]composetypes.SecretConfig) error {
 	if keepOldRevisions < 0 {
 		return nil
 	}
@@ -792,7 +806,7 @@ func PruneStackSecrets(ctx context.Context, client dockerClient.APIClient, names
 		}
 	}
 
-	return swarmInternal.PruneSharedSecrets(ctx, client, namespace, keepTotalRevisions, stripSwarmContentHashSuffix)
+	return swarmInternal.PruneSharedSecrets(ctx, client, namespace, keepTotalRevisions, declaredSharedSwarmGroups(definitions), stripSwarmContentHashSuffix)
 }
 
 // RestartService restarts long-running Swarm services by bumping ForceUpdate.

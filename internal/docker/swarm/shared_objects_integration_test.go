@@ -11,6 +11,7 @@ import (
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"gotest.tools/v3/assert"
 
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/docker/options"
 	"github.com/kimdre/doco-cd/internal/test"
 )
@@ -37,13 +38,15 @@ func TestSharedSwarmObjectLifecycle(t *testing.T) {
 		}
 	})
 
+	templateDriver := &swarmTypes.Driver{Name: "golang"}
+
 	create := func(stack, name, value string) {
 		t.Helper()
 
 		ns := convert.NewNamespace(stack)
 		annotations := swarmTypes.Annotations{Name: name, Labels: sharedLabels(stack)}
-		assert.NilError(t, createSecrets(ctx, dockerCLI, ns, []swarmTypes.SecretSpec{{Annotations: annotations, Data: []byte(value)}}))
-		assert.NilError(t, createConfigs(ctx, dockerCLI, ns, []swarmTypes.ConfigSpec{{Annotations: annotations, Data: []byte(value)}}))
+		assert.NilError(t, createSecrets(ctx, dockerCLI, ns, []swarmTypes.SecretSpec{{Annotations: annotations, Data: []byte(value), Templating: templateDriver}}))
+		assert.NilError(t, createConfigs(ctx, dockerCLI, ns, []swarmTypes.ConfigSpec{{Annotations: annotations, Data: []byte(value), Templating: templateDriver}}))
 	}
 
 	stores := []sharedObjectStore{secretStore(apiClient), configStore(apiClient)}
@@ -63,6 +66,24 @@ func TestSharedSwarmObjectLifecycle(t *testing.T) {
 	}
 
 	create(stackA, oldName, "first")
+
+	nsB := convert.NewNamespace(stackB)
+	annotationsB := swarmTypes.Annotations{Name: oldName, Labels: sharedLabels(stackB)}
+	otherData := []byte("different value with the same revision name")
+	assert.ErrorContains(t, createSecrets(ctx, dockerCLI, nsB, []swarmTypes.SecretSpec{{Annotations: annotationsB, Data: otherData, Templating: templateDriver}}), "with matching data")
+	assert.ErrorContains(t, createConfigs(ctx, dockerCLI, nsB, []swarmTypes.ConfigSpec{{Annotations: annotationsB, Data: otherData, Templating: templateDriver}}), "with matching data")
+	assert.ErrorContains(t, createSecrets(ctx, dockerCLI, nsB, []swarmTypes.SecretSpec{{Annotations: annotationsB, Data: []byte("first")}}), "template drivers differ")
+	assert.ErrorContains(t, createConfigs(ctx, dockerCLI, nsB, []swarmTypes.ConfigSpec{{Annotations: annotationsB, Data: []byte("first")}}), "template drivers differ")
+	checkOwners(oldName, stackA)
+
+	create(stackB, oldName, "first")
+	checkOwners(oldName, stackA, stackB)
+
+	revisionGroup := func(string) string { return base }
+	assert.NilError(t, PruneSharedSecrets(ctx, apiClient, stackB, 1, nil, revisionGroup))
+	assert.NilError(t, PruneSharedConfigs(ctx, apiClient, stackB, 1, nil, revisionGroup))
+	checkOwners(oldName, stackA)
+
 	create(stackB, oldName, "first")
 	checkOwners(oldName, stackA, stackB)
 
@@ -78,9 +99,9 @@ func TestSharedSwarmObjectLifecycle(t *testing.T) {
 
 	create(stackA, newName, "second")
 
-	revisionGroup := func(string) string { return base }
-	assert.NilError(t, PruneSharedSecrets(ctx, apiClient, stackA, 1, revisionGroup))
-	assert.NilError(t, PruneSharedConfigs(ctx, apiClient, stackA, 1, revisionGroup))
+	declared := set.New(base)
+	assert.NilError(t, PruneSharedSecrets(ctx, apiClient, stackA, 1, declared, revisionGroup))
+	assert.NilError(t, PruneSharedConfigs(ctx, apiClient, stackA, 1, declared, revisionGroup))
 	checkOwners(newName, stackA)
 	checkOwners(oldName, stackB)
 

@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,7 +18,11 @@ import (
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
+
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 )
+
+const sharedTestValue = "test-value"
 
 // fakeSharedStore keeps secrets in memory. It rejects label updates with an old
 // version and refuses to remove objects in use, like Swarm does.
@@ -86,7 +91,7 @@ func (f *fakeSharedStore) store() sharedObjectStore {
 
 			return obj, nil
 		},
-		updateLabels: func(_ context.Context, obj sharedObject, labels map[string]string) error {
+		updateLabels: func(_ context.Context, obj sharedObject, labels map[string]string, data []byte) error {
 			if hook := f.beforeUpdate; hook != nil {
 				f.beforeUpdate = nil
 				hook(f)
@@ -99,6 +104,10 @@ func (f *fakeSharedStore) store() sharedObjectStore {
 
 			if current.Version.Index != obj.Version.Index {
 				return errors.New("update out of sequence")
+			}
+
+			if data != nil && !bytes.Equal(data, []byte(sharedTestValue)) {
+				return errors.New("only updates to Labels are allowed")
 			}
 
 			f.updates++
@@ -135,7 +144,7 @@ func (f *fakeSharedStore) store() sharedObjectStore {
 
 // createFunc returns a create callback that adds the desired object, or a
 // conflict error when the name exists already.
-func (f *fakeSharedStore) createFunc(desired swarmTypes.Annotations) func(context.Context) error {
+func (f *fakeSharedStore) createFunc(desired sharedObjectSpec) func(context.Context) error {
 	return func(context.Context) error {
 		if _, ok := f.get(desired.Name); ok {
 			return fmt.Errorf("secret %s already exists: %w", desired.Name, errdefs.ErrConflict)
@@ -156,11 +165,14 @@ func sharedLabels(owners ...string) map[string]string {
 	return labels
 }
 
-func sharedAnnotations(stack string) swarmTypes.Annotations {
-	return memoryObjectAnnotations(convert.NewNamespace(stack), "password", composetypes.FileObjectConfig{
-		Name:   "shared_password_00000000",
-		Labels: map[string]string{SharedObjectLabel: "true", "team": "ops"},
-	})
+func testSharedSpec(stack string) sharedObjectSpec {
+	return sharedObjectSpec{
+		Annotations: memoryObjectAnnotations(convert.NewNamespace(stack), "password", composetypes.FileObjectConfig{
+			Name:   "shared_password_00000000",
+			Labels: map[string]string{SharedObjectLabel: "true", "team": "ops"},
+		}),
+		Data: []byte(sharedTestValue),
+	}
 }
 
 func TestSharedObjectEnabled(t *testing.T) {
@@ -285,7 +297,7 @@ func TestCheckMemoryObjectOwnerShared(t *testing.T) {
 func TestClaimSharedLabels(t *testing.T) {
 	t.Parallel()
 
-	desired := sharedAnnotations("a")
+	desired := testSharedSpec("a").Annotations
 
 	for _, tt := range []struct {
 		name    string
@@ -340,7 +352,7 @@ func TestEnsureSharedObject(t *testing.T) {
 		t.Parallel()
 
 		f := newFakeSharedStore()
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 
 		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
 
@@ -354,7 +366,7 @@ func TestEnsureSharedObject(t *testing.T) {
 
 		f := newFakeSharedStore()
 		existing := f.add("shared_password_00000000", sharedLabels("b"))
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 		desired.Labels["team"] = "dev"
 
 		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
@@ -365,15 +377,44 @@ func TestEnsureSharedObject(t *testing.T) {
 		assert.Check(t, is.Len(f.objects, 1))
 	})
 
-	t.Run("owner does not update", func(t *testing.T) {
+	t.Run("existing owner verifies data", func(t *testing.T) {
 		t.Parallel()
 
 		f := newFakeSharedStore()
 		f.add("shared_password_00000000", sharedLabels("a"))
 
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 
 		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
+		assert.Check(t, is.Equal(f.updates, 1))
+
+		desired.Data = []byte("different value")
+		assert.ErrorContains(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)), "with matching data")
+		assert.Check(t, is.Equal(f.updates, 1))
+	})
+
+	t.Run("rejects mismatched template drivers before updating", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFakeSharedStore()
+		existing := f.add("shared_password_00000000", sharedLabels("b"))
+		desired := testSharedSpec("a")
+		desired.Templating = &swarmTypes.Driver{Name: "golang"}
+
+		assert.ErrorContains(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)), "template drivers differ")
+		assert.Check(t, is.DeepEqual(sharedOwners(f.objects[existing.ID].Annotations.Labels), []string{"b"}))
+	})
+
+	t.Run("does not bypass data check with empty data", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFakeSharedStore()
+		f.add("shared_password_00000000", sharedLabels("b"))
+
+		desired := testSharedSpec("a")
+		desired.Data = nil
+
+		assert.ErrorContains(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)), "must have non-empty data")
 		assert.Check(t, is.Equal(f.updates, 0))
 	})
 
@@ -381,7 +422,7 @@ func TestEnsureSharedObject(t *testing.T) {
 		t.Parallel()
 
 		f := newFakeSharedStore()
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 		create := func(context.Context) error {
 			f.add(desired.Name, sharedLabels("b"))
 
@@ -403,7 +444,7 @@ func TestEnsureSharedObject(t *testing.T) {
 		f.beforeUpdate = func(f *fakeSharedStore) {
 			f.setLabels(existing.ID, sharedLabels("b", "c"))
 		}
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 
 		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
 		assert.Check(t, is.DeepEqual(sharedOwners(f.objects[existing.ID].Annotations.Labels), []string{"a", "b", "c"}))
@@ -417,7 +458,7 @@ func TestEnsureSharedObject(t *testing.T) {
 		f.beforeUpdate = func(f *fakeSharedStore) {
 			delete(f.objects, existing.ID)
 		}
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 
 		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
 
@@ -433,7 +474,7 @@ func TestEnsureSharedObject(t *testing.T) {
 		f := newFakeSharedStore()
 		f.add("shared_password_00000000", map[string]string{memoryObjectLabel: "true", convert.LabelNamespace: "b"})
 
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 
 		err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
 		assert.ErrorContains(t, err, "is not shared")
@@ -443,7 +484,7 @@ func TestEnsureSharedObject(t *testing.T) {
 		t.Parallel()
 
 		f := newFakeSharedStore()
-		desired := sharedAnnotations("a")
+		desired := testSharedSpec("a")
 		create := func(context.Context) error { return errors.New("boom") }
 
 		err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", create)
@@ -552,7 +593,7 @@ func TestSharedObjectClaimWaitsForLastOwnerRemoval(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
-		desired := sharedAnnotations("b")
+		desired := testSharedSpec("b")
 		f := newFakeSharedStore()
 		obj := f.add(desired.Name, sharedLabels("a"))
 		store := f.store()
@@ -627,7 +668,7 @@ func TestPruneSharedObjectsKeepsObjectsInUse(t *testing.T) {
 
 	apiClient := &serviceIdentityClient{}
 	revisionGroup := func(string) string { return "shared" }
-	assert.NilError(t, pruneSharedObjects(t.Context(), apiClient, f.store(), "a", 1, revisionGroup))
+	assert.NilError(t, pruneSharedObjects(t.Context(), apiClient, f.store(), "a", 1, set.New("shared"), revisionGroup))
 
 	retained, ok := f.get(old.ID)
 	assert.Check(t, ok)
@@ -681,10 +722,11 @@ func TestSharedRevisionsToRelease(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name      string
-		inUse     []string
-		keepTotal int
-		want      []string
+		name       string
+		inUse      []string
+		undeclared []string
+		keepTotal  int
+		want       []string
 	}{
 		{name: "keep newest", keepTotal: 1, want: []string{"p1", "p2", "p3"}},
 		{name: "keep newest two", keepTotal: 2, want: []string{"p1", "p2"}},
@@ -692,6 +734,8 @@ func TestSharedRevisionsToRelease(t *testing.T) {
 		{name: "in use exceeds keep", inUse: []string{"p1", "p2"}, keepTotal: 1, want: []string{"p3", "p4"}},
 		{name: "keep more than exist", keepTotal: 10},
 		{name: "keep none", keepTotal: 0, want: []string{"c1", "p1", "p2", "p3", "p4"}},
+		{name: "release final revision of removed definition", undeclared: []string{"cf_"}, keepTotal: 1, want: []string{"c1", "p1", "p2", "p3"}},
+		{name: "protect rollback reference to removed definition", undeclared: []string{"pw_"}, inUse: []string{"p2"}, keepTotal: 3, want: []string{"p1", "p3", "p4"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -701,7 +745,8 @@ func TestSharedRevisionsToRelease(t *testing.T) {
 				inUse[id] = true
 			}
 
-			release := sharedRevisionsToRelease(slices.Clone(objects), inUse, tt.keepTotal, group)
+			declared := set.New("pw_", "cf_").Difference(set.New(tt.undeclared...))
+			release := sharedRevisionsToRelease(slices.Clone(objects), inUse, tt.keepTotal, declared, group)
 
 			ids := make([]string, 0, len(release))
 			for _, obj := range release {

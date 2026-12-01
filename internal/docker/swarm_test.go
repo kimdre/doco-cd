@@ -121,14 +121,14 @@ func TestDeploySwarmStack(t *testing.T) {
 		}
 	})
 
-	err = PruneStackConfigs(t.Context(), dockerClient, stackName, 0)
+	err = PruneStackConfigs(t.Context(), dockerClient, stackName, 0, cfg.Configs)
 	if err != nil {
 		t.Fatalf("Failed to prune stack configs: %v", err)
 	} else {
 		t.Logf("Stack configs pruned successfully")
 	}
 
-	err = PruneStackSecrets(t.Context(), dockerClient, stackName, 0)
+	err = PruneStackSecrets(t.Context(), dockerClient, stackName, 0, cfg.Secrets)
 	if err != nil {
 		t.Fatalf("Failed to prune stack secrets: %v", err)
 	} else {
@@ -239,11 +239,11 @@ func TestSwarmConfigAndSecretRotationRetention(t *testing.T) {
 				latestSecretName = secretName
 			}
 
-			if err := PruneStackConfigs(ctx, apiClient, stackName, tc.keepOldRevisions); err != nil {
+			if err := PruneStackConfigs(ctx, apiClient, stackName, tc.keepOldRevisions, nil); err != nil {
 				t.Fatalf("failed to prune stack configs with keepOldRevisions=%d: %v", tc.keepOldRevisions, err)
 			}
 
-			if err := PruneStackSecrets(ctx, apiClient, stackName, tc.keepOldRevisions); err != nil {
+			if err := PruneStackSecrets(ctx, apiClient, stackName, tc.keepOldRevisions, nil); err != nil {
 				t.Fatalf("failed to prune stack secrets with keepOldRevisions=%d: %v", tc.keepOldRevisions, err)
 			}
 

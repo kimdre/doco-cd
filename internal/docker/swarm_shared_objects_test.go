@@ -264,11 +264,11 @@ configs:
 			t.Fatalf("failed to deploy stack %s: %v", stack, err)
 		}
 
-		if err = PruneStackSecrets(ctx, apiClient, stack, 0); err != nil {
+		if err = PruneStackSecrets(ctx, apiClient, stack, 0, cfg.Secrets); err != nil {
 			t.Fatalf("failed to prune secrets of stack %s: %v", stack, err)
 		}
 
-		if err = PruneStackConfigs(ctx, apiClient, stack, 0); err != nil {
+		if err = PruneStackConfigs(ctx, apiClient, stack, 0, cfg.Configs); err != nil {
 			t.Fatalf("failed to prune configs of stack %s: %v", stack, err)
 		}
 	}

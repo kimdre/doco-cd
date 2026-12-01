@@ -334,7 +334,8 @@ func createSecrets(ctx context.Context, dockerCLI command.Cli, namespace convert
 
 	for _, secretSpec := range secrets {
 		if isSharedObject(secretSpec.Labels) {
-			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), secretSpec.Annotations, namespace.Name(), func(ctx context.Context) error {
+			desired := sharedObjectSpec{Annotations: secretSpec.Annotations, Data: secretSpec.Data, Templating: secretSpec.Templating}
+			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), desired, namespace.Name(), func(ctx context.Context) error {
 				_, err := apiClient.SecretCreate(ctx, client.SecretCreateOptions{Spec: secretSpec})
 				return err
 			}); err != nil {
@@ -378,7 +379,8 @@ func createConfigs(ctx context.Context, dockerCLI command.Cli, namespace convert
 
 	for _, configSpec := range configs {
 		if isSharedObject(configSpec.Labels) {
-			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), configSpec.Annotations, namespace.Name(), func(ctx context.Context) error {
+			desired := sharedObjectSpec{Annotations: configSpec.Annotations, Data: configSpec.Data, Templating: configSpec.Templating}
+			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), desired, namespace.Name(), func(ctx context.Context) error {
 				_, err := apiClient.ConfigCreate(ctx, client.ConfigCreateOptions{Spec: configSpec})
 				return err
 			}); err != nil {

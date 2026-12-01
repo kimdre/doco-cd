@@ -1183,14 +1183,14 @@ services:
 	t.Cleanup(func() {
 		ctx := context.Background()
 
-		err = PruneStackConfigs(ctx, dockerClient, stackName, 0)
+		err = PruneStackConfigs(ctx, dockerClient, stackName, 0, swarmStack.Configs)
 		if err != nil {
 			t.Fatalf("Failed to prune stack configs: %v", err)
 		} else {
 			t.Logf("Stack configs pruned successfully")
 		}
 
-		err = PruneStackSecrets(ctx, dockerClient, stackName, 0)
+		err = PruneStackSecrets(ctx, dockerClient, stackName, 0, swarmStack.Secrets)
 		if err != nil {
 			t.Fatalf("Failed to prune stack secrets: %v", err)
 		} else {

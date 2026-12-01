@@ -124,8 +124,8 @@ A shared object must meet these conditions:
 
     If `DB_PASSWORD` has the same value in both stacks, both stacks use one secret named like `shared_db_password_<hash>`.
 
-doco-cd names a shared object `<name>_<hash>`. The hash comes from the value, so stacks with the same value use the same object.
-Stacks with different values use different objects.
+doco-cd names a shared object `<name>_<hash>`. Stacks reuse an existing object only if its full value and template driver match.
+If the generated name matches but the value or template driver differs, deployment fails instead of reusing the wrong object.
 
 doco-cd adds the label `#!yaml cd.doco.swarm.owner.<stack>: "true"` to a shared object for each stack that uses it.
 A shared object does not get the `com.docker.stack.namespace` label of a stack.
@@ -136,7 +136,9 @@ The other stacks continue to use the old object until their value changes too.
 
 doco-cd prunes shared objects for each stack with the retention of that stack.
 It keeps the revisions that the services of the stack use. A revision of the previous service spec also counts, so a rollback can still use it.
-For each older revision, doco-cd removes only the owner label of the stack.
+Retention keeps extra revisions only while the stack still declares the object as shared.
+If the stack drops the definition, doco-cd releases its claim once neither service spec uses the revision.
+When releasing a claim, doco-cd removes only the owner label of the stack.
 It removes the object when no owner is left and no service uses it.
 If a service still uses the object, doco-cd keeps it and tries again at the next prune of a stack that owns it.
 A retention of `-1` disables this pruning.
@@ -146,7 +148,7 @@ Manage stacks that share objects with one doco-cd instance. Separate instances d
 
 To convert an object of one stack to a shared object, add the label in that stack and deploy it. Then add the object to the other stacks.
 A deployment fails if it tries to share an object that another stack owns without the label.
-To convert a shared object back, remove it from all other stacks first, then remove the label.
+To convert a shared object back, remove it from all other stacks first. Wait until pruning releases their claims, then remove the label from the remaining stack.
 
 !!! warning
     `docker stack rm` does not remove shared objects, because they do not have the label of the stack.

@@ -88,7 +88,7 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 	if configRetention >= 0 {
 		req.phase.Set("pruning stack configs")
 
-		if err = PruneStackConfigs(ctx, req.request.DockerCLI.Client(), deployConfig.Name, configRetention); err != nil {
+		if err = PruneStackConfigs(ctx, req.request.DockerCLI.Client(), deployConfig.Name, configRetention, cfg.Configs); err != nil {
 			return fmt.Errorf("failed to prune stack configs: %w", err)
 		}
 	} else {
@@ -98,7 +98,7 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 	if secretRetention >= 0 {
 		req.phase.Set("pruning stack secrets")
 
-		if err = PruneStackSecrets(ctx, req.request.DockerCLI.Client(), deployConfig.Name, secretRetention); err != nil {
+		if err = PruneStackSecrets(ctx, req.request.DockerCLI.Client(), deployConfig.Name, secretRetention, cfg.Secrets); err != nil {
 			return fmt.Errorf("failed to prune stack secrets: %w", err)
 		}
 	} else {
