@@ -7,11 +7,8 @@ import (
 	"time"
 )
 
-// TestGitSubmoduleDeployment checks that a repository whose stack depends on a
-// file inside a git submodule deploys: the compose config source lives in the
-// submodule, so the stack cannot be built unless the submodule was
-// materialized during checkout. The submodule is registered with a relative
-// URL, which historically required the git binary to resolve.
+// TestGitSubmoduleDeployment checks that a relative submodule URL works on the
+// first deploy and that moving only the submodule pointer updates the stack.
 func TestGitSubmoduleDeployment(t *testing.T) {
 	t.Parallel()
 
@@ -28,7 +25,22 @@ func TestGitSubmoduleDeployment(t *testing.T) {
 
 	h.Start()
 
+	var firstID string
+
 	h.WaitFor(2*time.Minute, "app container from submodule-backed stack", func() bool {
-		return h.ContainerID(stack, service) != ""
+		firstID = h.ContainerID(stack, service)
+		return firstID != ""
 	})
+
+	const want = "from the updated submodule"
+
+	shared.Write(map[string]string{"shared.txt": want + "\n"})
+	h.SetSubmoduleGitlink("shared", shared.Commit("e2e: update submodule fixture"))
+	h.RepoPush("e2e: move submodule pointer")
+
+	h.WaitForContainerRecreate(stack, service, firstID, 2*time.Minute)
+
+	if got := h.ExecOutput(h.ContainerID(stack, service), "cat", "/shared.txt"); got != want {
+		t.Fatalf("mounted config = %q, want %q", got, want)
+	}
 }

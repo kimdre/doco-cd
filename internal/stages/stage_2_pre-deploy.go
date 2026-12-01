@@ -609,15 +609,15 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 				return err
 			}
 
-			changedFiles := docker.GetPathsFromGitChangedFiles(gitChangedFiles, s.Repository.PathExternal)
-
 			type projectChanges struct {
 				changed []docker.Change
 				ignored docker.IgnoredInfo
 			}
 
 			mappedChanges, mapErr := measurePreDeployOperation(stageLog, "project_change_mapping", func() (projectChanges, error) {
-				changed, ignored, changeErr := docker.ProjectFilesHaveChanges(s.Repository.PathExternal, changedFiles, s.Docker.Project)
+				changed, ignored, changeErr := docker.ProjectFilesHaveChanges(
+					s.Repository.PathExternal, gitChangedFiles, s.Docker.Project, s.AppConfig.GitCloneSubmodules,
+				)
 
 				return projectChanges{changed: changed, ignored: ignored}, changeErr
 			})

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 
 	"github.com/kimdre/doco-cd/internal/filesystem"
 )
@@ -40,9 +41,11 @@ func TestProjectPathFilter(t *testing.T) {
 		// buildProject gets the repository root and returns the project to filter for.
 		buildProject func(t *testing.T, repoPath string) *types.Project
 		// wantNilFilter expects no filter at all, meaning every commit is relevant.
-		wantNilFilter bool
-		matching      []string
-		notMatching   []string
+		wantNilFilter    bool
+		matching         []string
+		notMatching      []string
+		matchingGitlinks []string
+		otherGitlinks    []string
 	}{
 		{
 			name: "compose file, env file and config of the stack",
@@ -205,6 +208,51 @@ func TestProjectPathFilter(t *testing.T) {
 			},
 			wantNilFilter: true,
 		},
+		{
+			name: "submodule pointer at or above the stack files",
+			buildProject: func(t *testing.T, repoPath string) *types.Project {
+				t.Helper()
+
+				workingDir := mkDir(t, filepath.Join(repoPath, "stacks", "a"))
+				confDir := mkDir(t, filepath.Join(repoPath, "vendor", "lib", "conf"))
+
+				return &types.Project{
+					WorkingDir:   workingDir,
+					ComposeFiles: []string{writeFile(t, filepath.Join(workingDir, "compose.yaml"))},
+					Services: types.Services{
+						"svc": {
+							Name: "svc",
+							Volumes: []types.ServiceVolumeConfig{
+								{Type: "bind", Source: confDir, Target: "/conf"},
+							},
+						},
+					},
+				}
+			},
+			matchingGitlinks: []string{
+				// Gitlinks that contain the bind mounted directory.
+				"vendor/lib",
+				"vendor",
+				// A gitlink at the bind mounted directory itself.
+				"vendor/lib/conf",
+				// Gitlinks that contain the whole stack.
+				"stacks/a",
+				"stacks",
+			},
+			notMatching: []string{
+				"vendor/lib",
+				"vendor/lib/conf",
+				"stacks/a",
+			},
+			otherGitlinks: []string{
+				"vendor/li",
+				"vendor/lib2",
+				"vendor/other",
+				"stacks/b",
+				"stacks/ab",
+				"stacks/a/compose",
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -230,14 +278,26 @@ func TestProjectPathFilter(t *testing.T) {
 			}
 
 			for _, p := range tc.matching {
-				if !filter(p) {
+				if !filter(p, filemode.Regular) {
 					t.Errorf("expected %q to match", p)
 				}
 			}
 
 			for _, p := range tc.notMatching {
-				if filter(p) {
+				if filter(p, filemode.Regular) {
 					t.Errorf("expected %q not to match", p)
+				}
+			}
+
+			for _, p := range tc.matchingGitlinks {
+				if !filter(p, filemode.Submodule) {
+					t.Errorf("expected gitlink %q to match", p)
+				}
+			}
+
+			for _, p := range tc.otherGitlinks {
+				if filter(p, filemode.Submodule) {
+					t.Errorf("expected gitlink %q not to match", p)
 				}
 			}
 		})
