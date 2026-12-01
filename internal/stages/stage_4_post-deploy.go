@@ -71,7 +71,7 @@ func (s *StageManager) deployedCommitDetails(stageLog *slog.Logger) (string, []g
 		}
 	}
 
-	var pathFilter func(string) bool
+	var pathFilter git.PathFilter
 
 	if s.DeployState.DeployedCommit != "" {
 		// Only commits that touch the files of this stack belong in its changelog, so a

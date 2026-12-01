@@ -896,9 +896,7 @@ func BenchmarkUnchangedAutoDiscoveredStack(b *testing.B) {
 				b.Fatal(err)
 			}
 
-			changed := docker.GetPathsFromGitChangedFiles(files, root)
-
-			changes, ignored, err := docker.ProjectFilesHaveChanges(root, changed, s.Docker.Project)
+			changes, ignored, err := docker.ProjectFilesHaveChanges(root, files, s.Docker.Project, s.AppConfig.GitCloneSubmodules)
 			if err != nil || len(changes) != 0 || !ignored.IsEmpty() {
 				b.Fatalf("unexpected change mapping: %v, %v, %v", changes, ignored, err)
 			}

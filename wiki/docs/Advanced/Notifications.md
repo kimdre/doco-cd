@@ -184,7 +184,8 @@ A few changes cannot be attributed to a stack and are therefore not listed:
 
 - Files pulled in with `include:` or `extends: file:`, because Compose resolves them away and the loaded project no longer names them.
 - Services of a profile that is not active, their files do not belong to the deployed stack.
-- Stacks that live in a Git submodule, a submodule bump only changes the submodule path in the parent repository.
+
+A commit that changes a submodule pointer is listed when the submodule contains a path the stack uses or is inside a directory the stack uses. The changelog shows the pointer change, not the individual commits inside the submodule.
 
 A build context matches everything below it, so a second stack placed inside the build context of another one shows up in both changelogs.
 

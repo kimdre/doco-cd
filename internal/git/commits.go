@@ -35,9 +35,15 @@ func (f treeDiffFile) Hash() plumbing.Hash     { return f.hash }
 func (f treeDiffFile) Mode() filemode.FileMode { return f.mode }
 func (f treeDiffFile) Path() string            { return f.path }
 
-// diffFileFromChangeEntry converts a ChangeEntry to a diff.File if it represents a file change.
+// diffFileFromChangeEntry converts a ChangeEntry to a diff.File if it represents a file or gitlink change.
+// Gitlinks (submodule pointers) are kept with mode filemode.Submodule, so callers can map a moved
+// submodule pointer to the project paths that it affects. Other entries, for example trees, return nil.
 func diffFileFromChangeEntry(entry object.ChangeEntry) diff.File {
-	if entry.Name == "" || !entry.TreeEntry.Mode.IsFile() {
+	if entry.Name == "" {
+		return nil
+	}
+
+	if !entry.TreeEntry.Mode.IsFile() && entry.TreeEntry.Mode != filemode.Submodule {
 		return nil
 	}
 
@@ -406,11 +412,14 @@ func loadParents(repo *git.Repository, c *object.Commit) ([]*object.Commit, erro
 	return parents, nil
 }
 
+// PathFilter matches a repository-relative path and its Git tree entry mode.
+type PathFilter func(path string, mode filemode.FileMode) bool
+
 // changesPaths reports whether c changed a path pathFilter matches, compared against its
 // real parents. A merge only counts when it differs from every parent, the same rule
 // `git log -- <paths>` applies: a merge that took the files from one side unchanged did not
 // change them, the commits of that side did, and those are part of the range themselves.
-func changesPaths(repo *git.Repository, c *object.Commit, pathFilter func(string) bool) (bool, error) {
+func changesPaths(repo *git.Repository, c *object.Commit, pathFilter PathFilter) (bool, error) {
 	tree, err := c.Tree()
 	if err != nil {
 		return false, fmt.Errorf("failed to read tree of %s: %w", c.Hash, err)
@@ -450,15 +459,15 @@ func changesPaths(repo *git.Repository, c *object.Commit, pathFilter func(string
 	return true, nil
 }
 
-func treeChangesPaths(from, to *object.Tree, pathFilter func(string) bool) (bool, error) {
+func treeChangesPaths(from, to *object.Tree, pathFilter PathFilter) (bool, error) {
 	changes, err := object.DiffTree(from, to)
 	if err != nil {
 		return false, fmt.Errorf("failed to diff trees: %w", err)
 	}
 
 	for _, change := range changes {
-		if (change.From.Name != "" && pathFilter(change.From.Name)) ||
-			(change.To.Name != "" && pathFilter(change.To.Name)) {
+		if (change.From.Name != "" && pathFilter(change.From.Name, change.From.TreeEntry.Mode)) ||
+			(change.To.Name != "" && pathFilter(change.To.Name, change.To.TreeEntry.Mode)) {
 			return true, nil
 		}
 	}
@@ -474,7 +483,7 @@ func treeChangesPaths(from, to *object.Tree, pathFilter func(string) bool) (bool
 // gets a changelog of its own files instead of everything that happened in the repository.
 // Paths are relative to the root of the repository. The cap counts the commits that pass
 // the filter, and a nil filter returns the whole range.
-func GetCommitsBetween(log *slog.Logger, repo *git.Repository, oldHash, newHash plumbing.Hash, maxCommits int, pathFilter func(string) bool) ([]CommitInfo, error) {
+func GetCommitsBetween(log *slog.Logger, repo *git.Repository, oldHash, newHash plumbing.Hash, maxCommits int, pathFilter PathFilter) ([]CommitInfo, error) {
 	newCommit, err := repo.CommitObject(newHash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read commit log from %s: %w", newHash, err)

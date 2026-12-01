@@ -788,7 +788,7 @@ func TestHasChangedConfigs(t *testing.T) {
 				t.Fatalf("Failed to get ignore config: %v", err)
 			}
 
-			changes, ignored := HasChangedConfigs(repoRoot, tc.changePath, tc.project, ignoreCfg)
+			changes, ignored := hasChangedConfigs(changedPathMatcher(repoRoot, tc.changePath, nil), tc.project, ignoreCfg)
 
 			slices.Sort(changes)
 			slices.Sort(tc.ExpectedChanges)
@@ -1021,7 +1021,7 @@ func TestHasChangedSecrets(t *testing.T) {
 				t.Fatalf("Failed to get ignore config: %v", err)
 			}
 
-			changes, ignored := HasChangedSecrets(repoRoot, tc.changePath, tc.project, ignoreCfg)
+			changes, ignored := hasChangedSecrets(changedPathMatcher(repoRoot, tc.changePath, nil), tc.project, ignoreCfg)
 
 			slices.Sort(changes)
 			slices.Sort(tc.ExpectedChanges)
@@ -1281,7 +1281,7 @@ func TestHasChangedBindMounts(t *testing.T) {
 				t.Fatalf("Failed to get ignore config: %v", err)
 			}
 
-			changes, ignored := HasChangedBindMounts(repoRoot, tc.changePath, tc.project, ignoreCfg)
+			changes, ignored := hasChangedBindMounts(changedPathMatcher(repoRoot, tc.changePath, nil), tc.project, ignoreCfg)
 
 			slices.Sort(changes)
 			slices.Sort(tc.ExpectedChanges)
@@ -1410,7 +1410,7 @@ func TestHasChangedEnvFiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			changes, err := HasChangedEnvFiles(repoRoot, tc.changePath, tc.project, nil)
+			changes, err := hasChangedEnvFiles(changedPathMatcher(repoRoot, tc.changePath, nil), tc.project, nil)
 			if err != nil {
 				t.Fatalf("Failed to check for changed env files: %v", err)
 			}
@@ -1556,7 +1556,7 @@ func TestHasChangedBuildFiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			changes, err := HasChangedBuildFiles(repoRoot, tc.changePath, tc.project, nil)
+			changes, err := hasChangedBuildFiles(changedPathMatcher(repoRoot, tc.changePath, nil), tc.project, nil)
 			if err != nil {
 				t.Fatalf("Failed to check for changed env files: %v", err)
 			}
@@ -1689,9 +1689,7 @@ func TestProjectFilesHaveChanges(t *testing.T) {
 				t.Fatalf("Failed to load compose file: %v", err)
 			}
 
-			changedFiles := GetPathsFromGitChangedFiles(gitChangedFiles, tmpDir)
-
-			changes, _, err := ProjectFilesHaveChanges(tmpDir, changedFiles, project)
+			changes, _, err := ProjectFilesHaveChanges(tmpDir, gitChangedFiles, project, false)
 			if err != nil {
 				t.Fatalf("Failed to get project changes: %v", err)
 			}
@@ -1872,7 +1870,7 @@ func TestProjectFilesHaveChanges_withoutGitRepo(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			changes, ignored, err := ProjectFilesHaveChanges(repoRoot, tc.changedFiles, tc.project)
+			changes, ignored, err := projectFilesHaveChanges(changedPathMatcher(repoRoot, tc.changedFiles, nil), tc.project)
 			if err != nil {
 				t.Fatalf("Failed to get project changes: %v", err)
 			}

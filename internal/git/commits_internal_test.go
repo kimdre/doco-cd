@@ -10,6 +10,7 @@ import (
 	"github.com/go-git/go-billy/v5/memfs"
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
 )
@@ -445,8 +446,8 @@ func commitFileAt(t *testing.T, wt *gogit.Worktree, relPath, content, msg string
 }
 
 // stackPathFilter matches everything below dir, like the filter a compose project produces.
-func stackPathFilter(dir string) func(string) bool {
-	return func(p string) bool {
+func stackPathFilter(dir string) PathFilter {
+	return func(p string, _ filemode.FileMode) bool {
 		return strings.HasPrefix(p, dir+"/")
 	}
 }
@@ -505,7 +506,7 @@ func TestGetCommitsBetween_PathFilter(t *testing.T) {
 	}
 
 	// A filter matching a single file only takes the commits that changed that file.
-	single, err := GetCommitsBetween(testLogger(), repo, first, stackAEnv, 50, func(p string) bool {
+	single, err := GetCommitsBetween(testLogger(), repo, first, stackAEnv, 50, func(p string, _ filemode.FileMode) bool {
 		return p == "stacks/a/compose.yaml"
 	})
 	if err != nil {
@@ -580,7 +581,7 @@ func TestGetCommitsBetween_ScanLimit(t *testing.T) {
 	t.Cleanup(func() { maxScannedCommits = original })
 
 	// Nothing matches the filter, so the walk only ends at the scan limit.
-	got, err := GetCommitsBetween(testLogger(), repo, h[0], h[9], 50, func(string) bool { return false })
+	got, err := GetCommitsBetween(testLogger(), repo, h[0], h[9], 50, func(string, filemode.FileMode) bool { return false })
 	if err != nil {
 		t.Fatalf("GetCommitsBetween: %v", err)
 	}

@@ -187,8 +187,7 @@ func (s *StageManager) localProjectInputs(project *types.Project) error {
 
 	// outsideRepository reports whether p is a host path outside the
 	// repository checkout, such as a media directory or the Docker socket.
-	// The full pre-deploy path ignores those too (see
-	// docker.HasChangedBindMounts), so they cannot change its outcome.
+	// The full pre-deploy check also ignores those paths.
 	outsideRepository := func(p string) bool {
 		if p == "" || strings.Contains(p, ":") {
 			return false

@@ -10,9 +10,11 @@ import (
 	"strings"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 
 	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/filesystem"
+	"github.com/kimdre/doco-cd/internal/git"
 )
 
 // projectFile is a single path of the file set a compose project resolves to.
@@ -41,6 +43,15 @@ func absProjectPath(p *types.Project, path string) string {
 	}
 
 	return filepath.Clean(path)
+}
+
+// buildDockerfilePath resolves a relative Dockerfile against the build context, not the project directory.
+func buildDockerfilePath(build *types.BuildConfig) string {
+	if build.Dockerfile == "" || filepath.IsAbs(build.Dockerfile) {
+		return build.Dockerfile
+	}
+
+	return filepath.Join(build.Context, build.Dockerfile)
 }
 
 // add resolves path against the working directory of the project if it is relative
@@ -125,13 +136,7 @@ func serviceFiles(p *types.Project) ([]projectFile, error) {
 			continue
 		}
 
-		if s.Build.Dockerfile != "" {
-			if filepath.IsAbs(s.Build.Dockerfile) {
-				files.add(p, s.Build.Dockerfile, false)
-			} else {
-				files.add(p, filepath.Join(s.Build.Context, s.Build.Dockerfile), false)
-			}
-		}
+		files.add(p, buildDockerfilePath(s.Build), false)
 
 		for _, secret := range s.Build.Secrets {
 			if secret.Source == "" {
@@ -248,10 +253,11 @@ func projectRepoPaths(repoPath string, p *types.Project) (files, dirs []string, 
 	return files, dirs, false, nil
 }
 
-// ProjectPathFilter builds a filter for git.LogOptions.PathFilter that matches the file
+// ProjectPathFilter builds a git.PathFilter that matches the file
 // set of a compose project, so a commit log can be reduced to the commits that touch this
 // stack. go-git reports paths relative to the root of the repository, so the file set is
 // converted to that form. Files match exactly, directories match everything below them.
+// A gitlink also matches if it contains any of the project paths.
 //
 // repoPath is the path to the repository on the docker host, like the absolute paths in
 // types.Project.
@@ -266,7 +272,7 @@ func projectRepoPaths(repoPath string, p *types.Project) (files, dirs []string, 
 // The returned filter is nil when the project covers the repository root or resolves to no
 // path inside the repository. Both match every path, so filtering would only cost tree
 // diffs, and callers read a nil filter as "do not filter".
-func ProjectPathFilter(repoPath string, p *types.Project, extraRepoPaths ...string) (func(string) bool, error) {
+func ProjectPathFilter(repoPath string, p *types.Project, extraRepoPaths ...string) (git.PathFilter, error) {
 	if p == nil {
 		return nil, nil
 	}
@@ -290,14 +296,26 @@ func ProjectPathFilter(repoPath string, p *types.Project, extraRepoPaths ...stri
 	}
 
 	files := set.New(filePaths...)
+	dirs := set.New(dirPaths...)
 
 	prefixes := make([]string, 0, len(dirPaths))
 	for _, d := range dirPaths {
 		prefixes = append(prefixes, d+"/")
 	}
 
-	return func(path string) bool {
-		if files.Contains(path) {
+	// A tree diff reports a moved submodule pointer as one gitlink entry, not as the files
+	// in the submodule. The stack can use those files, so a changed path that is a
+	// referenced directory or a parent of a referenced path also matches.
+	ancestors := set.New[string]()
+
+	for _, p := range slices.Concat(filePaths, dirPaths) {
+		for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			ancestors.Add(dir)
+		}
+	}
+
+	return func(path string, mode filemode.FileMode) bool {
+		if files.Contains(path) || (mode == filemode.Submodule && (dirs.Contains(path) || ancestors.Contains(path))) {
 			return true
 		}
 

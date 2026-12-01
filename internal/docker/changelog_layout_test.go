@@ -48,6 +48,8 @@ type changelogLayout struct {
 	want []string
 	// note documents why a layout behaves the way it does.
 	note string
+	// oracleDiffers skips the comparison with `git log` and says why the result differs.
+	oracleDiffers string
 }
 
 // layoutRepo is the repository of a layout, built with go-git.
@@ -797,13 +799,17 @@ secrets:
 			},
 			steps: []layoutStep{
 				{msg: "touch b", write: map[string]string{"stacks/b/compose.yaml": stackBCompose + "# b\n"}},
+				{msg: "add unrelated file at the future submodule path", write: map[string]string{"sub": "notes\n"}},
+				{msg: "remove unrelated file", remove: []string{"sub"}},
 				{fn: addSubmoduleStack},
 				{fn: bumpSubmoduleStack},
 			},
 			workingDir:   "sub/stacks/a",
 			composeFiles: []string{"sub/stacks/a/compose.yaml"},
-			want:         []string{},
-			note:         "GAP: a submodule bump changes the gitlink path 'sub', never a path inside the stack",
+			want:         []string{"bump submodule", "add submodule"},
+			note:         "a submodule commit changes only the gitlink path 'sub', which is a parent of the stack files",
+			oracleDiffers: "`git log -- sub/stacks/a/compose.yaml` does not match the gitlink 'sub', " +
+				"because git does not look into submodules for a pathspec below them",
 		},
 		{
 			name: "env var in the bind mount source",
@@ -872,6 +878,12 @@ func TestChangelogFilterLayouts(t *testing.T) {
 
 			if !slices.Equal(got, l.want) {
 				t.Errorf("changelog mismatch\n got: %v\nwant: %v", got, l.want)
+			}
+
+			if l.oracleDiffers != "" {
+				t.Log("skipping the comparison against git log: " + l.oracleDiffers)
+
+				return
 			}
 
 			// go-git approximates `git log -- <paths>`, so the result is also compared to

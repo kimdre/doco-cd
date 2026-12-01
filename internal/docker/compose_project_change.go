@@ -1,12 +1,12 @@
 package docker
 
 import (
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/diff"
 
 	"github.com/kimdre/doco-cd/internal/common/types/set"
@@ -15,34 +15,53 @@ import (
 	gitInternal "github.com/kimdre/doco-cd/internal/git"
 )
 
-func GetPathsFromGitChangedFiles(changedFiles []gitInternal.ChangedFile, basePath string) []string {
-	var absPaths []string
-
-	basePath = filepath.Clean(basePath)
-
+func pathsFromGitChanges(changedFiles []gitInternal.ChangedFile, repoPath string, includeSubmodules bool) (files, gitlinks []string) {
 	for _, f := range changedFiles {
-		checkPaths := []diff.File{f.From, f.To}
-
-		for _, checkPath := range checkPaths {
-			if checkPath == nil {
+		for _, entry := range [2]diff.File{f.From, f.To} {
+			if entry == nil {
 				continue
 			}
 
-			p := filepath.Clean(checkPath.Path())
-
+			p := filepath.Clean(entry.Path())
 			if !filepath.IsAbs(p) {
-				p = filepath.Join(basePath, p)
+				p = filepath.Join(repoPath, p)
 			}
 
-			absPaths = append(absPaths, p)
+			if entry.Mode() != filemode.Submodule {
+				files = append(files, p)
+			} else if includeSubmodules {
+				gitlinks = append(gitlinks, p)
+			}
 		}
 	}
 
-	return slice.Unique(absPaths)
+	return slice.Unique(files), slice.Unique(gitlinks)
 }
 
-// HasChangedConfigs checks if any files used in docker compose `configs:` definitions have changed using the Git status.
-func HasChangedConfigs(repoPathExternal string, paths []string, project *types.Project, ignoreCfg projectIgnoreCfg) ([]string, []string) {
+func changedPathMatcher(repoPath string, files, gitlinks []string) func(string) bool {
+	return func(ref string) bool {
+		if ref == "" || !filesystem.InBasePath(repoPath, ref) {
+			return false
+		}
+
+		for _, p := range files {
+			if filesystem.InBasePath(ref, p) {
+				return true
+			}
+		}
+
+		// A gitlink covers the whole submodule, not just its root path.
+		for _, p := range gitlinks {
+			if filesystem.InBasePath(ref, p) || filesystem.InBasePath(p, ref) {
+				return true
+			}
+		}
+
+		return false
+	}
+}
+
+func hasChangedConfigs(pathChanged func(string) bool, project *types.Project, ignoreCfg projectIgnoreCfg) ([]string, []string) {
 	configToServicesMap := make(map[string][]string)
 
 	for name, s := range project.Services {
@@ -59,21 +78,15 @@ func HasChangedConfigs(repoPathExternal string, paths []string, project *types.P
 	for cfgName, c := range project.Configs {
 		// The content digest label handles changes in environment and content configs.
 		// See ApplyContentDigestLabels.
-		if c.File == "" {
+		if !pathChanged(c.File) {
 			continue
 		}
 
-		for _, p := range paths {
-			// ignore change outside repo
-			if filesystem.InBasePath(c.File, p) &&
-				filesystem.InBasePath(repoPathExternal, c.File) {
-				for _, svcName := range configToServicesMap[cfgName] {
-					if !checkIsIgnoreByCfg(ignoreCfg, svcName, changeScopeConfigs, cfgName) {
-						changedServices = append(changedServices, svcName)
-					} else {
-						ignoredServices = append(ignoredServices, svcName)
-					}
-				}
+		for _, svcName := range configToServicesMap[cfgName] {
+			if !checkIsIgnoreByCfg(ignoreCfg, svcName, changeScopeConfigs, cfgName) {
+				changedServices = append(changedServices, svcName)
+			} else {
+				ignoredServices = append(ignoredServices, svcName)
 			}
 		}
 	}
@@ -81,8 +94,7 @@ func HasChangedConfigs(repoPathExternal string, paths []string, project *types.P
 	return getChangeAndIgnore(changedServices, ignoredServices)
 }
 
-// HasChangedSecrets checks if any files used in docker compose `secrets:` definitions have changed using the Git status.
-func HasChangedSecrets(repoPathExternal string, paths []string, project *types.Project, ignoreCfg projectIgnoreCfg) ([]string, []string) {
+func hasChangedSecrets(pathChanged func(string) bool, project *types.Project, ignoreCfg projectIgnoreCfg) ([]string, []string) {
 	secretsToServicesMap := make(map[string][]string)
 
 	for name, s := range project.Services {
@@ -99,21 +111,15 @@ func HasChangedSecrets(repoPathExternal string, paths []string, project *types.P
 	for secretName, s := range project.Secrets {
 		// The content digest label handles changes in environment and content secrets.
 		// See ApplyContentDigestLabels.
-		if s.File == "" {
+		if !pathChanged(s.File) {
 			continue
 		}
 
-		for _, p := range paths {
-			// ignore change outside repo
-			if filesystem.InBasePath(s.File, p) &&
-				filesystem.InBasePath(repoPathExternal, s.File) {
-				for _, svcName := range secretsToServicesMap[secretName] {
-					if !checkIsIgnoreByCfg(ignoreCfg, svcName, changeScopeSecrets, secretName) {
-						changedServices = append(changedServices, svcName)
-					} else {
-						ignoredServices = append(ignoredServices, svcName)
-					}
-				}
+		for _, svcName := range secretsToServicesMap[secretName] {
+			if !checkIsIgnoreByCfg(ignoreCfg, svcName, changeScopeSecrets, secretName) {
+				changedServices = append(changedServices, svcName)
+			} else {
+				ignoredServices = append(ignoredServices, svcName)
 			}
 		}
 	}
@@ -121,51 +127,39 @@ func HasChangedSecrets(repoPathExternal string, paths []string, project *types.P
 	return getChangeAndIgnore(changedServices, ignoredServices)
 }
 
-// HasChangedBindMounts checks if any files used in docker compose `volumes:` definitions with type `bind` have changed using the Git status.
-func HasChangedBindMounts(repoPathExternal string, paths []string, project *types.Project, ignoreCfg projectIgnoreCfg) ([]string, []string) {
+func hasChangedBindMounts(pathChanged func(string) bool, project *types.Project, ignoreCfg projectIgnoreCfg) ([]string, []string) {
 	var (
 		changedServices []string
 		ignoredServices []string
 	)
 
 	for _, s := range project.Services {
-	out:
 		for _, v := range s.Volumes {
-			if v.Type == "bind" && v.Source != "" {
-				for _, p := range paths {
-					// ignore change outside repo
-					if filesystem.InBasePath(v.Source, p) &&
-						filesystem.InBasePath(repoPathExternal, v.Source) {
-						if !checkIsIgnoreByCfg(ignoreCfg, s.Name, changeScopeBindMounts, v.Target) {
-							changedServices = append(changedServices, s.Name)
-						} else {
-							ignoredServices = append(ignoredServices, s.Name)
-						}
-
-						break out
-					}
-				}
+			if v.Type != types.VolumeTypeBind || !pathChanged(v.Source) {
+				continue
 			}
+
+			if !checkIsIgnoreByCfg(ignoreCfg, s.Name, changeScopeBindMounts, v.Target) {
+				changedServices = append(changedServices, s.Name)
+			} else {
+				ignoredServices = append(ignoredServices, s.Name)
+			}
+
+			break
 		}
 	}
 
 	return getChangeAndIgnore(changedServices, ignoredServices)
 }
 
-// HasChangedEnvFiles checks if any files used in docker compose `env_file:` definitions have changed using the Git status.
-func HasChangedEnvFiles(repoPathExternal string, paths []string, project *types.Project, _ projectIgnoreCfg) ([]string, []string) {
+func hasChangedEnvFiles(pathChanged func(string) bool, project *types.Project, _ projectIgnoreCfg) ([]string, []string) {
 	var changedServices []string
 
 	for _, s := range project.Services {
-	out:
 		for _, envFile := range s.EnvFiles {
-			for _, p := range paths {
-				// ignore change outside repo
-				if filesystem.InBasePath(envFile.Path, p) &&
-					filesystem.InBasePath(repoPathExternal, envFile.Path) {
-					changedServices = append(changedServices, s.Name)
-					break out
-				}
+			if pathChanged(envFile.Path) {
+				changedServices = append(changedServices, s.Name)
+				break
 			}
 		}
 	}
@@ -173,62 +167,40 @@ func HasChangedEnvFiles(repoPathExternal string, paths []string, project *types.
 	return slice.Unique(changedServices), nil
 }
 
-// HasChangedBuildFiles checks if any files used as build context in docker compose `build:` definitions have changed using the Git status.
-// This includes any file within the build context directory for each service. If a changed file is within a build context, it returns true.
-func HasChangedBuildFiles(repoPathExternal string, paths []string, project *types.Project, _ projectIgnoreCfg) ([]string, []string) {
+func buildReferencedPaths(project *types.Project, build *types.BuildConfig) []string {
+	if build == nil {
+		return nil
+	}
+
+	var paths []string
+
+	add := func(p string) {
+		if p != "" {
+			paths = append(paths, absProjectPath(project, p))
+		}
+	}
+
+	add(build.Context)
+
+	for _, p := range build.AdditionalContexts {
+		add(p)
+	}
+
+	for _, secret := range build.Secrets {
+		add(secret.Source)
+	}
+
+	add(buildDockerfilePath(build))
+
+	return paths
+}
+
+func hasChangedBuildFiles(pathChanged func(string) bool, project *types.Project, _ projectIgnoreCfg) ([]string, []string) {
 	var changedServices []string
 
 	for _, s := range project.Services {
-		if s.Build == nil {
-			continue
-		}
-
-		buildContext := s.Build.Context
-		additionalContexts := s.Build.AdditionalContexts
-		dockerFile := s.Build.Dockerfile
-		buildSecrets := s.Build.Secrets
-
-		if buildContext == "" && len(additionalContexts) == 0 && dockerFile == "" && len(buildSecrets) == 0 {
-			continue
-		}
-
-		var contexts []string
-
-		if buildContext != "" {
-			contexts = append(contexts, buildContext)
-		}
-
-		for _, v := range additionalContexts {
-			if v != "" {
-				contexts = append(contexts, v)
-			}
-		}
-
-		for _, secret := range buildSecrets {
-			if secret.Source != "" {
-				contexts = append(contexts, secret.Source)
-			}
-		}
-
-		if dockerFile != "" {
-			contexts = append(contexts, dockerFile)
-		}
-
-	out:
-
-		for _, ctxFile := range contexts {
-			if !path.IsAbs(ctxFile) {
-				ctxFile = filepath.Join(project.WorkingDir, ctxFile)
-			}
-
-			for _, p := range paths {
-				// ignore change outside repo
-				if filesystem.InBasePath(ctxFile, p) &&
-					filesystem.InBasePath(repoPathExternal, ctxFile) {
-					changedServices = append(changedServices, s.Name)
-					break out
-				}
-			}
+		if slices.ContainsFunc(buildReferencedPaths(project, s.Build), pathChanged) {
+			changedServices = append(changedServices, s.Name)
 		}
 	}
 
@@ -306,17 +278,24 @@ type SignalService struct {
 	Signal      string `json:"signal"`
 }
 
-// ProjectFilesHaveChanges checks if any files related to the compose project have changed.
-func ProjectFilesHaveChanges(repoPathExternal string, changePaths []string, project *types.Project) ([]Change, IgnoredInfo, error) {
+// ProjectFilesHaveChanges maps Git changes to the services that use the changed files.
+// Ignore gitlinks when submodules are not cloned, because their contents are absent.
+func ProjectFilesHaveChanges(repoPathExternal string, changedFiles []gitInternal.ChangedFile, project *types.Project, includeSubmodules bool) ([]Change, IgnoredInfo, error) {
+	files, gitlinks := pathsFromGitChanges(changedFiles, repoPathExternal, includeSubmodules)
+
+	return projectFilesHaveChanges(changedPathMatcher(repoPathExternal, files, gitlinks), project)
+}
+
+func projectFilesHaveChanges(pathChanged func(string) bool, project *types.Project) ([]Change, IgnoredInfo, error) {
 	checks := []struct {
 		name changeScope
-		fn   func(string, []string, *types.Project, projectIgnoreCfg) ([]string, []string)
+		fn   func(func(string) bool, *types.Project, projectIgnoreCfg) ([]string, []string)
 	}{
-		{changeScopeConfigs, HasChangedConfigs},
-		{changeScopeSecrets, HasChangedSecrets},
-		{changeScopeBindMounts, HasChangedBindMounts},
-		{changeScopeEnvFiles, HasChangedEnvFiles},
-		{changeScopeBuildFiles, HasChangedBuildFiles},
+		{changeScopeConfigs, hasChangedConfigs},
+		{changeScopeSecrets, hasChangedSecrets},
+		{changeScopeBindMounts, hasChangedBindMounts},
+		{changeScopeEnvFiles, hasChangedEnvFiles},
+		{changeScopeBuildFiles, hasChangedBuildFiles},
 	}
 
 	ignoreCfg, err := getIgnoreRecreateCfgFromProject(project)
@@ -330,7 +309,7 @@ func ProjectFilesHaveChanges(repoPathExternal string, changePaths []string, proj
 	)
 
 	for _, check := range checks {
-		changedServices, ignoredServices := check.fn(repoPathExternal, changePaths, project, ignoreCfg)
+		changedServices, ignoredServices := check.fn(pathChanged, project, ignoreCfg)
 
 		allChangedServices = append(allChangedServices, changedServices...)
 		allIgnoredServices = append(allIgnoredServices, ignoredServices...)
