@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	dockerClient "github.com/moby/moby/client"
 	"go.yaml.in/yaml/v4"
 
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 
@@ -257,6 +259,10 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 		return nil, nil, err
 	}
 
+	if err = validateSharedSwarmObjects(project, secretValues, configValues); err != nil {
+		return nil, nil, err
+	}
+
 	// The Docker CLI's own stack loader used below doesn't understand the
 	// Compose Specification's "include" directive, so a file that still
 	// contains a literal "include:" key would be rejected by that loader's
@@ -298,6 +304,54 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	}
 
 	return cfg, &opts, nil
+}
+
+// validateSharedSwarmObjects checks the secrets and configs with the shared label.
+// A shared object must have an environment or content source and an explicit
+// name. The default name contains the stack name, so other stacks cannot use it.
+func validateSharedSwarmObjects(project *types.Project, secretValues, configValues map[string][]byte) error {
+	if project == nil {
+		return nil
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(project.Secrets)) {
+		if err := validateSharedSwarmObject(project.Name, contentDigestKindSecret, key, types.FileObjectConfig(project.Secrets[key]), secretValues); err != nil {
+			return err
+		}
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(project.Configs)) {
+		if err := validateSharedSwarmObject(project.Name, contentDigestKindConfig, key, types.FileObjectConfig(project.Configs[key]), configValues); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateSharedSwarmObject(projectName, kind, key string, obj types.FileObjectConfig, values map[string][]byte) error {
+	shared, err := swarmInternal.SharedObjectEnabled(obj.Labels)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", kind, key, err)
+	}
+
+	if !shared {
+		return nil
+	}
+
+	if obj.External {
+		return fmt.Errorf("%s %q: an external %s cannot use the %s label", kind, key, kind, swarmInternal.SharedObjectLabel)
+	}
+
+	if _, ok := values[key]; !ok {
+		return fmt.Errorf("%s %q: the %s label needs an environment or content source", kind, key, swarmInternal.SharedObjectLabel)
+	}
+
+	if obj.Name == "" || obj.Name == projectName+"_"+key {
+		return fmt.Errorf("%s %q: a shared %s needs an explicit name that all stacks use", kind, key, kind)
+	}
+
+	return nil
 }
 
 // DeploySwarmStack deploys a Docker Swarm stack using the provided project and deploy configuration.
@@ -450,7 +504,7 @@ func addSwarmConfigLabels(stack *composetypes.Config, deployConfig *deploy.Confi
 			c.Labels = make(map[string]string)
 		}
 
-		maps.Copy(c.Labels, customLabels)
+		maps.Copy(c.Labels, swarmObjectLabels(c.Labels, customLabels))
 
 		stack.Configs[i] = c
 	}
@@ -478,9 +532,23 @@ func addSwarmSecretLabels(stack *composetypes.Config, deployConfig *deploy.Confi
 			s.Labels = make(map[string]string)
 		}
 
-		maps.Copy(s.Labels, customLabels)
+		maps.Copy(s.Labels, swarmObjectLabels(s.Labels, customLabels))
 
 		stack.Secrets[i] = s
+	}
+}
+
+// swarmObjectLabels returns the doco-cd labels for a secret or config.
+// A shared object gets only the manager and version labels. The other labels
+// describe one deployment, and the first stack that creates the object sets them.
+func swarmObjectLabels(objectLabels, customLabels map[string]string) map[string]string {
+	if shared, _ := swarmInternal.SharedObjectEnabled(objectLabels); !shared {
+		return customLabels
+	}
+
+	return map[string]string{
+		DocoCDLabels.Metadata.Manager: customLabels[DocoCDLabels.Metadata.Manager],
+		DocoCDLabels.Metadata.Version: customLabels[DocoCDLabels.Metadata.Version],
 	}
 }
 
@@ -630,9 +698,22 @@ func stripSwarmContentHashSuffix(name string) string {
 	return swarmContentHashSuffixPattern.ReplaceAllString(name, "")
 }
 
+func declaredSharedSwarmGroups[T composetypes.SecretConfig | composetypes.ConfigObjConfig](objects map[string]T) set.Set[string] {
+	groups := set.New[string]()
+
+	for _, object := range objects {
+		obj := composetypes.FileObjectConfig(object)
+		if shared, _ := swarmInternal.SharedObjectEnabled(obj.Labels); shared && !obj.External.External {
+			groups.Add(stripSwarmContentHashSuffix(obj.Name))
+		}
+	}
+
+	return groups
+}
+
 // PruneStackConfigs removes old revisions of configs in a Docker Swarm stack,
 // keeping only the specified number of recent revisions.
-func PruneStackConfigs(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int) error {
+func PruneStackConfigs(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int, definitions map[string]composetypes.ConfigObjConfig) error {
 	if keepOldRevisions < 0 {
 		return nil
 	}
@@ -676,12 +757,12 @@ func PruneStackConfigs(ctx context.Context, client dockerClient.APIClient, names
 		}
 	}
 
-	return nil
+	return swarmInternal.PruneSharedConfigs(ctx, client, namespace, keepTotalRevisions, declaredSharedSwarmGroups(definitions), stripSwarmContentHashSuffix)
 }
 
 // PruneStackSecrets removes old revisions of secrets in a Docker Swarm stack,
 // keeping only the specified number of recent revisions.
-func PruneStackSecrets(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int) error {
+func PruneStackSecrets(ctx context.Context, client dockerClient.APIClient, namespace string, keepOldRevisions int, definitions map[string]composetypes.SecretConfig) error {
 	if keepOldRevisions < 0 {
 		return nil
 	}
@@ -725,7 +806,7 @@ func PruneStackSecrets(ctx context.Context, client dockerClient.APIClient, names
 		}
 	}
 
-	return nil
+	return swarmInternal.PruneSharedSecrets(ctx, client, namespace, keepTotalRevisions, declaredSharedSwarmGroups(definitions), stripSwarmContentHashSuffix)
 }
 
 // RestartService restarts long-running Swarm services by bumping ForceUpdate.

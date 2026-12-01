@@ -139,7 +139,7 @@ func TestPruneSwarmStackRevisions_RetentionHonoredIndependentOfEnvVar(t *testing
 	}
 	deployConfig := &deploy.Config{}
 
-	pruneSwarmStackRevisions(context.Background(), nil, "stack", deployConfig, opts)
+	pruneSwarmStackRevisions(context.Background(), nil, "stack", deployConfig, opts, nil)
 }
 
 func TestRotateProjectCertificates_SwarmMissingLabels(t *testing.T) {

@@ -70,7 +70,7 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 
 	secrets = append(secrets, memorySecrets...)
 
-	if err = createSecrets(ctx, dockerCli, secrets); err != nil {
+	if err = createSecrets(ctx, dockerCli, namespace, secrets); err != nil {
 		return err
 	}
 
@@ -83,7 +83,7 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 
 	configs = append(configs, memoryConfigs...)
 
-	if err = createConfigs(ctx, dockerCli, configs); err != nil {
+	if err = createConfigs(ctx, dockerCli, namespace, configs); err != nil {
 		return err
 	}
 
@@ -268,28 +268,59 @@ const memoryObjectLabel = "cd.doco.swarm.memory_object"
 
 // memoryObjectAnnotations returns the name and labels for a memory object.
 // The stack namespace label lets prune and stack removal find the object.
+// A shared object gets an owner label for the stack instead. Then the prune
+// and removal of one stack do not remove an object that other stacks use.
 func memoryObjectAnnotations(namespace convert.Namespace, key string, obj composetypes.FileObjectConfig) swarmTypes.Annotations {
 	name := obj.Name
 	if name == "" {
 		name = namespace.Scope(key)
 	}
 
-	labels := make(map[string]string, len(obj.Labels)+2)
+	labels := make(map[string]string, len(obj.Labels)+3)
 	maps.Copy(labels, obj.Labels)
-	labels[convert.LabelNamespace] = namespace.Name()
 	labels[memoryObjectLabel] = "true"
+
+	// LoadSwarmStack already rejected invalid label values.
+	if shared, _ := SharedObjectEnabled(obj.Labels); shared {
+		delete(labels, convert.LabelNamespace)
+		maps.DeleteFunc(labels, func(key, _ string) bool {
+			return strings.HasPrefix(key, sharedOwnerLabelPrefix)
+		})
+		labels[SharedObjectLabel] = "true"
+		labels[sharedOwnerLabel(namespace.Name())] = "true"
+	} else {
+		labels[convert.LabelNamespace] = namespace.Name()
+	}
 
 	return swarmTypes.Annotations{Name: name, Labels: labels}
 }
 
 // checkMemoryObjectOwner prevents an update from transferring ownership.
 // Check both specs so a file-based definition cannot take over a memory object.
+// A stack can take back a shared object when no other stack uses it.
 func checkMemoryObjectOwner(kind string, desired, current swarmTypes.Annotations) error {
 	if desired.Labels[memoryObjectLabel] != "true" && current.Labels[memoryObjectLabel] != "true" {
 		return nil
 	}
 
 	stack := desired.Labels[convert.LabelNamespace]
+
+	if isSharedObject(current.Labels) {
+		others := slices.DeleteFunc(sharedOwners(current.Labels), func(owner string) bool {
+			return owner == stack
+		})
+		if stack != "" && len(others) == 0 {
+			return nil
+		}
+
+		if len(others) == 0 {
+			return fmt.Errorf("%s %q already exists, is shared, and is not owned by stack %q; choose a different name", kind, desired.Name, stack)
+		}
+
+		return fmt.Errorf("%s %q already exists, is shared by stacks %s, and is not owned by stack %q; set the label %s: \"true\" or choose a different name",
+			kind, desired.Name, quoteNames(others), stack, SharedObjectLabel)
+	}
+
 	if stack != "" && current.Labels[convert.LabelNamespace] == stack {
 		return nil
 	}
@@ -297,10 +328,23 @@ func checkMemoryObjectOwner(kind string, desired, current swarmTypes.Annotations
 	return fmt.Errorf("%s %q already exists and is not owned by stack %q; choose a different name", kind, desired.Name, stack)
 }
 
-func createSecrets(ctx context.Context, dockerCLI command.Cli, secrets []swarmTypes.SecretSpec) error {
+func createSecrets(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, secrets []swarmTypes.SecretSpec) error {
 	apiClient := dockerCLI.Client()
+	store := secretStore(apiClient)
 
 	for _, secretSpec := range secrets {
+		if isSharedObject(secretSpec.Labels) {
+			desired := sharedObjectSpec{Annotations: secretSpec.Annotations, Data: secretSpec.Data, Templating: secretSpec.Templating}
+			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), desired, namespace.Name(), func(ctx context.Context) error {
+				_, err := apiClient.SecretCreate(ctx, client.SecretCreateOptions{Spec: secretSpec})
+				return err
+			}); err != nil {
+				return err
+			}
+
+			continue
+		}
+
 		result, err := apiClient.SecretInspect(ctx, secretSpec.Name, client.SecretInspectOptions{})
 		switch {
 		case err == nil:
@@ -329,10 +373,23 @@ func createSecrets(ctx context.Context, dockerCLI command.Cli, secrets []swarmTy
 	return nil
 }
 
-func createConfigs(ctx context.Context, dockerCLI command.Cli, configs []swarmTypes.ConfigSpec) error {
+func createConfigs(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, configs []swarmTypes.ConfigSpec) error {
 	apiClient := dockerCLI.Client()
+	store := configStore(apiClient)
 
 	for _, configSpec := range configs {
+		if isSharedObject(configSpec.Labels) {
+			desired := sharedObjectSpec{Annotations: configSpec.Annotations, Data: configSpec.Data, Templating: configSpec.Templating}
+			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), desired, namespace.Name(), func(ctx context.Context) error {
+				_, err := apiClient.ConfigCreate(ctx, client.ConfigCreateOptions{Spec: configSpec})
+				return err
+			}); err != nil {
+				return err
+			}
+
+			continue
+		}
+
 		result, err := apiClient.ConfigInspect(ctx, configSpec.Name, client.ConfigInspectOptions{})
 		switch {
 		case err == nil:

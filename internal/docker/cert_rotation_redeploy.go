@@ -10,6 +10,7 @@ import (
 
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/cli/cli/command"
+	composetypes "github.com/docker/cli/cli/compose/types"
 	"github.com/docker/compose/v5/pkg/api"
 
 	"github.com/kimdre/doco-cd/internal/config"
@@ -228,7 +229,7 @@ func rotateSwarmProjectCertificates(
 		return fmt.Errorf("redeploy swarm stack %s for cert rotation: %w", ref.Project, err)
 	}
 
-	pruneSwarmStackRevisions(ctx, dockerCli, ref.Project, deployConfig, certOpts)
+	pruneSwarmStackRevisions(ctx, dockerCli, ref.Project, deployConfig, certOpts, cfg)
 
 	return nil
 }
@@ -237,16 +238,16 @@ func rotateSwarmProjectCertificates(
 // rotation redeploy, honoring the same retention settings as a normal Swarm deploy. Prune
 // failures are only logged, not returned, since the certificate has already been redeployed
 // successfully by the time this runs.
-func pruneSwarmStackRevisions(ctx context.Context, dockerCli command.Cli, stackName string, deployConfig *deploy.Config, opts CertificateRotationOptions) {
+func pruneSwarmStackRevisions(ctx context.Context, dockerCli command.Cli, stackName string, deployConfig *deploy.Config, opts CertificateRotationOptions, cfg *composetypes.Config) {
 	if retention := deployConfig.ResolveSwarmConfigRetention(opts.SwarmRetention.Config); retention >= 0 {
-		if err := PruneStackConfigs(ctx, dockerCli.Client(), stackName, retention); err != nil {
+		if err := PruneStackConfigs(ctx, dockerCli.Client(), stackName, retention, cfg.Configs); err != nil {
 			slog.Warn("failed to prune swarm stack configs after cert rotation",
 				slog.String("project", stackName), logger.ErrAttr(err))
 		}
 	}
 
 	if retention := deployConfig.ResolveSwarmSecretRetention(opts.SwarmRetention.Secret); retention >= 0 {
-		if err := PruneStackSecrets(ctx, dockerCli.Client(), stackName, retention); err != nil {
+		if err := PruneStackSecrets(ctx, dockerCli.Client(), stackName, retention, cfg.Secrets); err != nil {
 			slog.Warn("failed to prune swarm stack secrets after cert rotation",
 				slog.String("project", stackName), logger.ErrAttr(err))
 		}

@@ -57,9 +57,10 @@ Without an explicit `name`, the Swarm object is named `<stack>_<key>_<hash>`, wh
 With an explicit `name`, the Swarm object is named `<name>_<hash>`.
 When the value changes, the hash changes. doco-cd then creates a new object, updates the services that use it and prunes old revisions as described above.
 
-These objects are managed by one stack. Use a unique `name` for each stack, or let doco-cd name the object.
+By default, one stack manages each of these objects. Use a unique `name` for each stack, or let doco-cd name the object.
 A deployment fails if it would take over an object already owned by another stack.
-To share one object across stacks, provision it separately and reference it with `external: true` in each stack.
+To use one object in several stacks, see [Shared secrets and configs](#shared-secrets-and-configs),
+or provision the object separately and reference it with `external: true` in each stack.
 
 !!! example "Swarm secret from a SOPS-encrypted dotenv file"
     Encrypt the dotenv file with SOPS:
@@ -99,6 +100,59 @@ To share one object across stacks, provision it separately and reference it with
     - `driver` cannot be combined with `environment` or `content`.
     - The hash in the name is a shortened SHA-256 hash of the value. Everyone who can list secrets or configs in the Swarm can read it.
       Use secret values that are hard to guess, because a short or common value can be found from its hash.
+
+### Shared secrets and configs
+
+Several stacks can use the same secret or config when it has the label `#!yaml cd.doco.swarm.shared: "true"`.
+A shared object must meet these conditions:
+
+- It uses an `environment` or `content` source. Objects from a `file` and `external` objects cannot be shared.
+- It has an explicit `name`. All stacks that share the object use the same `name`.
+  The `name` must not be `<stack>_<key>`, because that is the default name of the object in one stack.
+
+!!! example "Secret shared by two stacks"
+    Use this top-level `secrets` section in the Compose file of each stack:
+
+    ```yaml title="docker-compose.yml"
+    secrets:
+      db_password:
+        name: shared_db_password
+        environment: DB_PASSWORD
+        labels:
+          cd.doco.swarm.shared: "true"
+    ```
+
+    If `DB_PASSWORD` has the same value in both stacks, both stacks use one secret named like `shared_db_password_<hash>`.
+
+doco-cd names a shared object `<name>_<hash>`. Stacks reuse an existing object only if its full value and template driver match.
+If the generated name matches but the value or template driver differs, deployment fails instead of reusing the wrong object.
+
+doco-cd adds the label `#!yaml cd.doco.swarm.owner.<stack>: "true"` to a shared object for each stack that uses it.
+A shared object does not get the `com.docker.stack.namespace` label of a stack.
+The stack that creates the object sets its labels. Other stacks only add their owner label.
+
+When the value changes in one stack, doco-cd creates a new object for that stack.
+The other stacks continue to use the old object until their value changes too.
+
+doco-cd prunes shared objects for each stack with the retention of that stack.
+It keeps the revisions that the services of the stack use. A revision of the previous service spec also counts, so a rollback can still use it.
+Retention keeps extra revisions only while the stack still declares the object as shared.
+If the stack drops the definition, doco-cd releases its claim once neither service spec uses the revision.
+When releasing a claim, doco-cd removes only the owner label of the stack.
+It removes the object when no owner is left and no service uses it.
+If a service still uses the object, doco-cd keeps it and tries again at the next prune of a stack that owns it.
+A retention of `-1` disables this pruning.
+
+When doco-cd destroys a stack, it removes the owner label of the stack from all its shared objects. The last owner removes the object.
+Manage stacks that share objects with one doco-cd instance. Separate instances do not coordinate claims and removals.
+
+To convert an object of one stack to a shared object, add the label in that stack and deploy it. Then add the object to the other stacks.
+A deployment fails if it tries to share an object that another stack owns without the label.
+To convert a shared object back, remove it from all other stacks first. Wait until pruning releases their claims, then remove the label from the remaining stack.
+
+!!! warning
+    `docker stack rm` does not remove shared objects, because they do not have the label of the stack.
+    Destroy the stack with doco-cd, or remove the objects manually.
 
 ## Image pruning
 
