@@ -429,6 +429,8 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			!autoDiscoveryConfigChanged &&
 			!retryAfterFailure &&
 			len(staleArtifacts) == 0 {
+			s.DeployState.DeployedCommit = strings.TrimSpace(deployedDigest)
+
 			stageLog.Debug("OCI artifact digest and compose project unchanged, skipping deployment",
 				slog.String("deployed_digest", strings.TrimSpace(deployedDigest)),
 				slog.String("resolved_digest", strings.TrimSpace(resolvedDigest)),

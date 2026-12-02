@@ -42,7 +42,8 @@ func TestWaitingWebhookDoesNotHoldDeploymentSlots(t *testing.T) {
 		done := make(chan error, 1)
 
 		go func() {
-			done <- manager.handleOneDeploy(ctx, req, req.Logger, cli, false, dc, nil, nil, nil)
+			_, err := manager.handleOneDeploy(ctx, req, req.Logger, cli, false, dc, nil, nil, nil)
+			done <- err
 		}()
 
 		synctest.Wait()
@@ -63,7 +64,7 @@ func TestWaitingWebhookDoesNotHoldDeploymentSlots(t *testing.T) {
 		pollCtx, cancelPoll := context.WithTimeout(t.Context(), time.Second)
 		defer cancelPoll()
 
-		if err := manager.handleOneDeploy(pollCtx, poll, poll.Logger, cli, false, dc, nil, nil, nil); !errors.Is(err, stages.ErrStackLocked) {
+		if _, err := manager.handleOneDeploy(pollCtx, poll, poll.Logger, cli, false, dc, nil, nil, nil); !errors.Is(err, stages.ErrStackLocked) {
 			t.Fatalf("poll returned %v, want ErrStackLocked", err)
 		}
 
@@ -83,10 +84,10 @@ func TestReconciliationKeepsRevisionOfStackSkippedByPoll(t *testing.T) {
 	free := deployConfig.New("free", "main")
 	discovered := deployConfig.New("discovered", "main")
 
-	previous := &job{info: syncWindowTestRequest("deployed", "", old)}
+	previous := newDeployedTestJob(nil, syncWindowTestRequest("deployed", "", old))
 	req := syncWindowTestRequest("polled", "", busy, free, discovered)
 
-	deferred := deferLockedStacks(nil, []stackResult{
+	deferred := deferUnstartedStacks(nil, []stackResult{
 		{config: busy, err: stages.StackLocked("scheduled job backup")},
 		{config: free},
 		{config: discovered, err: stages.StackLocked("project action restart")},

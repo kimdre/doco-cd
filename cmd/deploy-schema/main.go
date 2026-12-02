@@ -274,6 +274,13 @@ func addConstraints(schema *jsonschema.Schema, supportedEvents []string) {
 	schema.Properties["git_depth"].Minimum = new(0.0)
 	schema.Properties["auto_discovery"].Properties["depth"].Minimum = new(0.0)
 
+	// Deployment names are strings. doco-cd rejects empty and repeated entries.
+	dependsOn := schema.Properties["depends_on"]
+	dependsOn.UniqueItems = true
+	dependsOn.Items.Types = nil
+	dependsOn.Items.Type = "string"
+	dependsOn.Items.Pattern = `\S`
+
 	for _, field := range []string{"config_retention", "secret_retention"} {
 		schema.Properties["swarm"].Properties[field].Minimum = new(-1.0)
 	}

@@ -1,0 +1,15 @@
+name: e2e-depends-db
+working_dir: db
+swarm:
+  enabled: false
+environment:
+  # The scenario flips this to 1 to make the db deployment fail.
+  HOOK_EXIT: "0"
+---
+name: e2e-depends-web
+working_dir: web
+depends_on: [e2e-depends-db]
+swarm:
+  enabled: false
+reconciliation:
+  events: [destroy]

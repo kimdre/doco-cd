@@ -200,7 +200,7 @@ func TestReconciliationCleanupUsesCurrentOwnershipAfterDeferral(t *testing.T) {
 			oldReq.Repository.Revision = older
 			oldReq.Repository.MirrorDir = repoDir
 			oldReq.DeployConfigs = []*deployConfig.Config{oldAlpha, cleanupTestDiscovered("beta", oldOrigin)}
-			previous := newJob(nil, oldReq, nil)
+			previous := newDeployedTestJob(nil, oldReq)
 
 			manager := newSyncWindowTestManager(t, strings.ReplaceAll(syncWindowTestPolicy, "web*", "*"))
 			stack := cleanupTestStack("beta", "beta", map[string]string{

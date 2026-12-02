@@ -695,9 +695,8 @@ type requestGroup struct {
 	configs []*deployConfig.Config
 }
 
-// groupByRequest partitions dcs by the request each config was deployed
-// with. The job's own request comes first and is always present, even if
-// dcs is empty.
+// groupByRequest partitions dcs by source request. The old listener can only
+// restore confirmed deployments while a newer run checks dependencies.
 func (j *job) groupByRequest(dcs []*deployConfig.Config) []requestGroup {
 	var (
 		own     []*deployConfig.Config
@@ -707,6 +706,15 @@ func (j *job) groupByRequest(dcs []*deployConfig.Config) []requestGroup {
 
 	for _, dc := range dcs {
 		source, ok := j.carried[dc]
+		if j.manager != nil && j.manager.needsPinnedRecovery(j.info, dc) {
+			deployed, known := j.deployed[lock.StackKey(dc.Context, dc.Name)]
+			if !known || !deployed.config.Reconciliation.Enabled {
+				continue
+			}
+
+			source, dc, ok = deployed.request, deployed.config, true
+		}
+
 		if !ok {
 			own = append(own, dc)
 
@@ -721,7 +729,7 @@ func (j *job) groupByRequest(dcs []*deployConfig.Config) []requestGroup {
 	}
 
 	groups := make([]requestGroup, 0, len(order)+1)
-	if len(own) > 0 || len(order) == 0 {
+	if len(own) > 0 || len(dcs) == 0 {
 		groups = append(groups, requestGroup{request: j.info, configs: own})
 	}
 

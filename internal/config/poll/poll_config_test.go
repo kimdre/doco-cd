@@ -680,3 +680,66 @@ func TestConfig_String_Schedule(t *testing.T) {
 		t.Fatalf("String() = %s, want %s", got, want)
 	}
 }
+
+func TestConfig_Validate_InlineDependencies(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		deployments func() []*deploy.Config
+		wantErr     error
+	}{
+		{
+			name: "known dependency",
+			deployments: func() []*deploy.Config {
+				return []*deploy.Config{
+					{Name: "db"},
+					{Name: "web", DependsOn: []string{"db"}},
+				}
+			},
+		},
+		{
+			name: "unknown dependency",
+			deployments: func() []*deploy.Config {
+				return []*deploy.Config{{Name: "web", DependsOn: []string{"db"}}}
+			},
+			wantErr: deploy.ErrInvalidDependency,
+		},
+		{
+			// Auto-discovery adds the names later, so the check runs after expansion.
+			name: "unknown dependency with auto-discovery",
+			deployments: func() []*deploy.Config {
+				d := &deploy.Config{Name: "apps", DependsOn: []string{"db"}}
+				d.AutoDiscovery.Enabled = true
+
+				return []*deploy.Config{d}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := Config{
+				Source:      config.SourceTypeGit,
+				SourceUrl:   "https://example.com/repo.git",
+				Reference:   "main",
+				Deployments: tt.deployments(),
+			}
+
+			err := cfg.Validate()
+			if tt.wantErr == nil {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				return
+			}
+
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("expected error %v, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}

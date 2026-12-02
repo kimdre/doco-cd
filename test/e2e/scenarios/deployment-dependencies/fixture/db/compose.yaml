@@ -1,0 +1,9 @@
+services:
+  db:
+    image: alpine:3.22
+    pull_policy: missing
+    init: true
+    command: ["sleep", "600"]
+    # The slow hook keeps the db deployment busy, so a parallel web deployment would start first.
+    post_start:
+      - command: ["sh", "-c", "sleep 8 && exit ${HOOK_EXIT:-0}"]

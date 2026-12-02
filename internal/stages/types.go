@@ -59,6 +59,11 @@ var (
 	// operation, for example a running scheduled job, holds the stack lock. It
 	// wraps ErrSkipDeployment, so the next poll tries the stack again.
 	ErrStackLocked = fmt.Errorf("stack locked: %w", ErrSkipDeployment)
+
+	// ErrDependencyFailed is returned when a deployment does not start because a
+	// deployment in its depends_on list failed. It does not wrap ErrSkipDeployment:
+	// the stack is not up to date, so the run counts as failed.
+	ErrDependencyFailed = errors.New("dependency failed")
 )
 
 // SyncWindowBlockedError describes stacks whose deployment was deferred by
@@ -310,6 +315,7 @@ type StageManager struct {
 	// resolvedOwnReference is set by the init stage if it resolved the deploy
 	// config's own reference instead of reusing the revision of the request.
 	resolvedOwnReference bool
+	recoveryRevision     string
 	commitStatusTarget   *commitstatus.Target
 	// inProgressPosted is set once the deployment's "In Progress" commit
 	// status was posted, which phase updates then refine.
@@ -371,10 +377,12 @@ type RunInput struct {
 	Docker       *Docker         `validate:"required,nostructlevel"`
 	Payload      *webhook.ParsedPayload
 	DeployConfig *deploy.Config `validate:"required,nostructlevel"`
-	Metadata     notification.Metadata
-	GitChanges   *GitChangeCache   `validate:"omitempty,nostructlevel"`
-	GitAncestry  *GitAncestryCache `validate:"omitempty,nostructlevel"`
-	ProjectSkips *ProjectSkipCache `validate:"omitempty,nostructlevel"`
+	// RecoveryRevision pins Git recovery to a commit without changing the configured reference.
+	RecoveryRevision string
+	Metadata         notification.Metadata
+	GitChanges       *GitChangeCache   `validate:"omitempty,nostructlevel"`
+	GitAncestry      *GitAncestryCache `validate:"omitempty,nostructlevel"`
+	ProjectSkips     *ProjectSkipCache `validate:"omitempty,nostructlevel"`
 }
 
 // NewStageManager validates dependencies and run, then creates and initializes a new
@@ -389,25 +397,26 @@ func NewStageManager(dependencies Dependencies, run RunInput) (*StageManager, er
 	}
 
 	return &StageManager{
-		Log:             run.Log.With(),
-		JobID:           run.JobID,
-		JobTrigger:      run.JobTrigger,
-		Origin:          run.Origin,
-		AppConfig:       dependencies.AppConfig,
-		DeployConfig:    run.DeployConfig,
-		DeployState:     &DeploymentState{},
-		Docker:          run.Docker,
-		Payload:         run.Payload,
-		Repository:      run.Repository,
-		GitChanges:      run.GitChanges,
-		GitAncestry:     run.GitAncestry,
-		ProjectSkips:    run.ProjectSkips,
-		SecretProvider:  dependencies.SecretProvider,
-		Notifier:        dependencies.Notifier,
-		SchedulerHolds:  dependencies.SchedulerHolds,
-		Metadata:        run.Metadata,
-		Contexts:        dependencies.Contexts,
-		LeftoverTracker: dependencies.LeftoverTracker,
+		Log:              run.Log.With(),
+		JobID:            run.JobID,
+		JobTrigger:       run.JobTrigger,
+		Origin:           run.Origin,
+		AppConfig:        dependencies.AppConfig,
+		DeployConfig:     run.DeployConfig,
+		DeployState:      &DeploymentState{},
+		Docker:           run.Docker,
+		Payload:          run.Payload,
+		Repository:       run.Repository,
+		recoveryRevision: run.RecoveryRevision,
+		GitChanges:       run.GitChanges,
+		GitAncestry:      run.GitAncestry,
+		ProjectSkips:     run.ProjectSkips,
+		SecretProvider:   dependencies.SecretProvider,
+		Notifier:         dependencies.Notifier,
+		SchedulerHolds:   dependencies.SchedulerHolds,
+		Metadata:         run.Metadata,
+		Contexts:         dependencies.Contexts,
+		LeftoverTracker:  dependencies.LeftoverTracker,
 		Stages: &Stages{
 			Init: &InitStageData{
 				MetaData: NewMetaData(StageInit),

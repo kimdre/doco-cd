@@ -14,6 +14,7 @@ import (
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/git"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/syncwindow"
 )
@@ -23,6 +24,7 @@ type pauseObservation struct {
 	generation uint64
 	scopes     map[string]bool
 	targets    map[string]*deployConfig.Config
+	completed  map[string]uint64
 }
 
 type pauseRegistry struct {
@@ -196,6 +198,16 @@ func (m *Manager) admitPause(req DeployRequest, dc *deployConfig.Config, rev *st
 			return fmt.Errorf("reconciliation disabled: %w", stages.ErrSkipDeployment)
 		}
 
+		if rev != nil && m.newerPauseObservationLocked(req) {
+			key := lock.StackKey(dc.Context, dc.Name)
+			pin := req.recoveryRevisions[key]
+
+			current := m.pauses.repos[req.key()]
+			if current.completed[key] > req.pauseGeneration || (pin == "" && current.requiresPinnedRecovery(dc)) {
+				return fmt.Errorf("reconciliation would change a superseded revision: %w", stages.ErrSkipDeployment)
+			}
+		}
+
 		if pause && rev != nil && !rev.restoresDeployed() {
 			return stages.DeploymentPaused()
 		}
@@ -300,9 +312,50 @@ func (m *Manager) newerPauseObservation(req DeployRequest) bool {
 	m.pauses.mu.Lock()
 	defer m.pauses.mu.Unlock()
 
+	return m.newerPauseObservationLocked(req)
+}
+
+func (m *Manager) newerPauseObservationLocked(req DeployRequest) bool {
 	current := m.pauses.repos[req.key()]
 
 	return current != nil && current.generation > req.pauseGeneration
+}
+
+// recordStackCompletion prevents the old listener from undoing a newer result
+// before the new job is registered.
+func (m *Manager) recordStackCompletion(req DeployRequest, dc *deployConfig.Config) {
+	if req.Origin == syncwindow.OriginReconciliation || req.TestName != "" {
+		return
+	}
+
+	m.pauses.mu.Lock()
+	defer m.pauses.mu.Unlock()
+
+	if current := m.pauses.repos[req.key()]; current != nil {
+		if current.completed == nil {
+			current.completed = make(map[string]uint64)
+		}
+
+		current.completed[lock.StackKey(dc.Context, dc.Name)] = req.pauseGeneration
+	}
+}
+
+func (m *Manager) needsPinnedRecovery(req DeployRequest, dc *deployConfig.Config) bool {
+	m.pauses.mu.Lock()
+	defer m.pauses.mu.Unlock()
+
+	return m.newerPauseObservationLocked(req) && m.pauses.repos[req.key()].requiresPinnedRecovery(dc)
+}
+
+func (p *pauseObservation) requiresPinnedRecovery(dc *deployConfig.Config) bool {
+	target := p.targets[stackDeploymentKey(p.request.Repository.Name, dc.Context, dc.Name)]
+	if target == nil {
+		return false
+	}
+
+	// Until the new run finishes, restore only known state for stacks that
+	// must wait for dependencies or are about to be destroyed.
+	return target.Destroy.Enabled || len(target.DependsOn) > 0
 }
 
 func (m *Manager) hasPause(req DeployRequest) bool {

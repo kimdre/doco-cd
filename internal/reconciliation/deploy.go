@@ -18,6 +18,7 @@ import (
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/docker"
 
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/prometheus"
 	"github.com/kimdre/doco-cd/internal/selfupdate"
@@ -63,7 +64,9 @@ func (m *Manager) Deploy(ctx context.Context, req DeployRequest) error {
 	// Test runs use testName only to make stacks unique and do not need background
 	// Docker event watchers that can outlive the test and race with TempDir cleanup.
 	if req.TestName == "" {
-		deferred := deferLockedStacks(gate.deferred(), results)
+		deferred := deferUnstartedStacks(gate.deferred(), results)
+
+		req.recoveryRevisions = appliedStackRevisions(results)
 
 		if m.newerPauseObservation(req) {
 			// Keep the newer control intent, but remember operations admitted
@@ -71,7 +74,7 @@ func (m *Manager) Deploy(ctx context.Context, req DeployRequest) error {
 			completed := make(map[*deployConfig.Config]struct{})
 
 			for _, result := range results {
-				if result.err == nil && !result.config.Destroy.Enabled {
+				if result.appliedRevision != "" || result.confirmedAbsent() {
 					completed[result.config] = struct{}{}
 				}
 			}
@@ -222,7 +225,13 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 	gitChanges := stages.NewGitChangeCache()
 	gitAncestry := stages.NewGitAncestryCache()
 
-	for _, deployCfg := range req.DeployConfigs {
+	// Build the depends_on order before the test name override below changes the names.
+	order, err := newDependencyWaiter(req.DeployConfigs)
+	if err != nil {
+		return nil, err
+	}
+
+	for i, deployCfg := range req.DeployConfigs {
 		deployLog := req.Logger.
 			WithGroup("deploy").
 			With(slog.String("stack", deployCfg.Name))
@@ -241,22 +250,32 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 			deployCfg.Name = test.ConvertTestName(req.TestName)
 		}
 
-		if err := m.admitPause(req, deployCfg, nil); err != nil {
-			deployLog.Debug("deployment skipped", logger.ErrAttr(err))
-			gate.record(deployCfg, err)
+		skipErr := m.admitPause(req, deployCfg, nil)
+		if skipErr == nil && !stages.WebhookEventFilterMatches(req.JobTrigger, deployCfg.WebhookEventFilter, req.Payload) {
+			skipErr = stages.WebhookFilterMismatch(deployCfg.WebhookEventFilter, req.Payload)
+		}
 
-			resultCh <- stackResult{config: deployCfg, name: deployCfg.Name, context: deployCfg.Context, err: err}
+		if skipErr != nil {
+			deployLog.Debug("deployment skipped", logger.ErrAttr(skipErr))
+			gate.record(deployCfg, skipErr)
+
+			// Resolve known skips before waiting so they cannot block their dependents.
+			order.finish(i, skipErr)
+
+			resultCh <- stackResult{config: deployCfg, name: deployCfg.Name, context: deployCfg.Context, err: skipErr}
 
 			continue
 		}
 
-		m.deployments.start(req.Repository.Name, deployCfg.Context, deployCfg.Name)
-
 		wg.Add(1)
 
-		go func(dc *deployConfig.Config) {
+		go func(i int, dc *deployConfig.Config) {
+			var deployErr error
+
 			defer wg.Done()
-			defer m.deployments.finish(req.Repository.Name, dc.Context, dc.Name)
+			// Release the dependents on every path, also after a panic.
+			// Without this, a dependent would wait forever.
+			defer func() { order.finish(i, deployErr) }()
 
 			// A panic here (e.g. from a lower-level library bug) must never take
 			// down the whole process: it would abort every other concurrently
@@ -266,32 +285,57 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 				if recovered := recover(); recovered != nil {
 					logger.LogRecoveredPanic(deployLog, "stack deployment", recovered)
 
-					resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: fmt.Errorf("panic during deployment of stack %q: %v", dc.Name, recovered)}
+					deployErr = fmt.Errorf("panic during deployment of stack %q: %v", dc.Name, recovered)
+
+					resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr}
 				}
 			}()
+
+			// Wait before the stack lock and the limiters are taken, so a waiting
+			// deployment does not block other deployments.
+			if deps := order.dependencies(i); len(deps) > 0 {
+				deployLog.Debug("waiting for dependencies", slog.Any("depends_on", deps))
+
+				if deployErr = order.wait(ctx, i); deployErr != nil {
+					deployLog.Warn("deployment not started because a dependency did not deploy", logger.ErrAttr(deployErr))
+					gate.record(dc, deployErr)
+
+					resultCh <- stackResult{
+						config: dc, name: dc.Name, context: dc.Context, err: deployErr, dependencyBlocked: true,
+					}
+
+					return
+				}
+			}
 
 			contextName := docker.NormalizeContextName(dc.Context)
 
 			entry, ok := contextCLIs[contextName]
 			if !ok || entry.err != nil {
-				err := entry.err
-				if !ok || err == nil {
-					err = fmt.Errorf("no docker client available for context %q", docker.DisplayContextName(contextName))
+				deployErr = entry.err
+				if !ok || deployErr == nil {
+					deployErr = fmt.Errorf("no docker client available for context %q", docker.DisplayContextName(contextName))
 				}
 
-				gate.record(dc, err)
+				gate.record(dc, deployErr)
 
-				resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: err}
+				resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr}
 
 				return
 			}
 
-			err := m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, dc, gitChanges, gitAncestry, gate)
+			// A waiting stack still needs drift recovery.
+			m.deployments.start(req.Repository.Name, dc.Context, dc.Name)
+			defer m.deployments.finish(req.Repository.Name, dc.Context, dc.Name)
 
-			gate.record(dc, err)
+			var revision string
 
-			resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: err}
-		}(deployCfg)
+			revision, deployErr = m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, dc, gitChanges, gitAncestry, gate)
+
+			gate.record(dc, deployErr)
+
+			resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr, appliedRevision: revision}
+		}(i, deployCfg)
 	}
 
 	// Wait for all deployments to complete
@@ -320,17 +364,41 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 
 // stackResult is the result of deploying one stack of a request.
 type stackResult struct {
-	config  *deployConfig.Config
-	name    string
-	context string
-	err     error
+	config            *deployConfig.Config
+	name              string
+	context           string
+	err               error
+	dependencyBlocked bool
+	appliedRevision   string
 }
 
-// deferLockedStacks keeps reconciliation on the deployed revision when a poll
-// skipped a locked stack, even if no sync window is configured.
-func deferLockedStacks(deferred map[*deployConfig.Config]struct{}, results []stackResult) map[*deployConfig.Config]struct{} {
+func appliedStackRevisions(results []stackResult) map[string]string {
+	revisions := make(map[string]string)
+
 	for _, result := range results {
-		if !errors.Is(result.err, stages.ErrStackLocked) {
+		if result.appliedRevision != "" || result.confirmedAbsent() {
+			revisions[lock.StackKey(result.context, result.name)] = result.appliedRevision
+		}
+	}
+
+	return revisions
+}
+
+func (r stackResult) confirmedAbsent() bool {
+	if r.config == nil || !r.config.Destroy.Enabled {
+		return false
+	}
+
+	skip, ok := errors.AsType[*stages.SkipError](r.err)
+
+	return r.err == nil || (ok && skip.Reason == stages.SkipReasonNothingDestroy)
+}
+
+// deferUnstartedStacks keeps recovery on the previous revision. Otherwise
+// reconciliation could apply an update that a stack lock or dependency blocked.
+func deferUnstartedStacks(deferred map[*deployConfig.Config]struct{}, results []stackResult) map[*deployConfig.Config]struct{} {
+	for _, result := range results {
+		if !result.dependencyBlocked && !errors.Is(result.err, stages.ErrStackLocked) {
 			continue
 		}
 
@@ -515,20 +583,21 @@ func resolveDeployContext(ctx context.Context, contexts *docker.ContextRegistry,
 func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deployLog *slog.Logger,
 	deploymentDockerCli command.Cli, swarmAvailable bool, dc *deployConfig.Config, gitChanges *stages.GitChangeCache,
 	gitAncestry *stages.GitAncestryCache, gate *syncWindowGate,
-) error {
+) (string, error) {
 	if err := m.admitPause(req, dc, nil); err != nil {
-		return err
+		return "", err
 	}
 
 	swarmMode, err := dc.ResolveSwarmMode(swarmAvailable)
 	if err != nil {
-		return fmt.Errorf("failed to resolve swarm mode for deployment %q on docker context %q: %w",
+		return "", fmt.Errorf("failed to resolve swarm mode for deployment %q on docker context %q: %w",
 			dc.Name, docker.DisplayContextName(dc.Context), err)
 	}
 
 	// Init switches the stage repository to a repository_url override.
 	// Pause checks must keep the identity of the configuration source.
 	repository := req.Repository
+	recoveryRevision := req.recoveryRevisions[lock.StackKey(dc.Context, dc.Name)]
 
 	stageMgr, err := stages.NewStageManager(
 		stages.Dependencies{
@@ -551,20 +620,17 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 				SwarmMode:      swarmMode,
 				SwarmAvailable: swarmAvailable,
 			},
-			Payload:      req.Payload,
-			DeployConfig: dc,
-			Metadata:     req.Metadata,
-			GitChanges:   gitChanges,
-			GitAncestry:  gitAncestry,
-			ProjectSkips: m.projectSkips,
+			Payload:          req.Payload,
+			DeployConfig:     dc,
+			RecoveryRevision: recoveryRevision,
+			Metadata:         req.Metadata,
+			GitChanges:       gitChanges,
+			GitAncestry:      gitAncestry,
+			ProjectSkips:     m.projectSkips,
 		},
 	)
 	if err != nil {
-		return err
-	}
-
-	if !stageMgr.MatchesWebhookEventFilter() {
-		return stageMgr.WebhookFilterMismatch()
+		return "", err
 	}
 
 	if dc.Destroy.Enabled {
@@ -574,36 +640,43 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 		if gate.blocks(dc) && destroyHasNothingToRemove(ctx, deployLog, deploymentDockerCli.Client(), swarmMode, dc) {
 			deployLog.Debug("stack to destroy does not exist, skipping destruction")
 
-			return stages.NothingToDestroy()
+			m.recordStackCompletion(req, dc)
+
+			return "", stages.NothingToDestroy()
 		}
 
 		if err := gate.admit(deployLog, dc, nil); err != nil {
-			return err
+			return "", err
 		}
 
 		release, admissionErr := m.acquireDeploymentPhase(ctx, deployLog, req.Repository.Name, phaseDeployment, m.limiter, true)
 		if admissionErr != nil {
-			return admissionErr
+			return "", admissionErr
 		}
 		defer release()
 
 		if err := m.admitPause(req, dc, nil); err != nil {
-			return err
+			return "", err
 		}
 
-		return stageMgr.RunStages(ctx, nil, nil)
+		err := stageMgr.RunStages(ctx, nil, nil)
+		if (stackResult{config: dc, err: err}).confirmedAbsent() {
+			m.recordStackCompletion(req, dc)
+		}
+
+		return "", err
 	}
 
 	stack, err := stageMgr.AcquireStack(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	defer stack.Release()
 
 	releasePreDeploy, err := m.acquireDeploymentPhase(ctx, deployLog, req.Repository.Name, phasePreDeploy, m.preDeployLimiter, true)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() {
 		if releasePreDeploy != nil {
@@ -611,7 +684,7 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 		}
 	}()
 
-	return stageMgr.RunStages(ctx, stack, func(ctx context.Context) (func(), error) {
+	err = stageMgr.RunStages(ctx, stack, func(ctx context.Context) (func(), error) {
 		releasePreDeploy()
 		releasePreDeploy = nil
 
@@ -621,7 +694,7 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 		rev := stackRevision{
 			revision: stageMgr.Repository.Revision,
 			deployed: stageMgr.DeployState.DeployedCommit,
-			own:      stageMgr.ResolvedOwnReference(),
+			own:      stageMgr.ResolvedOwnReference() && recoveryRevision == "",
 		}
 		if err := m.admitPause(req, dc, &rev); err != nil {
 			return nil, err
@@ -645,6 +718,21 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 
 		return release, nil
 	})
+	if err == nil {
+		m.recordStackCompletion(req, dc)
+
+		return repository.Revision, nil
+	}
+
+	revision := strings.TrimSpace(repository.Revision)
+	if skip, ok := errors.AsType[*stages.SkipError](err); ok && skip.Reason == stages.SkipReasonNoChanges &&
+		revision != "" && strings.TrimSpace(stageMgr.DeployState.DeployedCommit) == revision {
+		m.recordStackCompletion(req, dc)
+
+		return revision, err
+	}
+
+	return "", err
 }
 
 // acquireQueuedDeploymentPhase acquires a deploymentPhase (phaseDeployment) from the manager's limiter

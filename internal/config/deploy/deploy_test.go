@@ -425,6 +425,15 @@ func TestGetConfigs_DuplicateProjectName(t *testing.T) {
 		}
 	})
 
+	t.Run("default context aliases", func(t *testing.T) {
+		alias := *dc
+		alias.Context = " DEFAULT "
+
+		if err := ValidateUniqueProjectNames([]*Config{dc, &alias}); !errors.Is(err, ErrDuplicateProjectName) {
+			t.Fatalf("expected duplicate name error for the same Docker context, got %v", err)
+		}
+	})
+
 	t.Run("different contexts", func(t *testing.T) {
 		dc1 := *dc
 		dc1.Context = "docker01"

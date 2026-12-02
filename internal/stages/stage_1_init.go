@@ -109,7 +109,8 @@ func (s *StageManager) RunInitStage(ctx context.Context, stageLog *slog.Logger) 
 		s.Repository.Revision != "" &&
 		s.Repository.PathInternal != "" &&
 		resolvedReferenceMatches(s.Repository.ResolvedReference, s.DeployConfig.Reference) &&
-		s.DeployConfig.ResolveGitDepth(s.AppConfig.GitCloneDepth) == s.AppConfig.GitCloneDepth
+		s.DeployConfig.ResolveGitDepth(s.AppConfig.GitCloneDepth) == s.AppConfig.GitCloneDepth &&
+		(s.recoveryRevision == "" || s.recoveryRevision == s.Repository.Revision)
 
 	// Git sources deliberately reset to the store's base directory here:
 	// the store below republishes this stack's own reference out of it.
@@ -263,9 +264,14 @@ func (s *StageManager) RunInitStage(ctx context.Context, stageLog *slog.Logger) 
 			return fmt.Errorf("failed to initialize git store: %w", gitStoreErr)
 		}
 
-		revision, resolveErr := gitStore.Resolve(ctx, s.DeployConfig.Reference)
-		if resolveErr != nil {
-			return fmt.Errorf("failed to resolve reference %s: %w", s.DeployConfig.Reference, resolveErr)
+		revision := store.Revision(s.recoveryRevision)
+		if revision == "" {
+			var resolveErr error
+
+			revision, resolveErr = gitStore.Resolve(ctx, s.DeployConfig.Reference)
+			if resolveErr != nil {
+				return fmt.Errorf("failed to resolve reference %s: %w", s.DeployConfig.Reference, resolveErr)
+			}
 		}
 
 		artifact, pErr := gitStore.Publish(ctx, revision)

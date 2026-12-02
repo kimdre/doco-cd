@@ -180,11 +180,9 @@ type stackRevision struct {
 	own bool
 }
 
-// restoresDeployed reports whether deploying r restores a revision known to be
-// deployed. A reconciliation request always carries the revision its stacks
-// were last deployed or found unchanged with. A stack that resolves its own
-// reference instead may get a newer revision, so it only restores the deployed
-// revision if its containers are labeled with it.
+// restoresDeployed reports whether deploying r is treated as recovery. A
+// stack that resolves a moving reference only restores the deployed revision
+// if its containers are labeled with that revision.
 func (r stackRevision) restoresDeployed() bool {
 	if !r.own {
 		return true

@@ -8,6 +8,7 @@ import (
 
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/syncwindow"
 	"github.com/kimdre/doco-cd/internal/webhook"
@@ -48,6 +49,42 @@ func TestPauseAdmissionScopes(t *testing.T) {
 				t.Fatalf("admitPause() = %v, want blocked=%v", err, tc.blocked)
 			}
 		})
+	}
+}
+
+func TestReconciliationAdmissionWithNewerDependencyRun(t *testing.T) {
+	t.Parallel()
+
+	manager := &Manager{}
+	web := &deployConfig.Config{Name: "web", Reconciliation: deployConfig.ReconciliationConfig{Enabled: true}}
+	req := pauseTestRequest(web)
+	req.Origin = syncwindow.OriginReconciliation
+	req.pauseGeneration = manager.observePause(req)
+	rev := &stackRevision{revision: "deployed", own: true}
+
+	if err := manager.admitPause(req, web, rev); err != nil {
+		t.Fatalf("the current job must still be able to retry: %v", err)
+	}
+
+	dependent := *web
+	dependent.DependsOn = []string{"db"}
+	newReq := pauseTestRequest(&dependent)
+	newReq.Repository.Revision = "new"
+	newReq.pauseGeneration = manager.observePause(newReq)
+
+	if err := manager.admitPause(req, web, rev); !errors.Is(err, stages.ErrSkipDeployment) {
+		t.Fatalf("an unverified recovery must not bypass dependency ordering: %v", err)
+	}
+
+	req.recoveryRevisions = map[string]string{lock.StackKey(web.Context, web.Name): "deployed"}
+	if err := manager.admitPause(req, web, rev); err != nil {
+		t.Fatalf("the old listener must still be able to restore the deployed revision: %v", err)
+	}
+
+	manager.recordStackCompletion(newReq, &dependent)
+
+	if err := manager.admitPause(req, web, rev); !errors.Is(err, stages.ErrSkipDeployment) {
+		t.Fatalf("recovery must not undo the newer result, even if the override still resolves to the same commit: %v", err)
 	}
 }
 
@@ -165,7 +202,7 @@ func TestPauseJobRetainsDeployedSnapshotAndClosesOldListener(t *testing.T) {
 		Enabled: true, Events: []string{"die"},
 	}}
 	deployed := pauseTestRequest(dc)
-	old := newReconciliationJob(manager, deployed, nil, nil)
+	old := newDeployedTestJob(manager, deployed)
 	manager.jobs.jobs["repo"] = old
 	admittedDC := &deployConfig.Config{Name: "web", Reconciliation: dc.Reconciliation}
 	admitted := pauseTestRequest(admittedDC)
@@ -195,7 +232,7 @@ func TestPauseJobRetainsDeployedSnapshotAndClosesOldListener(t *testing.T) {
 		t.Fatalf("pause replaced the recovery revision: %s", source.Repository.Revision)
 	}
 
-	manager.addJob(t.Context(), admitted, nil, map[*deployConfig.Config]struct{}{admittedDC: {}})
+	manager.addJob(t.Context(), deployedTestRequest(admitted), nil, map[*deployConfig.Config]struct{}{admittedDC: {}})
 
 	current = manager.jobs.jobs["repo"]
 	if current == nil || len(current.info.DeployConfigs) != 1 ||
@@ -243,7 +280,7 @@ func TestPauseEmptyRootKeepsRecoveryAndRemovalProtection(t *testing.T) {
 	manager := &Manager{jobs: jobRegistry{jobs: make(map[string]*job)}}
 	previous := pauseTestRequest(dc)
 	manager.observePause(previous)
-	manager.jobs.jobs["repo"] = newReconciliationJob(manager, previous, nil, nil)
+	manager.jobs.jobs["repo"] = newDeployedTestJob(manager, previous)
 
 	current := pauseTestRequest(nil)
 	current.DeployConfigs = nil

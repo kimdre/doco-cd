@@ -83,7 +83,11 @@ func finishSwarmSelfUpdate(ctx context.Context, apiClient client.APIClient, hand
 		return errors.Join(resultErr, removeErr, err)
 	}
 
-	return errors.Join(selfupdate.ErrHandover, resultErr, removeErr)
+	if resultErr != nil {
+		return &selfupdate.JournaledDeploymentError{Err: errors.Join(resultErr, removeErr)}
+	}
+
+	return errors.Join(selfupdate.ErrHandover, removeErr)
 }
 
 func loadOwnSwarmHandover(ctx context.Context, apiClient client.APIClient, handover *selfupdate.SwarmHandover) (*selfupdate.SwarmHandover, error) {

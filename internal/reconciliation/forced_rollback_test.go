@@ -9,6 +9,7 @@ import (
 	"github.com/moby/moby/client"
 
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/stages"
 )
 
@@ -59,7 +60,7 @@ func TestManagerAddJobRegistersSuccessfulForcedRollback(t *testing.T) {
 					}},
 				}
 			}
-			current := newReconciliationJob(manager, request(newer, false, true), nil, nil)
+			current := newDeployedTestJob(manager, request(newer, false, true))
 			manager.jobs.jobs["repo"] = current
 			rollback := request(older, true, tt.enabled)
 
@@ -115,12 +116,12 @@ func TestForcedRollbackRequestKeepsOtherStacksAndTheirSources(t *testing.T) {
 	newWeb := &deployConfig.Config{Name: "web", ForceRecreate: true}
 	failedAPI := &deployConfig.Config{Name: "api", ForceRecreate: true}
 	previousSource := &DeployRequest{Repository: stages.RepositoryData{Revision: "carried-source"}}
-	previous := newJob(nil, DeployRequest{
+	previous := newDeployedTestJob(nil, DeployRequest{
 		Repository:    stages.RepositoryData{Revision: "newer"},
 		DeployConfigs: []*deployConfig.Config{oldWeb, oldAPI, remoteWeb},
-	}, nil)
+	})
 	previous.cleanupConfigs = append(previous.cleanupConfigs, pinned)
-	previous.carried = map[*deployConfig.Config]*DeployRequest{remoteWeb: previousSource}
+	previous.deployed[lock.StackKey(remoteWeb.Context, remoteWeb.Name)] = deployedStack{config: remoteWeb, request: previousSource}
 
 	req, deferred := forcedRollbackRequest(DeployRequest{
 		Repository:    stages.RepositoryData{Revision: "older"},

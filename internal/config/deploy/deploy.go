@@ -41,6 +41,7 @@ var (
 	CustomDeploymentConfigFileNames  = []string{".doco-cd.%s.yaml", ".doco-cd.%s.yml"}
 	ErrConfigFileNotFound            = errors.New("configuration file not found in repository")
 	ErrDuplicateProjectName          = errors.New("duplicate project/stack name found in configuration file")
+	ErrInvalidDependency             = errors.New("invalid depends_on")
 	ErrInvalidConfig                 = errors.New("invalid deploy configuration")
 	ErrKeyNotFound                   = errors.New("key not found")
 	ErrInvalidFilePath               = errors.New("invalid file path")
@@ -92,6 +93,7 @@ type Config struct {
 	AutoDiscovery        AutoDiscoveryConfig                      `yaml:"auto_discovery" json:"auto_discovery"`                                                                                                                   // AutoDiscovery configures autodiscovery of services to deploy in the working directory
 	Retry                RetryConfig                              `yaml:"retry,omitempty" json:"retry,omitzero" doco:"allowOverride"`                                                                                             // Retry limits automatic retries of a failed desired state and adds an optional fixed delay. Omitted means unlimited retries without delay.
 	Pause                bool                                     `yaml:"pause,omitempty" json:"pause,omitzero" default:"false" doco:"allowOverride"`                                                                             // Pause freezes deployment updates without stopping workloads or changing last-deployed recovery.
+	DependsOn            []string                                 `yaml:"depends_on,omitempty" json:"depends_on,omitempty" doco:"allowOverride"`                                                                                  // DependsOn lists the names of deployments in the same Docker context that must deploy without error before this deployment starts. Destroy deployments run in reverse order.
 	Reconciliation       ReconciliationConfig                     `yaml:"reconciliation" json:"reconciliation" doco:"allowOverride"`                                                                                              // Reconciliation is the configuration for the reconciliation feature
 	Oci                  config.OciTrustPolicyOverride            `yaml:"oci" json:"oci" doco:"allowOverride"`                                                                                                                    // Oci allows per-target overrides for OCI signature verification policy
 	Internal             struct {
@@ -262,6 +264,13 @@ func (c *Config) Validate() error {
 
 	c.Context = strings.TrimSpace(c.Context)
 
+	for i, dep := range c.DependsOn {
+		c.DependsOn[i] = strings.TrimSpace(dep)
+		if c.DependsOn[i] == "" {
+			return fmt.Errorf("%w: depends_on contains an empty name", ErrInvalidDependency)
+		}
+	}
+
 	if len(c.ComposeFiles) == 0 {
 		return fmt.Errorf("%w: compose_files", ErrKeyNotFound)
 	}
@@ -338,10 +347,12 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Hash returns a hash of the deployment settings, excluding pause.
+// Hash returns a hash of the deployment settings, excluding pause and
+// depends_on. Both control when a deployment runs, not what it deploys.
 func (c *Config) Hash() (string, error) {
 	hashConfig := *c
 	hashConfig.Pause = false
+	hashConfig.DependsOn = nil
 
 	data, err := yaml.Marshal(&hashConfig)
 	if err != nil {
@@ -513,6 +524,10 @@ func GetConfigsWithOrigins(ctx context.Context, repoRoot, configBaseDir, customT
 			return nil, err
 		}
 
+		if err = source.validateDependencies(expandedConfigs); err != nil {
+			return nil, err
+		}
+
 		return &ResolvedConfigs{Configs: expandedConfigs, Origins: source.origins}, nil
 	}
 
@@ -640,11 +655,14 @@ func getCachedConfigsFromFile(fileName string) ([]*Config, error) {
 // ValidateUniqueProjectNames checks if project names are unique within each Docker context.
 func ValidateUniqueProjectNames(configs []*Config) error {
 	namesByContext := make(map[string]set.Set[string])
+
 	for _, dc := range configs {
-		names, ok := namesByContext[dc.Context]
+		contextName := normalizeContextName(dc.Context)
+
+		names, ok := namesByContext[contextName]
 		if !ok {
 			names = set.New[string]()
-			namesByContext[dc.Context] = names
+			namesByContext[contextName] = names
 		}
 
 		if names.Contains(dc.Name) {
@@ -699,6 +717,10 @@ func ResolveConfigsWithOrigins(ctx context.Context, inlineDeployments []*Config,
 		}
 
 		if err := ValidateUniqueProjectNames(configs); err != nil {
+			return nil, err
+		}
+
+		if err := source.validateDependencies(configs); err != nil {
 			return nil, err
 		}
 

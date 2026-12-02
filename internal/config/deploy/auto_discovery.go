@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -710,8 +711,24 @@ func (s *discoveryScanner) appendConfig(p string, match discoveryMatch) error {
 	}
 
 	c.WorkingDirectory = p
+
+	var overrideDependsOn []string
+
 	if match.override != nil {
-		mergeConfigKeys(c, clone.New(match.override), match.overrideKeys)
+		override := clone.New(match.override)
+		mergeConfigKeys(c, override, match.overrideKeys)
+		overrideDependsOn = override.DependsOn
+	}
+
+	if overrideDependsOn != nil {
+		// An explicit empty list clears inherited dependencies.
+		c.DependsOn = overrideDependsOn
+	} else {
+		// Remove only inherited self-references. Use the final name because
+		// a nested config can rename the stack.
+		c.DependsOn = slices.DeleteFunc(c.DependsOn, func(dep string) bool {
+			return strings.TrimSpace(dep) == c.Name
+		})
 	}
 
 	if err := c.Validate(); err != nil {
