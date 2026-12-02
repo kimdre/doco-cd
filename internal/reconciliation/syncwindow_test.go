@@ -578,10 +578,10 @@ func TestReconciliationJobInfo(t *testing.T) {
 	oldWeb := &deployConfig.Config{Name: "web"}
 	oldDB := &deployConfig.Config{Name: "db"}
 	oldOther := &deployConfig.Config{Name: "web", Context: "other"}
-	previous := &job{info: DeployRequest{
+	previous := newDeployedTestJob(nil, DeployRequest{
 		Repository:    stages.RepositoryData{Name: "github.com/acme/app", Revision: "rev-1"},
 		DeployConfigs: []*deployConfig.Config{oldWeb, oldDB, oldOther},
-	}}
+	})
 
 	newWeb := &deployConfig.Config{Name: "web"}
 	newDB := &deployConfig.Config{Name: "db"}
@@ -647,7 +647,7 @@ func TestReconciliationJobInfo(t *testing.T) {
 		}
 
 		// A job built from the result restores web from rev-1.
-		next := &job{info: info, carried: carried}
+		next := newReconciliationJob(nil, req, map[*deployConfig.Config]struct{}{newWeb: {}, newStack: {}}, previous)
 		if got := next.requestFor(oldWeb).Repository.Revision; got != "rev-1" {
 			t.Fatalf("requestFor(old web) revision = %q, want rev-1", got)
 		}

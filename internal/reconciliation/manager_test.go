@@ -339,7 +339,7 @@ func TestWithWebhookFilteredConfigs(t *testing.T) {
 
 	// Configs the filter skipped keep the deploy config of the previous job.
 	previousDev := &deployConfig.Config{Name: "dev"}
-	previous := newJob(nil, DeployRequest{DeployConfigs: []*deployConfig.Config{previousDev}}, nil)
+	previous := newDeployedTestJob(nil, syncWindowTestRequest("deployed", "", previousDev))
 
 	info, carried, _ := reconciliationJobInfo(req, got, previous)
 	if _, ok := carried[previousDev]; !ok {
@@ -356,4 +356,19 @@ func TestWithWebhookFilteredConfigs(t *testing.T) {
 	if got := withWebhookFilteredConfigs(req, nil); got != nil {
 		t.Fatalf("poll request deferred %d configs", len(got))
 	}
+}
+
+func deployedTestRequest(req DeployRequest) DeployRequest {
+	results := make([]stackResult, 0, len(req.DeployConfigs))
+	for _, dc := range req.DeployConfigs {
+		results = append(results, stackResult{config: dc, name: dc.Name, context: dc.Context, appliedRevision: req.Repository.Revision})
+	}
+
+	req.recoveryRevisions = appliedStackRevisions(results)
+
+	return req
+}
+
+func newDeployedTestJob(manager *Manager, req DeployRequest) *job {
+	return newReconciliationJob(manager, deployedTestRequest(req), nil, nil)
 }

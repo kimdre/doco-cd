@@ -601,6 +601,7 @@ In this example, doco-cd deploys `database` first, then `backend`, and then `fro
 Deployments without dependencies still start immediately and in parallel.
 A deployment that waits for its dependencies does not use a
 deployment slot ([`MAX_CONCURRENT_DEPLOYMENTS`](#app-configuration)) and does not hold the stack lock.
+Event-driven reconciliation can still repair the existing deployment while it waits.
 
 !!! note
     `depends_on` only orders the deployments of doco-cd. It does not wait for services to become healthy.
@@ -616,8 +617,9 @@ deployment slot ([`MAX_CONCURRENT_DEPLOYMENTS`](#app-configuration)) and does no
 - A dependency that fails blocks its dependents. The block is transitive: in the example above,
   a failed `database` deployment blocks `backend` and also `frontend`.
   Blocked deployments do not start, and the run is reported as failed.
-  Reconciliation uses the last deployed revision for blocked stacks. If a blocked stack has no
-  previous deployment, reconciliation does not create it. The next deployment run checks the dependencies again.
+  Reconciliation uses the last known deployed commit or digest for each blocked stack, even if its configured
+  branch has moved. If no deployed revision is known, reconciliation does not create the stack.
+  The next deployment run checks the dependencies again.
 - If the run is canceled while a deployment waits, the deployment does not start.
 - A dependency that is not part of the current run, for example because a webhook only
   triggered other deployments, does not block anything.

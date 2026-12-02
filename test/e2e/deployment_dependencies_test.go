@@ -10,6 +10,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/controlplane"
+	"github.com/kimdre/doco-cd/internal/docker"
 )
 
 // TestDeploymentDependencies verifies depends_on between entries of one deploy config file.
@@ -29,14 +30,23 @@ func TestDeploymentDependencies(t *testing.T) {
 	h := NewHarness(t, "deployment-dependencies")
 	h.EnableAPI("deployment-dependencies-test-key")
 	h.SetPollInterval(24 * time.Hour)
+	h.SetPreCommitHook(func() {
+		h.RepoPush("e2e: seed the web branch")
+		h.RepoCheckout("web", true)
+		h.RepoCheckout("main", false)
+		h.ReplaceInWorktree(".doco-cd.yml", "working_dir: web", "working_dir: web\nreference: refs/heads/web")
+	})
 	h.Start()
 
 	h.WaitFor(3*time.Minute, "both stacks deployed", func() bool {
-		return h.ComposeContainerID(dbStack, "db") != "" && h.ComposeContainerID(webStack, "web") != ""
+		return h.ComposeContainerID(dbStack, "db") != "" && h.ComposeContainerID(webStack, "web") != "" &&
+			h.ComposeContainerID(webStack, "worker") != ""
 	})
 
 	dbStarted := containerStartedAt(t, h, h.ComposeContainerID(dbStack, "db"))
 	webID := h.ComposeContainerID(webStack, "web")
+	workerID := h.ComposeContainerID(webStack, "worker")
+	deployedCommit := dependencyContainerRevision(t, h, webID, "1")
 
 	webStarted := containerStartedAt(t, h, webID)
 	if webStarted.Sub(dbStarted) < minDelay {
@@ -46,16 +56,27 @@ func TestDeploymentDependencies(t *testing.T) {
 
 	h.WaitForLog("reconciliation event listeners ready", 2*time.Minute)
 
-	// Break the db hook and change web. The web deployment must not start.
+	// Advance web independently of main, then break the db hook.
 	logMark := h.LogMark()
 
-	h.ReplaceInWorktree(".doco-cd.yml", `HOOK_EXIT: "0"`, `HOOK_EXIT: "1"`)
+	h.RepoCheckout("web", false)
 	h.ReplaceInWorktree("web/compose.yaml", `REVISION: "1"`, `REVISION: "2"`)
-	h.RepoPush("break db and change web")
+	blockedCommit := h.RepoPush("change web").String()
+	h.RepoCheckout("main", false)
+	h.ReplaceInWorktree(".doco-cd.yml", `HOOK_EXIT: "0"`, `HOOK_EXIT: "1"`)
+	h.ReplaceInWorktree("db/compose.yaml", "sleep 8", "sleep 30")
+	h.RepoPush("break db")
 
 	const pollBody = `[{"url":"http://gitserver/deployment-dependencies.git","reference":"refs/heads/main"}]`
 
 	runID := h.TriggerPollAsync(pollBody)
+
+	h.WaitForLogLineAfter(logMark, 2*time.Minute, "waiting for dependencies", `"job_id":"`+runID+`"`)
+
+	recoveredWorker := restoreDependencyContainer(t, h, webStack, "worker", workerID)
+	if got := dependencyContainerRevision(t, h, recoveredWorker, "1"); got != deployedCommit {
+		t.Fatalf("worker restored at %s while waiting, want %s", got, deployedCommit)
+	}
 
 	run := h.WaitForRun(3*time.Minute, "database deployment fails", runID)
 	if run.Status != controlplane.RunStatusFailed {
@@ -68,26 +89,63 @@ func TestDeploymentDependencies(t *testing.T) {
 
 	h.WaitForLogLineAfter(logMark, 2*time.Minute, "reconciliation event listeners ready", `"job_id":"`+runID+`"`)
 
-	// Remove web to check that recovery restores revision 1, not the blocked revision 2.
-	if _, err := h.docker.ContainerRemove(h.ctx, webID, client.ContainerRemoveOptions{Force: true}); err != nil {
-		t.Fatalf("remove web container: %v", err)
+	// The replacement listener must also restore the deployed commit.
+	recoveredWeb := restoreDependencyContainer(t, h, webStack, "web", webID)
+	if got := dependencyContainerRevision(t, h, recoveredWeb, "1"); got != deployedCommit {
+		t.Fatalf("web restored at %s after failure, want %s", got, deployedCommit)
 	}
 
-	var recoveredID string
+	h.ReplaceInWorktree(".doco-cd.yml", `HOOK_EXIT: "1"`, `HOOK_EXIT: "0"`)
+	h.ReplaceInWorktree("db/compose.yaml", "sleep 30", "sleep 0")
+	h.RepoPush("fix db")
+	runID = h.TriggerPollAsync(pollBody)
 
-	h.WaitFor(2*time.Minute, "web container restored", func() bool {
-		recoveredID = h.ComposeContainerID(webStack, "web")
-		return recoveredID != "" && recoveredID != webID
+	run = h.WaitForRun(3*time.Minute, "database deployment succeeds", runID)
+	if run.Status != controlplane.RunStatusSucceeded {
+		t.Fatalf("run status = %s, want succeeded", run.Status)
+	}
+
+	if got := dependencyContainerRevision(t, h, h.ComposeContainerID(webStack, "web"), "2"); got != blockedCommit {
+		t.Fatalf("web deployed at %s after prerequisite recovered, want %s", got, blockedCommit)
+	}
+}
+
+func restoreDependencyContainer(t *testing.T, h *Harness, stack, service, oldID string) string {
+	t.Helper()
+
+	if _, err := h.docker.ContainerRemove(h.ctx, oldID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		t.Fatalf("remove %s container: %v", service, err)
+	}
+
+	var id string
+
+	h.WaitFor(2*time.Minute, service+" container restored", func() bool {
+		id = h.ComposeContainerID(stack, service)
+		return id != "" && id != oldID
 	})
 
-	recovered, err := h.docker.ContainerInspect(h.ctx, recoveredID, client.ContainerInspectOptions{})
+	return id
+}
+
+func dependencyContainerRevision(t *testing.T, h *Harness, containerID, wantEnvRevision string) string {
+	t.Helper()
+
+	result, err := h.docker.ContainerInspect(h.ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
-		t.Fatalf("inspect recovered web container: %v", err)
+		t.Fatalf("inspect container: %v", err)
 	}
 
-	if recovered.Container.Config == nil || !slices.Contains(recovered.Container.Config.Env, "REVISION=1") {
-		t.Fatal("reconciliation did not restore web revision 1")
+	cfg := result.Container.Config
+	if cfg == nil || !slices.Contains(cfg.Env, "REVISION="+wantEnvRevision) {
+		t.Fatalf("container %s does not have REVISION=%s", containerID, wantEnvRevision)
 	}
+
+	revision := cfg.Labels[docker.DocoCDLabels.Deployment.CommitSHA]
+	if revision == "" {
+		t.Fatal("container is missing the deployed commit label")
+	}
+
+	return revision
 }
 
 func containerStartedAt(t *testing.T, h *Harness, containerID string) time.Time {

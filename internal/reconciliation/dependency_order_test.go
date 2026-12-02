@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/webhook"
@@ -73,7 +74,8 @@ func TestDependencyWaiter_FailureBlocksDependentsTransitively(t *testing.T) {
 
 	w := newChainWaiter(t)
 
-	w.finish(0, errors.New("deploy failed"))
+	failure := &selfupdate.JournaledDeploymentError{Err: errors.New("deploy failed")}
+	w.finish(0, fmt.Errorf("deploy failed: %w", failure))
 
 	errB := w.wait(t.Context(), 1)
 	if !errors.Is(errB, stages.ErrDependencyFailed) {
@@ -134,12 +136,39 @@ func TestDependencyWaiter_ContextCancel(t *testing.T) {
 func TestReconciliationKeepsRevisionOfDependencyBlockedStack(t *testing.T) {
 	t.Parallel()
 
+	manager := &Manager{}
 	old := dependencyTestConfig("existing")
 	existing := dependencyTestConfig("existing", "db")
 	added := dependencyTestConfig("added", "db")
 	free := dependencyTestConfig("free")
-	previous := &job{info: syncWindowTestRequest("deployed", "", old)}
+	old.Reference = "refs/heads/override"
+	old.Reconciliation.Enabled = true
+	deployedReq := syncWindowTestRequest("config-commit", "", old)
+	deployedReq.recoveryRevisions = map[string]string{lock.StackKey(old.Context, old.Name): "deployed-stack-commit"}
+	deployedReq.pauseGeneration = manager.observePause(deployedReq)
+	deployed := newReconciliationJob(manager, deployedReq, nil, nil)
+
+	// A later failed run must not become the source for recovery.
+	failed := dependencyTestConfig("existing")
+	neverDeployed := dependencyTestConfig("added")
+	failedReq := syncWindowTestRequest("failed", "", failed, neverDeployed)
+	failedReq.pauseGeneration = manager.observePause(failedReq)
+	previous := newReconciliationJob(manager, failedReq, nil, deployed)
+
+	groups := previous.groupByRequest([]*deployConfig.Config{failed})
+	if len(groups) != 1 || groups[0].request.Repository.Revision != "failed" {
+		t.Fatal("the current listener must still be able to retry a normal failed deployment")
+	}
+
 	req := syncWindowTestRequest("pending", "", existing, added, free)
+	req.pauseGeneration = manager.observePause(req)
+
+	groups = previous.groupByRequest([]*deployConfig.Config{failed, neverDeployed})
+	if len(groups) != 1 || !slices.Equal(groups[0].configs, []*deployConfig.Config{old}) ||
+		groups[0].request.recoveryRevisions[lock.StackKey(old.Context, old.Name)] != "deployed-stack-commit" {
+		t.Fatal("the old listener must only restore confirmed deployments while the new run waits")
+	}
+
 	deferred := deferUnstartedStacks(nil, []stackResult{
 		{config: existing, err: stages.ErrDependencyFailed, dependencyBlocked: true},
 		{config: added, err: context.Canceled, dependencyBlocked: true},
@@ -148,13 +177,38 @@ func TestReconciliationKeepsRevisionOfDependencyBlockedStack(t *testing.T) {
 	info, carried, pinned := reconciliationJobInfo(req, deferred, previous)
 	next := &job{info: info, carried: carried}
 
+	source := next.requestFor(old)
 	if !slices.Equal(info.DeployConfigs, []*deployConfig.Config{old, free}) ||
-		next.requestFor(old).Repository.Revision != "deployed" || next.requestFor(free).Repository.Revision != "pending" {
+		source.Repository.Revision != "config-commit" ||
+		source.recoveryRevisions[lock.StackKey(old.Context, old.Name)] != "deployed-stack-commit" ||
+		next.requestFor(free).Repository.Revision != "pending" {
 		t.Fatalf("recovery must keep the deployed config for %q and adopt the new config for %q", old.Name, free.Name)
 	}
 
 	if !slices.Equal(pinned, []*deployConfig.Config{added}) {
 		t.Fatalf("pinned configs = %v, want the blocked stack with no prior deployment", pinned)
+	}
+}
+
+func TestReconciliationDoesNotRestoreDestroyedStack(t *testing.T) {
+	t.Parallel()
+
+	for _, result := range []error{nil, stages.NothingToDestroy()} {
+		original := dependencyTestConfig("web")
+		previous := newDeployedTestJob(nil, syncWindowTestRequest("deployed", "", original))
+		destroy := dependencyTestConfig("web")
+		destroy.Destroy.Enabled = true
+		req := syncWindowTestRequest("destroy", "", destroy)
+		req.recoveryRevisions = appliedStackRevisions([]stackResult{{config: destroy, name: destroy.Name, err: result}})
+		destroyed := newReconciliationJob(nil, req, nil, previous)
+
+		blocked := dependencyTestConfig("web", "db")
+
+		next := newReconciliationJob(nil, syncWindowTestRequest("blocked", "", blocked),
+			map[*deployConfig.Config]struct{}{blocked: {}}, destroyed)
+		if len(next.info.DeployConfigs) != 0 || !slices.Equal(next.pinned, []*deployConfig.Config{blocked}) {
+			t.Fatalf("the destroyed stack must remain absent when its replacement is blocked, destroy result: %v", result)
+		}
 	}
 }
 

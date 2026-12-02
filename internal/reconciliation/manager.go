@@ -22,6 +22,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/common/validation"
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/git"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/migration"
 	"github.com/kimdre/doco-cd/internal/notification"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
@@ -172,6 +173,9 @@ type DeployRequest struct {
 	// syncwindow.OriginAutomatic.
 	Origin          syncwindow.Origin `validate:"omitempty,oneof=automatic manual reconciliation"`
 	pauseGeneration uint64
+	// recoveryRevisions pins stacks to their deployed revisions. An empty
+	// entry records a stack confirmed absent by a destroy operation.
+	recoveryRevisions map[string]string
 }
 
 // key returns the job registry key for the request's repository and config target.
@@ -202,6 +206,9 @@ type job struct {
 	// request they were deployed with. The newer revision was skipped, so
 	// reconciliation must restore the deployed revision. Other configs belong to info.
 	carried map[*deployConfig.Config]*DeployRequest
+	// deployed is independent of the latest desired configuration. Failed
+	// runs must not replace the state used to recover a deferred stack.
+	deployed map[string]deployedStack
 	// pinned are deferred deploy configs the previous job did not know. They
 	// are not reconciled, but the obsolete-stack cleanup treats their stacks
 	// as present, so it doesn't remove a stack only because a sync window
@@ -240,6 +247,7 @@ func newReconciliationJob(manager *Manager, req DeployRequest, deferred map[*dep
 	j.info = info
 	j.carried = carried
 	j.pinned = pinned
+	j.deployed = deployedStacks(req, deferred, previous)
 
 	return j
 }
@@ -777,30 +785,65 @@ func predatesJob(req, job DeployRequest) bool {
 		slog.New(slog.DiscardHandler))
 }
 
+type deployedStack struct {
+	config  *deployConfig.Config
+	request *DeployRequest
+}
+
+func deployedStacks(req DeployRequest, deferred map[*deployConfig.Config]struct{}, previous *job) map[string]deployedStack {
+	deployed := make(map[string]deployedStack)
+	snapshot := req
+	snapshot.DeployConfigs = nil
+
+	for _, dc := range req.DeployConfigs {
+		key := lock.StackKey(dc.Context, dc.Name)
+		_, isDeferred := deferred[dc]
+
+		if revision, verified := req.recoveryRevisions[key]; !isDeferred && verified {
+			if revision != "" {
+				deployed[key] = deployedStack{config: dc, request: &snapshot}
+			}
+
+			continue
+		}
+
+		if previous != nil {
+			if old, ok := previous.deployed[key]; ok {
+				deployed[key] = old
+			}
+		}
+	}
+
+	return deployed
+}
+
 // reconciliationJobInfo returns the request a new reconciliation job for req
 // watches, the deploy configs it carries over from the previous job, and the
 // deferred deploy configs it pins.
 //
 // Stacks in deferred were not deployed. Reconciling them with req could deploy
 // the new revision instead of restoring the deployed revision.
-// They keep the deploy config and request of the previous job
-// instead, which reflect the revision that is actually deployed. Deferred
-// stacks the previous job does not know (e.g. after a restart, or a stack
-// added by the deferred revision) are pinned: they are not reconciled until a
-// deployment of them succeeds, but they are not removed as obsolete either.
+// They keep their last deployed config and immutable revision. Stacks without
+// a known deployment are not reconciled or removed as obsolete.
 func reconciliationJobInfo(req DeployRequest, deferred map[*deployConfig.Config]struct{}, previous *job) (DeployRequest, map[*deployConfig.Config]*DeployRequest, []*deployConfig.Config) {
+	info := req
+	info.recoveryRevisions = nil
+
 	if len(deferred) == 0 {
-		return req, nil, nil
+		return info, nil, nil
 	}
 
-	info := req
 	info.DeployConfigs = make([]*deployConfig.Config, 0, len(req.DeployConfigs))
 
 	var (
-		carried      map[*deployConfig.Config]*DeployRequest
-		pinned       []*deployConfig.Config
-		previousInfo *DeployRequest
+		carried map[*deployConfig.Config]*DeployRequest
+		pinned  []*deployConfig.Config
+		known   map[string]deployedStack
 	)
+
+	if previous != nil {
+		known = previous.deployed
+	}
 
 	for _, dc := range req.DeployConfigs {
 		if _, isDeferred := deferred[dc]; !isDeferred {
@@ -809,46 +852,22 @@ func reconciliationJobInfo(req DeployRequest, deferred map[*deployConfig.Config]
 			continue
 		}
 
-		known := false
-
-		var previousDCs []*deployConfig.Config
-		if previous != nil {
-			previousDCs = previous.info.DeployConfigs
-		}
-
-		for _, previousDC := range previousDCs {
-			if !sameStack(previousDC, dc) {
-				continue
-			}
-
-			known = true
-
-			if _, already := carried[previousDC]; already {
-				continue
-			}
-
-			source, ok := previous.carried[previousDC]
-			if !ok {
-				if previousInfo == nil {
-					snapshot := previous.info
-					snapshot.DeployConfigs = nil
-					previousInfo = &snapshot
-				}
-
-				source = previousInfo
-			}
-
-			if carried == nil {
-				carried = make(map[*deployConfig.Config]*DeployRequest)
-			}
-
-			carried[previousDC] = source
-			info.DeployConfigs = append(info.DeployConfigs, previousDC)
-		}
-
-		if !known {
+		old, ok := known[lock.StackKey(dc.Context, dc.Name)]
+		if !ok {
 			pinned = append(pinned, dc)
+			continue
 		}
+
+		if _, already := carried[old.config]; already {
+			continue
+		}
+
+		if carried == nil {
+			carried = make(map[*deployConfig.Config]*DeployRequest)
+		}
+
+		carried[old.config] = old.request
+		info.DeployConfigs = append(info.DeployConfigs, old.config)
 	}
 
 	return info, carried, pinned
