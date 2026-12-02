@@ -44,12 +44,15 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 
 	defer func() {
 		retErr = finishSwarmSelfUpdate(ctx, req.request.DockerCLI.Client(), handover, retErr)
-		if errors.Is(retErr, selfupdate.ErrHandover) && ctx.Err() == nil {
+		_, journaled := errors.AsType[*selfupdate.JournaledDeploymentError](retErr)
+		reportingDeferred := journaled || errors.Is(retErr, selfupdate.ErrHandover)
+
+		if reportingDeferred && ctx.Err() == nil {
 			req.stackLog.Warn("self-update: Swarm result reporting continues in the background", slog.Any("error", retErr))
 		}
 
 		// A shutdown-time result is counted by the task that finishes its durable report.
-		if retErr != nil && !errors.Is(retErr, selfupdate.ErrHandover) && (handover == nil || ctx.Err() == nil) {
+		if retErr != nil && !reportingDeferred && (handover == nil || ctx.Err() == nil) {
 			req.recordError()
 		}
 	}()

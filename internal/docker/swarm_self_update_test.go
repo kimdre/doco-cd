@@ -107,7 +107,7 @@ func prepareTestSwarmSelfUpdate(t *testing.T) (*swarmSelfUpdateClient, *selfupda
 
 func TestSwarmSelfUpdateCleanup(t *testing.T) {
 	for _, name := range []string{
-		"success", "failure", "handover", "cleanup failure", "uncertain shutdown",
+		"success", "failure", "handover", "cleanup failure", "failure with cleanup failure", "uncertain shutdown",
 		"unaccepted version", "later update",
 		"accepted shutdown", "accepted pruning shutdown", "success during shutdown",
 		"deadline during shutdown", "real failure during shutdown",
@@ -128,9 +128,13 @@ func TestSwarmSelfUpdateCleanup(t *testing.T) {
 			case "handover":
 				resultErr = selfupdate.ErrHandover
 				keep = true
-			case "cleanup failure":
+			case "cleanup failure", "failure with cleanup failure":
 				apiClient.removeErr = errors.New("config removal failed")
 				keep = true
+
+				if name == "failure with cleanup failure" {
+					resultErr = errors.New("service rolled back")
+				}
 			case "uncertain shutdown":
 				resultErr = context.Canceled
 				keep = true
@@ -189,6 +193,10 @@ func TestSwarmSelfUpdateCleanup(t *testing.T) {
 				t.Fatalf("cleanup changed the outcome: %v", err)
 			}
 
+			if _, journaled := errors.AsType[*selfupdate.JournaledDeploymentError](err); journaled != (name == "failure with cleanup failure") {
+				t.Fatalf("unexpected reporting ownership for %v", err)
+			}
+
 			pending, err := selfupdate.LoadSwarmHandover(t.Context(), apiClient, handover.ServiceID)
 			if err != nil || (pending != nil) != keep {
 				t.Fatalf("pending record = %+v, %v; want retained %v", pending, err, keep)
@@ -201,6 +209,11 @@ func TestSwarmSelfUpdateCleanup(t *testing.T) {
 
 			if name == "cleanup failure" && (pending.Record.State != selfupdate.StateFinalising || pending.OwnerTaskID != "old-task") {
 				t.Fatal("cleanup failure did not preserve the result for this task")
+			}
+
+			if name == "failure with cleanup failure" &&
+				(pending.Record.State != selfupdate.StateFinalising || pending.Record.Error != resultErr.Error()) {
+				t.Fatal("failed self-update was not preserved for reporting")
 			}
 
 			if name == "deadline during shutdown" && (pending.Record.State != selfupdate.StateFinalising || !pending.Record.TimedOut) {

@@ -200,11 +200,10 @@ func (s *StageManager) runStageOrder(ctx context.Context, admitMutation Mutation
 			stageLog.Debug(string("end stage early: "+stageName),
 				slog.String("reason", err.Error()),
 				slog.String("duration", metadata.FinishedAt.Sub(metadata.StartedAt).Truncate(time.Millisecond).String()))
-			// Skip outcomes propagate without failure reporting so callers can
-			// distinguish an intentional no-op from a successful deployment.
-			// A handover does the same: the successor reports the result once it
-			// has proven itself, so recording a failure here would be wrong.
-			if errors.Is(err, ErrSkipDeployment) || errors.Is(err, selfupdate.ErrHandover) {
+			// Skips need no failure report. For self-updates, the journal owns
+			// reporting even when the deployment outcome is already known.
+			_, journaled := errors.AsType[*selfupdate.JournaledDeploymentError](err)
+			if journaled || errors.Is(err, ErrSkipDeployment) || errors.Is(err, selfupdate.ErrHandover) {
 				if s.retryAttempt != nil {
 					s.retryAttempt.Cancel()
 				}

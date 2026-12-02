@@ -2,6 +2,15 @@ package selfupdate
 
 import "errors"
 
+// JournaledDeploymentError is a known deployment failure whose reporting
+// belongs to the self-update journal. It is not a pending handover.
+type JournaledDeploymentError struct {
+	Err error
+}
+
+func (e *JournaledDeploymentError) Error() string { return e.Err.Error() }
+func (e *JournaledDeploymentError) Unwrap() error { return e.Err }
+
 var (
 	// ErrHandover signals that a deploy handed the stack over to another
 	// process. It is neither a success nor a failure for the calling stage.
