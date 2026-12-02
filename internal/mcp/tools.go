@@ -153,6 +153,12 @@ func instrumentTool[In, Out any](
 			}
 		}
 
+		// The SDK drops the typed output for error results. Keep it, because it carries
+		// the job ID and status that clients need to follow a failed run.
+		if err == nil && result != nil && result.IsError && result.StructuredContent == nil {
+			result.StructuredContent = output
+		}
+
 		return result, output, err
 	}
 }
