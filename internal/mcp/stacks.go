@@ -204,10 +204,10 @@ func (h *Handler) controlStack(
 		_, isActionError := errors.AsType[*controlplane.StackServiceActionError](err)
 
 		if isServiceNotFound || isActionError || errors.Is(err, controlplane.ErrNoApplicableStackServices) {
-			return &sdkmcp.CallToolResult{
+			return withToolOutput(&sdkmcp.CallToolResult{
 				IsError: true,
 				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: err.Error()}},
-			}, output, nil
+			}, output)
 		}
 
 		return nil, controlStackOutput{}, err

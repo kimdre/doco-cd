@@ -128,6 +128,16 @@ func triggerRunToolResult(wait bool, err error) (*sdkmcp.CallToolResult, string)
 	return nil, string(controlplane.RunStatusAccepted)
 }
 
+// withToolOutput returns typed output for tools that report an outcome even on error.
+func withToolOutput[Out any](result *sdkmcp.CallToolResult, output Out) (*sdkmcp.CallToolResult, Out, error) {
+	// The SDK does not copy typed output to StructuredContent for tool errors.
+	if result != nil && result.IsError && result.StructuredContent == nil {
+		result.StructuredContent = output
+	}
+
+	return result, output, nil
+}
+
 // instrumentTool records tool latency, request counts, failures, and operational errors.
 func instrumentTool[In, Out any](
 	log *logger.Logger,
@@ -151,12 +161,6 @@ func instrumentTool[In, Out any](
 			} else {
 				log.Error("MCP tool call failed", slog.String("tool", tool))
 			}
-		}
-
-		// The SDK drops the typed output for error results. Keep it, because it carries
-		// the job ID and status that clients need to follow a failed run.
-		if err == nil && result != nil && result.IsError && result.StructuredContent == nil {
-			result.StructuredContent = output
 		}
 
 		return result, output, err

@@ -64,5 +64,5 @@ func (h *Handler) triggerPoll(
 	jobID, err := h.controlPlaneRuns.TriggerPoll(ctx, configs, wait, h.log.Logger)
 	result, status := triggerRunToolResult(wait, err)
 
-	return result, triggerPollOutput{JobID: jobID, Status: status}, nil
+	return withToolOutput(result, triggerPollOutput{JobID: jobID, Status: status})
 }

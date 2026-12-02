@@ -66,10 +66,10 @@ func (h *Handler) compactMirrors(
 			output.Status = string(run.Status)
 		}
 
-		return &sdkmcp.CallToolResult{
+		return withToolOutput(&sdkmcp.CallToolResult{
 			IsError: true,
 			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: err.Error()}},
-		}, output, nil
+		}, output)
 	}
 
 	result, status := triggerRunToolResult(wait, err)
@@ -80,5 +80,5 @@ func (h *Handler) compactMirrors(
 		output.Message = run.Message
 	}
 
-	return result, output, nil
+	return withToolOutput(result, output)
 }

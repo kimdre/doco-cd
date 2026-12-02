@@ -227,5 +227,5 @@ Replace the `service_name` value with your deployment's label value. The `compon
 - Request bodies are limited by `MAX_PAYLOAD_SIZE`.
 - Deployment run history is bounded and stored in memory; after a restart, only recoverable retained scheduled
   `one_off` executions can be reconstructed, not completed API history.
-- Tool errors can include structured output such as a `job_id`; clients should inspect both the MCP error flag and the structured result fields.
+- Tool errors can include structured output, such as a `job_id` or partial per-service `results` from `control_stack`. Clients should inspect both the MCP error flag and the structured result fields.
 - MCP tool request, error, and duration metrics are exposed by the [Prometheus endpoint](Metrics.md): `doco_cd_mcp_requests_total`, `doco_cd_mcp_errors_total`, and `doco_cd_mcp_request_duration_seconds`.
