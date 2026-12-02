@@ -266,7 +266,7 @@ func assertMCPToolError(
 	name string,
 	arguments any,
 	contains string,
-) {
+) *sdkmcp.CallToolResult {
 	t.Helper()
 
 	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: name, Arguments: arguments})
@@ -286,6 +286,8 @@ func assertMCPToolError(
 	if !strings.Contains(strings.ToLower(string(encoded)), strings.ToLower(contains)) {
 		t.Fatalf("expected %s error to contain %q, got %s", name, contains, encoded)
 	}
+
+	return result
 }
 
 func decodeMCPStructuredContent(t *testing.T, result *sdkmcp.CallToolResult, output any) {

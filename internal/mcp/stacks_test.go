@@ -15,7 +15,6 @@ import (
 
 	dockerswarmtypes "github.com/moby/moby/api/types/swarm"
 	dockerclient "github.com/moby/moby/client"
-	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kimdre/doco-cd/internal/controlplane"
 	"github.com/kimdre/doco-cd/internal/docker"
@@ -46,7 +45,10 @@ func TestMCPStackToolValidation(t *testing.T) {
 		{name: "remove nil docker", tool: "remove_stack", arguments: map[string]any{"stack_name": "stack"}, contains: "docker cli is required"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			assertMCPToolError(t, session, testCase.tool, testCase.arguments, testCase.contains)
+			result := assertMCPToolError(t, session, testCase.tool, testCase.arguments, testCase.contains)
+			if result.StructuredContent != nil {
+				t.Fatalf("unexpected structured output: %#v", result.StructuredContent)
+			}
 		})
 	}
 }
@@ -130,36 +132,37 @@ func TestRunStackActionReturnsPartialResultsOnHardError(t *testing.T) {
 func TestControlStackReturnsStructuredOperationalErrors(t *testing.T) {
 	job := dockerswarmtypes.Service{ID: "job-id", Spec: dockerswarmtypes.ServiceSpec{Annotations: dockerswarmtypes.Annotations{Name: "stack_job"}, Mode: dockerswarmtypes.ServiceMode{ReplicatedJob: &dockerswarmtypes.ReplicatedJob{}}}}
 	h := newStackActionTestHandler(t, []dockerswarmtypes.Service{job})
+	server, _ := newMCPTestServerWithHandler(t, true, testMCPAPIKey, 1024, h)
 
-	result, output, err := h.controlStack(t.Context(), nil, controlStackInput{StackName: "stack", Action: "restart"})
-	if err != nil || result == nil || !result.IsError {
-		t.Fatalf("result = %#v, output = %#v, error = %v", result, output, err)
-	}
+	result := assertMCPToolError(t, connectMCPTestClient(t, server), "control_stack", map[string]any{
+		"stack_name": "stack", "action": "restart",
+	}, "no applicable")
 
-	if output.StackName != "stack" || output.Action != "restart" || len(output.Results) != 1 || output.Results[0].Status != "skipped" {
+	var output controlStackOutput
+
+	decodeMCPStructuredContent(t, result, &output)
+
+	want := controlplane.StackActionResult{Service: "stack_job", Status: "skipped", Reason: docker.ErrJobServiceRestartNotSupported.Error()}
+	if output.StackName != "stack" || output.Action != "restart" || len(output.Results) != 1 || output.Results[0] != want {
 		t.Fatalf("structured output = %#v", output)
-	}
-
-	if len(result.Content) != 1 || !strings.Contains(result.Content[0].(*sdkmcp.TextContent).Text, "no applicable") {
-		t.Fatalf("content = %#v", result.Content)
 	}
 }
 
 func TestControlStackReturnsMissingServiceErrorContent(t *testing.T) {
 	service := dockerswarmtypes.Service{Spec: dockerswarmtypes.ServiceSpec{Annotations: dockerswarmtypes.Annotations{Name: "stack_web"}}}
 	h := newStackActionTestHandler(t, []dockerswarmtypes.Service{service})
+	server, _ := newMCPTestServerWithHandler(t, true, testMCPAPIKey, 1024, h)
 
-	result, output, err := h.controlStack(t.Context(), nil, controlStackInput{StackName: "stack", Action: "restart", Service: "missing"})
-	if err != nil || result == nil || !result.IsError {
-		t.Fatalf("result = %#v, output = %#v, error = %v", result, output, err)
-	}
+	result := assertMCPToolError(t, connectMCPTestClient(t, server), "control_stack", map[string]any{
+		"stack_name": "stack", "action": "restart", "service": "missing",
+	}, "service not found: stack_missing")
 
-	if output.StackName != "stack" || output.Action != "restart" || len(output.Results) != 0 {
+	var output controlStackOutput
+
+	decodeMCPStructuredContent(t, result, &output)
+
+	if output.StackName != "stack" || output.Action != "restart" || output.Results == nil || len(output.Results) != 0 {
 		t.Fatalf("structured output = %#v", output)
-	}
-
-	if len(result.Content) != 1 || !strings.Contains(result.Content[0].(*sdkmcp.TextContent).Text, "service not found: stack_missing") {
-		t.Fatalf("content = %#v", result.Content)
 	}
 }
 
@@ -172,18 +175,18 @@ func TestControlStackReturnsPartialStructuredOutputOnHardError(t *testing.T) {
 	var inspectedThird bool
 
 	h := newStackActionTestHandlerWithFailure(t, services, "stack_second", &inspectedThird)
+	server, _ := newMCPTestServerWithHandler(t, true, testMCPAPIKey, 1024, h)
 
-	result, output, err := h.controlStack(t.Context(), nil, controlStackInput{StackName: "stack", Action: "restart"})
-	if err != nil || result == nil || !result.IsError {
-		t.Fatalf("result = %#v, output = %#v, error = %v", result, output, err)
-	}
+	result := assertMCPToolError(t, connectMCPTestClient(t, server), "control_stack", map[string]any{
+		"stack_name": "stack", "action": "restart",
+	}, "forced inspect failure")
+
+	var output controlStackOutput
+
+	decodeMCPStructuredContent(t, result, &output)
 
 	if output.StackName != "stack" || output.Action != "restart" || len(output.Results) != 1 || output.Results[0] != (controlplane.StackActionResult{Service: "stack_first", Status: "ok"}) {
 		t.Fatalf("structured output = %#v", output)
-	}
-
-	if len(result.Content) != 1 || !strings.Contains(result.Content[0].(*sdkmcp.TextContent).Text, "stack_second") || !strings.Contains(result.Content[0].(*sdkmcp.TextContent).Text, "forced inspect failure") {
-		t.Fatalf("content = %#v", result.Content)
 	}
 }
 

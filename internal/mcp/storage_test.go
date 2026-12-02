@@ -4,8 +4,6 @@ import (
 	"context"
 	"testing"
 
-	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/kimdre/doco-cd/internal/controlplane"
 	"github.com/kimdre/doco-cd/internal/git"
 	"github.com/kimdre/doco-cd/internal/logger"
@@ -103,12 +101,7 @@ func TestMCPCompactMirrorsReportsActiveRun(t *testing.T) {
 	server, _ := newMCPTestServerWithHandler(t, true, testMCPAPIKey, 1024, h)
 	session := connectMCPTestClient(t, server)
 
-	assertMCPToolError(t, session, "compact_mirrors", map[string]any{}, "already running")
-
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "compact_mirrors", Arguments: map[string]any{}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	result := assertMCPToolError(t, session, "compact_mirrors", map[string]any{}, "already running")
 
 	var output compactMirrorsOutput
 	decodeMCPStructuredContent(t, result, &output)

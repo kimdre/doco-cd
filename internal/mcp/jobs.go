@@ -91,5 +91,5 @@ func (h *Handler) triggerScheduledJob(
 	jobID, err := h.controlPlaneRuns.TriggerScheduledJob(ctx, "", contextClient.Name, jobName, strings.TrimSpace(input.Stack), wait)
 	result, status := triggerRunToolResult(wait, err)
 
-	return result, triggerScheduledJobOutput{JobID: jobID, Status: status}, nil
+	return withToolOutput(result, triggerScheduledJobOutput{JobID: jobID, Status: status})
 }
