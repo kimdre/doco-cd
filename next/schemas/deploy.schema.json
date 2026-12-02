@@ -525,6 +525,18 @@
       "description": "Pause freezes deployment updates without stopping workloads or changing last-deployed recovery.",
       "default": false
     },
+    "depends_on": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": "string",
+        "pattern": "\\S"
+      },
+      "description": "DependsOn lists the names of deployments in the same Docker context that must deploy without error before this deployment starts. Destroy deployments run in reverse order.",
+      "uniqueItems": true
+    },
     "reconciliation": {
       "type": [
         "boolean",
@@ -704,5 +716,5 @@
   },
   "title": "Doco-CD deployment configuration",
   "type": "object",
-  "x-doco-cd-version": "e7cbef868c58aa91ed3bfdb50e4130578af4a7dc"
+  "x-doco-cd-version": "aa7b6003f93d77be1e08455d9f8e0fb82447d736"
 }
