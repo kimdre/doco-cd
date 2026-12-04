@@ -221,8 +221,12 @@ func rotateSwarmProjectCertificates(
 			slog.String("project", ref.Project), logger.ErrAttr(err))
 	}
 
-	if err = removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
-		return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
+	opts.PrepareVolumes = func(ctx context.Context) error {
+		if err := removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
+			return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
+		}
+
+		return nil
 	}
 
 	if err = DeploySwarmStack(ctx, dockerCli, cfg, opts); err != nil {

@@ -221,6 +221,8 @@ func TestSwarmServicePrivileges_Errors(t *testing.T) {
 
 	workingDir := t.TempDir()
 	writeSeccompProfile(t, filepath.Join(workingDir, "invalid.json"), "{not json")
+	writeSeccompProfile(t, filepath.Join(workingDir, "null.json"), "null")
+	writeSeccompProfile(t, filepath.Join(workingDir, "empty.json"), "{}")
 
 	testCases := []struct {
 		name            string
@@ -237,7 +239,10 @@ func TestSwarmServicePrivileges_Errors(t *testing.T) {
 		{name: "empty seccomp value", opt: "seccomp=", wantErrContains: "requires a value"},
 		{name: "missing separator", opt: "apparmor", wantErrContains: "invalid security_opt"},
 		{name: "missing profile", opt: "seccomp=missing.json", wantErrContains: "opening seccomp profile (missing.json) failed"},
-		{name: "invalid profile json", opt: "seccomp=invalid.json", wantErrContains: "compacting json for seccomp profile (invalid.json) failed"},
+		{name: "directory instead of file", opt: "seccomp=.", wantErrContains: "must be a regular file"},
+		{name: "invalid profile json", opt: "seccomp=invalid.json", wantErrContains: "invalid seccomp profile (invalid.json)"},
+		{name: "null profile", opt: "seccomp=null.json", wantErrContains: "requires a defaultAction"},
+		{name: "missing default action", opt: "seccomp=empty.json", wantErrContains: "requires a defaultAction"},
 	}
 
 	for _, tc := range testCases {
@@ -292,17 +297,19 @@ func TestSeccompProfilePaths(t *testing.T) {
 			"seccomp:../shared/b.json",
 			"seccomp=/etc/docker/c.json",
 			"seccomp=~/d.json",
+			"seccomp=~profile.json",
 		},
 	}
 
 	project := &types.Project{WorkingDir: workingDir, Services: types.Services{"app": service}}
 
-	got := seccompProfilePaths(project, service)
+	got := SeccompProfilePaths(project, service)
 	want := []string{
 		"/repo/stacks/app/profiles/a.json",
 		"/repo/stacks/shared/b.json",
 		"/etc/docker/c.json",
 		filepath.Join(home, "d.json"),
+		filepath.Join(home, "profile.json"),
 	}
 
 	if !slices.Equal(got, want) {

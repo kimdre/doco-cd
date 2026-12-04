@@ -20,9 +20,8 @@ import (
 	"github.com/kimdre/doco-cd/internal/webhook"
 )
 
-// TestDeploySwarmStackSecurityOpt verifies that security_opt entries reach the swarm
-// service spec. It also verifies that a redeploy of an unchanged stack from a new
-// artifact directory keeps the tasks, because the seccomp profile bytes stay the same.
+// TestDeploySwarmStackSecurityOpt verifies that an unchanged profile keeps the
+// current tasks and that a changed profile replaces only its service's tasks.
 func TestDeploySwarmStackSecurityOpt(t *testing.T) {
 	ctx := t.Context()
 
@@ -39,10 +38,10 @@ func TestDeploySwarmStackSecurityOpt(t *testing.T) {
 	storeBase := t.TempDir()
 
 	// The profile allows all syscalls, so the task can start on every host.
-	const profile = `{
-  "defaultAction": "SCMP_ACT_ALLOW"
-}
-`
+	const (
+		profile        = "{\n  \"defaultAction\": \"SCMP_ACT_ALLOW\"\n}\n"
+		updatedProfile = `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["getppid"],"action":"SCMP_ACT_ERRNO"}]}`
+	)
 
 	files := map[string]string{
 		"compose.yaml": `
@@ -55,8 +54,11 @@ services:
       - no-new-privileges:true
       - seccomp=./profiles/seccomp.json
       - apparmor=unconfined
+  other:
+    image: alpine:3.21
+    command: ["sleep", "infinity"]
+    stop_grace_period: 1s
 `,
-		"profiles/seccomp.json": profile,
 	}
 
 	deployConfig := &deploy.Config{Name: stackName, Timeout: duration.Duration(120 * time.Second)}
@@ -68,10 +70,11 @@ services:
 		}
 	})
 
-	deployRevision := func(revision string) {
+	deployRevision := func(revision, profileJSON string) {
 		t.Helper()
 
 		root := filepath.Join(storeBase, store.ArtifactsSubdir, revision)
+		files["profiles/seccomp.json"] = profileJSON
 		writePinningTestFiles(t, root, files)
 
 		project, err := LoadCompose(ctx, nil, root, root, stackName, []string{filepath.Join(root, "compose.yaml")},
@@ -100,44 +103,63 @@ services:
 		}
 	}
 
-	deployRevision("rev1")
+	assertPrivileges := func(expectedProfile string) {
+		t.Helper()
 
-	services, err := swarmInternal.GetStackServices(ctx, dockerCli.Client(), stackName)
-	if err != nil {
-		t.Fatal(err)
+		services, err := swarmInternal.GetStackServices(ctx, dockerCli.Client(), stackName)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pos := slices.IndexFunc(services, func(service swarm.Service) bool { return service.Spec.Name == stackName+"_app" })
+		if pos < 0 {
+			t.Fatal("expected the app service to exist")
+		}
+
+		containerSpec := services[pos].Spec.TaskTemplate.ContainerSpec
+		if containerSpec == nil || containerSpec.Privileges == nil {
+			t.Fatal("expected the service spec to have privileges")
+		}
+
+		privileges := containerSpec.Privileges
+
+		if !privileges.NoNewPrivileges {
+			t.Error("expected no-new-privileges to be set")
+		}
+
+		if privileges.Seccomp == nil || privileges.Seccomp.Mode != swarm.SeccompModeCustom ||
+			string(privileges.Seccomp.Profile) != expectedProfile {
+			t.Errorf("expected seccomp profile %s, got %+v", expectedProfile, privileges.Seccomp)
+		}
+
+		if privileges.AppArmor == nil || privileges.AppArmor.Mode != swarm.AppArmorModeDisabled {
+			t.Errorf("expected apparmor to be disabled, got %+v", privileges.AppArmor)
+		}
 	}
 
-	if len(services) != 1 {
-		t.Fatalf("expected 1 service, got %d", len(services))
-	}
-
-	containerSpec := services[0].Spec.TaskTemplate.ContainerSpec
-	if containerSpec == nil || containerSpec.Privileges == nil {
-		t.Fatal("expected the service spec to have privileges")
-	}
-
-	privileges := containerSpec.Privileges
-
-	if !privileges.NoNewPrivileges {
-		t.Error("expected no-new-privileges to be set")
-	}
-
-	if privileges.Seccomp == nil || privileges.Seccomp.Mode != swarm.SeccompModeCustom ||
-		string(privileges.Seccomp.Profile) != `{"defaultAction":"SCMP_ACT_ALLOW"}` {
-		t.Errorf("expected the custom seccomp profile, got %+v", privileges.Seccomp)
-	}
-
-	if privileges.AppArmor == nil || privileges.AppArmor.Mode != swarm.AppArmorModeDisabled {
-		t.Errorf("expected apparmor to be disabled, got %+v", privileges.AppArmor)
-	}
+	deployRevision("rev1", profile)
+	assertPrivileges(`{"defaultAction":"SCMP_ACT_ALLOW"}`)
 
 	first := runningServiceTaskIDs(ctx, t, dockerCli.Client(), stackName)
 
-	deployRevision("rev2")
+	deployRevision("rev2", profile)
 
 	second := runningServiceTaskIDs(ctx, t, dockerCli.Client(), stackName)
 
 	if len(first["app"]) == 0 || !slices.Equal(first["app"], second["app"]) {
 		t.Errorf("redeploying an unchanged stack recreated its tasks: %v -> %v", first["app"], second["app"])
+	}
+
+	deployRevision("rev3", updatedProfile)
+	assertPrivileges(updatedProfile)
+
+	third := runningServiceTaskIDs(ctx, t, dockerCli.Client(), stackName)
+
+	if len(third["app"]) == 0 || slices.Equal(second["app"], third["app"]) {
+		t.Errorf("redeploying a changed profile must recreate the app tasks: %v -> %v", second["app"], third["app"])
+	}
+
+	if len(first["other"]) == 0 || !slices.Equal(first["other"], second["other"]) || !slices.Equal(second["other"], third["other"]) {
+		t.Errorf("redeploying the app must keep the other service's tasks: %v -> %v -> %v", first["other"], second["other"], third["other"])
 	}
 }

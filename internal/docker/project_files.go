@@ -132,7 +132,7 @@ func serviceFiles(p *types.Project) ([]projectFile, error) {
 			files.add(p, envFile.Path, false)
 		}
 
-		for _, profile := range seccompProfilePaths(p, s) {
+		for _, profile := range SeccompProfilePaths(p, s) {
 			files.add(p, profile, false)
 		}
 

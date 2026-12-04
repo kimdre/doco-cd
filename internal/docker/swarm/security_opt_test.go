@@ -1,12 +1,62 @@
 package swarm
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	"github.com/docker/cli/cli/command"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
+
+	"github.com/kimdre/doco-cd/internal/docker/options"
 )
+
+type privilegesTestCLI struct {
+	command.Cli
+	api client.APIClient
+}
+
+func (c privilegesTestCLI) Client() client.APIClient { return c.api }
+
+type privilegesTestClient struct {
+	client.APIClient
+	version string
+}
+
+func (c privilegesTestClient) ClientVersion() string { return c.version }
+
+func (c privilegesTestClient) Info(context.Context, client.InfoOptions) (client.SystemInfoResult, error) {
+	var result client.SystemInfoResult
+
+	result.Info.Swarm.ControlAvailable = true
+
+	return result, nil
+}
+
+func TestDeployComposeChecksPrivilegesBeforePreparingVolumes(t *testing.T) {
+	t.Parallel()
+
+	prepareErr := errors.New("stop after volume preparation")
+	called := false
+	opts := &options.Deploy{
+		ServicePrivileges: map[string]swarmTypes.Privileges{"app": {NoNewPrivileges: true}},
+		PrepareVolumes: func(context.Context) error {
+			called = true
+			return prepareErr
+		},
+	}
+
+	err := deployCompose(t.Context(), privilegesTestCLI{api: privilegesTestClient{version: "1.43"}}, opts, nil)
+	assert.ErrorContains(t, err, "security_opt requires Docker API version 1.44")
+	assert.Check(t, !called, "must not prepare volumes on an unsupported API version")
+
+	err = deployCompose(t.Context(), privilegesTestCLI{api: privilegesTestClient{version: "1.44"}}, opts, nil)
+	assert.ErrorIs(t, err, prepareErr)
+	assert.Check(t, called, "must prepare volumes on a supported API version")
+}
 
 func TestCheckServicePrivilegesSupported(t *testing.T) {
 	t.Parallel()

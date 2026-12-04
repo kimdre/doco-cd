@@ -44,6 +44,12 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		return err
 	}
 
+	if opts.PrepareVolumes != nil {
+		if err = opts.PrepareVolumes(ctx); err != nil {
+			return err
+		}
+	}
+
 	namespace := convert.NewNamespace(opts.Namespace)
 
 	if opts.Prune {

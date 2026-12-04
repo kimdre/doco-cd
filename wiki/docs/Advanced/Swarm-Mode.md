@@ -157,16 +157,16 @@ To convert a shared object back, remove it from all other stacks first. Wait unt
 ## Security options
 
 `docker stack deploy` ignores the `security_opt` setting of a service.
-doco-cd converts the supported entries to the privileges of the Swarm service, so the tasks run with the same isolation as in a Compose deployment.
+doco-cd converts the supported entries to the privileges of the Swarm service.
 
 These entries are supported. The value can follow a `=` or a `:`, like in Docker Compose:
 
 | Entry                               | Effect                                                                                  |
 |-------------------------------------|-----------------------------------------------------------------------------------------|
 | `seccomp=<path>`                    | Applies the seccomp profile from the JSON file.                                         |
-| `seccomp=builtin`                   | Applies the default seccomp profile of the Docker daemon.                               |
+| `seccomp=builtin`                   | Uses the seccomp default configured on each Swarm node.                                |
 | `seccomp=unconfined`                | Disables seccomp.                                                                       |
-| `no-new-privileges[=true\|false]`   | Prevents the processes from gaining more privileges. Without a value, it is `true`.     |
+| `no-new-privileges[=true\|false]`   | `true` prevents processes from gaining privileges. A bare entry means `true`. `false` leaves the daemon default in place. |
 | `apparmor=unconfined`               | Disables AppArmor.                                                                      |
 
 ```yaml
@@ -179,13 +179,20 @@ services:
 ```
 
 doco-cd reads the seccomp profile and sends its content in the service spec, so the file does not have to exist on the Swarm nodes.
+The profile must be a regular JSON file with a `defaultAction` field.
 
 - A relative path is relative to the project directory. Paths that start with `~` and absolute paths also work.
-- Files in the repository are tracked like other project files. If the profile changes, doco-cd redeploys the services that use it.
-  This also applies to Compose deployments. SOPS-[encrypted](Encryption.md) profiles are decrypted before use.
+- Files in the repository are tracked like other project files.
+  If the profile changes, doco-cd checks the affected services for redeployment.
+  Swarm replaces their tasks when the profile sent to the service changes. Compose recreates the affected containers.
+  doco-cd decrypts SOPS-[encrypted](Encryption.md) profiles before use.
 - doco-cd does not track files outside the repository. They must be readable inside the doco-cd container.
 
-If a key occurs more than once, the last entry wins.
+If a key occurs more than once in the merged Compose configuration, all entries must be valid and the last one applies.
+
+Unlike Compose, Swarm cannot use `seccomp=builtin` to override a custom daemon default.
+To use the same profile on every node, set an explicit profile file.
+On the next deployment check after an upgrade, doco-cd redeploys existing Swarm stacks that use `security_opt`.
 
 !!! warning
     Swarm services do not support other entries, for example `label`, a named AppArmor profile or `systempaths`.
@@ -193,7 +200,8 @@ If a key occurs more than once, the last entry wins.
     The deployment fails instead.
 
 Swarm services support privileges since Docker Engine 25.0 (API version 1.44).
-Older engines silently ignore them, so doco-cd fails the deployment if a service uses `security_opt` and the engine is older.
+doco-cd fails the deployment if a service uses `security_opt` and the Swarm manager uses an older API version.
+Use Docker Engine 25.0 or later on every node that can run these tasks.
 
 ## Image pruning
 

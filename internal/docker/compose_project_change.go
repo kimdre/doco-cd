@@ -174,7 +174,7 @@ func hasChangedSecurityOptFiles(pathChanged func(string) bool, project *types.Pr
 	var changedServices []string
 
 	for _, s := range project.Services {
-		if slices.ContainsFunc(seccompProfilePaths(project, s), pathChanged) {
+		if slices.ContainsFunc(SeccompProfilePaths(project, s), pathChanged) {
 			changedServices = append(changedServices, s.Name)
 		}
 	}

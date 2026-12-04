@@ -146,10 +146,32 @@ func swarmSeccompOpts(project *types.Project, value string) (*swarm.SeccompOpts,
 
 	path := seccompProfilePath(project, value)
 
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening seccomp profile (%s) failed: %w", value, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("seccomp profile (%s) must be a regular file", value)
+	}
+
 	// #nosec G304: the path comes from the compose file of the deployment, like a bind mount source.
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening seccomp profile (%s) failed: %w", value, err)
+	}
+
+	var config struct {
+		DefaultAction string `json:"defaultAction"`
+	}
+
+	if err = json.Unmarshal(content, &config); err != nil {
+		return nil, fmt.Errorf("invalid seccomp profile (%s): %w", value, err)
+	}
+
+	// Docker can interpret a profile with no default action or rules as disabled.
+	if strings.TrimSpace(config.DefaultAction) == "" {
+		return nil, fmt.Errorf("seccomp profile (%s) requires a defaultAction", value)
 	}
 
 	var profile bytes.Buffer
@@ -160,22 +182,14 @@ func swarmSeccompOpts(project *types.Project, value string) (*swarm.SeccompOpts,
 	return &swarm.SeccompOpts{Mode: swarm.SeccompModeCustom, Profile: profile.Bytes()}, nil
 }
 
-// seccompProfilePath resolves the path of a seccomp profile like Docker Compose does.
-// It expands a leading "~" and resolves a relative path against the project directory.
 func seccompProfilePath(project *types.Project, path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			path = filepath.Join(home, path[1:])
-		}
-	}
-
-	return absProjectPath(project, path)
+	return filepath.Clean(project.RelativePath(path))
 }
 
-// seccompProfilePaths returns the resolved paths of the seccomp profile files of a service.
+// SeccompProfilePaths returns the resolved paths of the seccomp profile files of a service.
 // It skips invalid entries and does not return errors, because the deployment validates
 // the entries itself.
-func seccompProfilePaths(project *types.Project, service types.ServiceConfig) []string {
+func SeccompProfilePaths(project *types.Project, service types.ServiceConfig) []string {
 	var paths []string
 
 	for _, opt := range service.SecurityOpt {

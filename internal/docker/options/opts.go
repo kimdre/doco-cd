@@ -33,6 +33,8 @@ type Deploy struct {
 	Logger            *slog.Logger
 	// ForceUpdateServices names the services whose unchanged tasks must be recreated.
 	ForceUpdateServices []string
+	// PrepareVolumes makes volume changes after the Swarm compatibility checks.
+	PrepareVolumes func(context.Context) error
 	// SelfService is this instance's full Swarm service name. An accepted update
 	// can replace this process, so later cancellation is a handover.
 	SelfService string

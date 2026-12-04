@@ -259,6 +259,12 @@ func (s *StageManager) localProjectInputs(project *types.Project) error {
 			}
 		}
 
+		for _, profile := range docker.SeccompProfilePaths(project, svc) {
+			if !inside(profile) {
+				return notLocal(fmt.Sprintf("service %q seccomp profile", svc.Name), profile)
+			}
+		}
+
 		for _, volume := range svc.Volumes {
 			if volume.Type != types.VolumeTypeBind || outsideRepository(volume.Source) {
 				continue

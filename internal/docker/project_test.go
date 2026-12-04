@@ -256,6 +256,60 @@ func TestDeploymentProjectHash_IncludesScaleZeroSwarmPreserveReplicas(t *testing
 	}
 }
 
+func TestDeploymentProjectHash_SwarmSecurityOpt(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name        string
+		replicas    int
+		securityOpt []string
+		wantDiff    bool
+	}{
+		{name: "no security options", replicas: 1},
+		{name: "options on an active service", replicas: 1, securityOpt: []string{"no-new-privileges"}, wantDiff: true},
+		{name: "options on a scaled-to-zero service", securityOpt: []string{"no-new-privileges"}, wantDiff: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			project := &types.Project{Services: types.Services{"web": {
+				Name: "web", Image: "nginx:1", SecurityOpt: tt.securityOpt,
+				Deploy: &types.DeployConfig{Replicas: &tt.replicas},
+			}}}
+
+			// For this project, the standalone hash also matches the old Swarm hash.
+			previous, err := ProjectHash(project, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			current, err := DeploymentProjectHash(project, "", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if (previous != current) != tt.wantDiff {
+				t.Fatalf("hash changed = %t, want %t", previous != current, tt.wantDiff)
+			}
+
+			if tt.replicas == 0 && len(tt.securityOpt) > 0 {
+				svc := project.Services["web"]
+				svc.SecurityOpt = []string{"no-new-privileges=false"}
+				project.Services["web"] = svc
+
+				changed, err := DeploymentProjectHash(project, "", true)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if current == changed {
+					t.Fatal("editing security options on a scaled-to-zero Swarm service must change the hash")
+				}
+			}
+		})
+	}
+}
+
 func TestProjectHash_IncludesScaleZeroJobServices(t *testing.T) {
 	t.Parallel()
 
