@@ -167,6 +167,21 @@ func hasChangedEnvFiles(pathChanged func(string) bool, project *types.Project, _
 	return slice.Unique(changedServices), nil
 }
 
+// hasChangedSecurityOptFiles finds the services whose seccomp profile file changed.
+// Docker reads the profile when it creates the container or the Swarm service,
+// so a changed profile needs a new deployment of the service.
+func hasChangedSecurityOptFiles(pathChanged func(string) bool, project *types.Project, _ projectIgnoreCfg) ([]string, []string) {
+	var changedServices []string
+
+	for _, s := range project.Services {
+		if slices.ContainsFunc(seccompProfilePaths(project, s), pathChanged) {
+			changedServices = append(changedServices, s.Name)
+		}
+	}
+
+	return slice.Unique(changedServices), nil
+}
+
 func buildReferencedPaths(project *types.Project, build *types.BuildConfig) []string {
 	if build == nil {
 		return nil
@@ -296,6 +311,7 @@ func projectFilesHaveChanges(pathChanged func(string) bool, project *types.Proje
 		{changeScopeBindMounts, hasChangedBindMounts},
 		{changeScopeEnvFiles, hasChangedEnvFiles},
 		{changeScopeBuildFiles, hasChangedBuildFiles},
+		{changeScopeSecurityOptFiles, hasChangedSecurityOptFiles},
 	}
 
 	ignoreCfg, err := getIgnoreRecreateCfgFromProject(project)

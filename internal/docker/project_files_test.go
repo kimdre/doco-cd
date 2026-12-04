@@ -151,6 +151,40 @@ func TestProjectPathFilter(t *testing.T) {
 			},
 		},
 		{
+			name: "seccomp profile of a service",
+			buildProject: func(t *testing.T, repoPath string) *types.Project {
+				t.Helper()
+
+				workingDir := mkDir(t, filepath.Join(repoPath, "stacks", "a"))
+
+				writeFile(t, filepath.Join(workingDir, "profiles", "seccomp.json"))
+
+				return &types.Project{
+					WorkingDir:   workingDir,
+					ComposeFiles: []string{writeFile(t, filepath.Join(workingDir, "compose.yaml"))},
+					Services: types.Services{
+						"svc": {
+							Name: "svc",
+							SecurityOpt: []string{
+								"no-new-privileges",
+								"seccomp=unconfined",
+								"seccomp=profiles/seccomp.json",
+							},
+						},
+					},
+				}
+			},
+			matching: []string{
+				"stacks/a/compose.yaml",
+				"stacks/a/profiles/seccomp.json",
+			},
+			notMatching: []string{
+				"stacks/a/profiles/other.json",
+				"stacks/a/unconfined",
+				"stacks/a/no-new-privileges",
+			},
+		},
+		{
 			name: "project without any file resolves to no filter",
 			buildProject: func(t *testing.T, repoPath string) *types.Project {
 				t.Helper()

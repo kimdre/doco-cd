@@ -84,8 +84,8 @@ func (s *projectFileSet) list() []projectFile {
 }
 
 // serviceFiles resolves the files the services of a compose project read at deploy time:
-// configs, secrets, bind mount sources, env files, dockerfiles and build secrets.
-// Bind mount sources are the only entries that can be a directory.
+// configs, secrets, bind mount sources, env files, seccomp profiles, dockerfiles and
+// build secrets. Bind mount sources are the only entries that can be a directory.
 //
 // DecryptProjectFiles and resolvedProjectFiles both build on this, so the file set they
 // work on cannot drift apart.
@@ -130,6 +130,10 @@ func serviceFiles(p *types.Project) ([]projectFile, error) {
 
 		for _, envFile := range s.EnvFiles {
 			files.add(p, envFile.Path, false)
+		}
+
+		for _, profile := range seccompProfilePaths(p, s) {
+			files.add(p, profile, false)
 		}
 
 		if s.Build == nil {

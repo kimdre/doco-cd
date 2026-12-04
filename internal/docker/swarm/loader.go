@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -67,7 +68,10 @@ func LoadComposefile(dockerCli command.Cli, project *compose.Project, environmen
 	maps.Copy(config.Secrets, secrets)
 	maps.Copy(config.Configs, configs)
 
-	unsupportedProperties := loader.GetUnsupportedProperties(dicts...)
+	// doco-cd applies security_opt itself, so the loader must not report it as ignored.
+	unsupportedProperties := slices.DeleteFunc(loader.GetUnsupportedProperties(dicts...), func(p string) bool {
+		return p == "security_opt"
+	})
 	if len(unsupportedProperties) > 0 {
 		_, _ = fmt.Fprintf(dockerCli.Err(), "Ignoring unsupported options: %s\n\n",
 			strings.Join(unsupportedProperties, ", "))

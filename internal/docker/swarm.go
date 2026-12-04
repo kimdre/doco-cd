@@ -263,6 +263,11 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 		return nil, nil, err
 	}
 
+	servicePrivileges, err := swarmServicePrivileges(project)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to apply security_opt: %w", err)
+	}
+
 	// The Docker CLI's own stack loader used below doesn't understand the
 	// Compose Specification's "include" directive, so a file that still
 	// contains a literal "include:" key would be rejected by that loader's
@@ -280,14 +285,15 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	}
 
 	opts := options.Deploy{
-		Namespace:        deployConfig.Name,
-		ResolveImage:     swarmInternal.ResolveImageAlways,
-		SendRegistryAuth: true,
-		Prune:            deployConfig.RemoveOrphans,
-		Detach:           false,
-		SecretValues:     secretValues,
-		ConfigValues:     configValues,
-		Timeout:          deployConfig.Timeout.Duration(),
+		Namespace:         deployConfig.Name,
+		ResolveImage:      swarmInternal.ResolveImageAlways,
+		SendRegistryAuth:  true,
+		Prune:             deployConfig.RemoveOrphans,
+		Detach:            false,
+		SecretValues:      secretValues,
+		ConfigValues:      configValues,
+		ServicePrivileges: servicePrivileges,
+		Timeout:           deployConfig.Timeout.Duration(),
 	}
 
 	cfg, err := swarmInternal.LoadComposefile(dockerCli, project, deployConfig.Internal.Environment, externalWorkingDir, resolved)
