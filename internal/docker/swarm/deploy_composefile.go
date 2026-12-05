@@ -39,7 +39,8 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		return errors.New("this node is not a swarm manager")
 	}
 
-	// The Info call above negotiated the API version, so the check uses the daemon version.
+	// The Info call above negotiated the API version, so the check normally uses
+	// the daemon version. See checkServicePrivilegesSupported for a pinned version.
 	if err = checkServicePrivilegesSupported(dockerCli.Client().ClientVersion(), opts.ServicePrivileges); err != nil {
 		return err
 	}

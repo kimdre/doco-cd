@@ -15,6 +15,12 @@ const minServicePrivilegesAPIVersion = "1.44"
 // checkServicePrivilegesSupported returns an error if a service requests privileges
 // and the API version is older than 1.44. Older daemons ignore the unknown fields,
 // so the services would run without the requested restrictions.
+//
+// The apiVersion is the version that the client uses for requests. Normally the
+// client negotiates it down to the daemon version. If DOCKER_API_VERSION pins a
+// version, the client does not negotiate. A pinned version that is too old fails
+// this check. A pinned version that is newer than the daemon supports fails
+// earlier, because the daemon rejects the request.
 func checkServicePrivilegesSupported(apiVersion string, privileges map[string]swarmTypes.Privileges) error {
 	if len(privileges) == 0 || !versions.LessThan(apiVersion, minServicePrivilegesAPIVersion) {
 		return nil

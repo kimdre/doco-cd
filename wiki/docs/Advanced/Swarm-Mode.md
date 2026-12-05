@@ -186,7 +186,9 @@ services:
 doco-cd reads the seccomp profile and sends its content in the service spec, so the file does not have to exist on the Swarm nodes.
 The profile must be a regular JSON file with a `defaultAction` field.
 
-- A relative path is relative to the project directory. Paths that start with `~` and absolute paths also work.
+- A relative path is relative to the project directory. Absolute paths also work.
+  doco-cd resolves `~` to the home directory inside the doco-cd container, not on the host.
+  Use a path in the repository, or an absolute path that is mounted into the doco-cd container.
 - Files in the repository are tracked like other project files.
   If the profile changes, doco-cd checks the affected services for redeployment.
   Swarm replaces their tasks when the profile sent to the service changes. Compose recreates the affected containers.
