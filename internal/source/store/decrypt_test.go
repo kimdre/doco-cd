@@ -186,7 +186,7 @@ func TestGitStore_PublishLogsDecryptionFailures(t *testing.T) {
 		}
 	}
 
-	identity, err := agekey.GenerateX25519Identity()
+	identity, err := agekey.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatalf("generate unrelated age key: %v", err)
 	}
