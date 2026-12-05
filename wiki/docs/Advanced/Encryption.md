@@ -82,10 +82,13 @@ Getting the extension wrong won't prevent detection, but it will cause decryptio
 For this, you need to 
 
 1. [Install age](https://github.com/FiloSottile/age?tab=readme-ov-file#installation) on your system 
-2. Create an age key pair.
+2. Create a post-quantum age key pair.
    ```sh
-   age-keygen -o sops_age_key.txt
+   age-keygen -pq -o sops_age_key.txt
    ```
+   The command prints the public key (`age1pq1...`). The secret key in the file starts with `AGE-SECRET-KEY-PQ-1`.
+   Since age v1.4.0, `-pq` is the default. Older age versions from v1.3.0 need the flag.
+   See [Migrate to post-quantum age keys](#migrate-to-post-quantum-age-keys) if you still use a classic key.
 3. Encrypt your files with SOPS using the age **public** key, see [SOPS: Encrypting using age](https://getsops.io/docs/#encrypting-using-age).
     ```shell
     sops encrypt --age <age_public_key> test.yaml > test.enc.yaml
@@ -109,6 +112,58 @@ For this, you need to
 !!! tip
     You can also encrypt only parts of a file and keep the rest in plaintext.
     See [Encrypting only parts of a file](https://getsops.io/docs/#encrypting-only-parts-of-a-file) in the SOPS docs for more information.
+
+### Migrate to post-quantum age keys
+
+!!! warning "Replace classic age keys with post-quantum keys"
+    Classic age keys (`age1...` and `AGE-SECRET-KEY-1...`) use only X25519.
+    A future quantum computer could break X25519 and decrypt files that an attacker stored today.
+    Post-quantum keys (`age1pq1...` and `AGE-SECRET-KEY-PQ-1...`) combine ML-KEM-768 with X25519 and protect against this attack.
+    age v1.4.0 generates post-quantum keys by default and marks the classic key functions as deprecated.
+
+    Classic keys still work with doco-cd. You do not have to migrate at once, but you should plan it.
+
+doco-cd supports post-quantum age keys since v0.67.1 (SOPS v3.12.0).
+You also need age v1.3.0 or later and SOPS v3.12.0 or later on the computer where you encrypt files.
+
+SOPS encrypts its data key once for each recipient.
+Thus one file can have a classic and a post-quantum recipient at the same time, and you can migrate without downtime.
+
+1. Create a new post-quantum key pair and note the public key:
+    ```sh
+    age-keygen -pq -o sops_age_key_pq.txt
+    ```
+    To show the public key again later, use `age-keygen -y sops_age_key_pq.txt`.
+
+2. Add the new public key to all encrypted files. Keep the old recipient for now.
+    ```sh
+    sops rotate --in-place --add-age <new_age_public_key> secrets.enc.env
+    ```
+    If you use a [`.sops.yaml`](https://getsops.io/docs/#using-sops-yaml-conf-to-select-kms-pgp-and-age-for-new-files) file,
+    add the new public key to the `age` recipients of your creation rules instead and run `sops updatekeys <file>` for each file.
+    Commit and push the changes.
+
+3. Give doco-cd the new secret key.
+    Put both secret keys in the key file, one per line, so that doco-cd can decrypt all files during the migration:
+    ```sh
+    cat sops_age_key.txt sops_age_key_pq.txt > sops_age_key_migration.txt
+    ```
+    Mount this file with `SOPS_AGE_KEY_FILE`, or set both keys in `SOPS_AGE_KEY`, separated by a newline.
+    Restart doco-cd and make sure that a deployment decrypts the files.
+
+4. Remove the old public key from all encrypted files and rotate the data key:
+    ```sh
+    sops rotate --in-place --rm-age <old_age_public_key> secrets.enc.env
+    ```
+    If you use a `.sops.yaml` file, remove the old public key from the creation rules and run `sops updatekeys <file>`, then `sops rotate --in-place <file>`.
+    Commit and push the changes.
+
+5. Configure doco-cd with only the new secret key (`sops_age_key_pq.txt`) and restart it.
+    Then delete the old secret key and the combined key file in a safe way.
+
+!!! note
+    The old key can still decrypt older revisions of the files in your Git history.
+    If you think that the old secret key or a secret is compromised, change the secrets themselves as well.
 
 
 ## Usage with SOPS and cloud key services
@@ -195,7 +250,7 @@ Each variable should point to the encrypted file path inside the container.
     To use an encrypted Git access token, create a text file with the token and encrypt it with SOPS:
     ```bash
     printf "my-git-access-token" > git-access-token.txt
-    sops encrypt --age age1g3lcl... git-access-token.txt > git-access-token.enc.txt
+    sops encrypt --age age1pq1... git-access-token.txt > git-access-token.enc.txt
     ```
 
     Then set the `GIT_ACCESS_TOKEN_FILE` environment variable in your `docker-compose.yml` file to the encrypted file path:
@@ -225,7 +280,7 @@ DB_PASSWORD=some-secret-password
 Generate the encrypted file with SOPS:
 
 ```sh
-sops encrypt --age age1g3lcl... secrets.env > secrets.enc.env
+sops encrypt --age age1pq1... secrets.env > secrets.enc.env
 ```
 
 !!! tip "You can later edit the encrypted file in-place with"

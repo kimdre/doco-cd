@@ -30,7 +30,7 @@ import (
 func useUnrelatedAgeKey(t *testing.T) {
 	t.Helper()
 
-	identity, err := agekey.GenerateX25519Identity()
+	identity, err := agekey.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatalf("generate unrelated age key: %v", err)
 	}
