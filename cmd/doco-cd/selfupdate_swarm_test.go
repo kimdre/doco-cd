@@ -125,7 +125,7 @@ func newSwarmFinalizerTest(t *testing.T, serverURL string) (*swarmFinalizerClien
 
 	handover := selfupdate.SwarmHandover{
 		Record: record, ServiceID: "service-id", PredecessorTaskID: "old-task",
-		TaskTemplateHash: hash, DesiredImage: "busybox:latest",
+		TaskTemplateHash: hash, TaskTemplateHashVersion: selfupdate.SwarmTaskSpecHashVersion, DesiredImage: "busybox:latest",
 	}
 
 	data, err := json.Marshal(handover)

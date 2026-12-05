@@ -127,12 +127,13 @@ func prepareSwarmSelfUpdate(ctx context.Context, req runtimeDeployRequest, curre
 	}
 	record.Source.RepoName = deploymentStateRepositoryKey(req.request)
 	handover := &selfupdate.SwarmHandover{
-		Record:            record,
-		ServiceID:         current.ID,
-		PredecessorTaskID: identity.SwarmTaskID,
-		ServiceVersion:    current.Version.Index,
-		TaskTemplateHash:  taskHash,
-		DesiredImage:      desired.TaskTemplate.ContainerSpec.Image,
+		Record:                  record,
+		ServiceID:               current.ID,
+		PredecessorTaskID:       identity.SwarmTaskID,
+		ServiceVersion:          current.Version.Index,
+		TaskTemplateHash:        taskHash,
+		TaskTemplateHashVersion: selfupdate.SwarmTaskSpecHashVersion,
+		DesiredImage:            desired.TaskTemplate.ContainerSpec.Image,
 	}
 
 	if req.request.SelfUpdateRecovery != nil {

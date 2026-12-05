@@ -90,14 +90,19 @@ func finalizeSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli comman
 			return fmt.Errorf("inspect Swarm self-update service: %w", err)
 		}
 
-		resultErr := selfupdate.SwarmUpdateError(handover, service.Service)
+		networkNames, err := selfupdate.SwarmNetworkNames(ctx, cli.Client(), handover, service.Service.Spec.TaskTemplate)
+		if err != nil {
+			return err
+		}
+
+		resultErr := selfupdate.SwarmUpdateError(handover, service.Service, networkNames)
 		if resultErr == nil {
 			task, err := cli.Client().TaskInspect(ctx, identity.SwarmTaskID, client.TaskInspectOptions{})
 			if err != nil {
 				return fmt.Errorf("inspect Swarm successor task: %w", err)
 			}
 
-			matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task)
+			matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task, networkNames)
 			if err != nil {
 				return err
 			}
@@ -168,7 +173,12 @@ func confirmSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli command
 		return fmt.Errorf("recheck Swarm self-update service: %w", err)
 	}
 
-	if err := selfupdate.SwarmUpdateError(handover, service.Service); err != nil {
+	networkNames, err := selfupdate.SwarmNetworkNames(ctx, cli.Client(), handover, service.Service.Spec.TaskTemplate)
+	if err != nil {
+		return err
+	}
+
+	if err := selfupdate.SwarmUpdateError(handover, service.Service, networkNames); err != nil {
 		return err
 	}
 
@@ -177,7 +187,7 @@ func confirmSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli command
 		return fmt.Errorf("recheck Swarm successor task: %w", err)
 	}
 
-	matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task)
+	matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task, networkNames)
 	if err != nil {
 		return err
 	}
