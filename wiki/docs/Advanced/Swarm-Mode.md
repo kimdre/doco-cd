@@ -161,13 +161,18 @@ doco-cd converts the supported entries to the privileges of the Swarm service.
 
 These entries are supported. The value can follow a `=` or a `:`, like in Docker Compose:
 
-| Entry                               | Effect                                                                                  |
-|-------------------------------------|-----------------------------------------------------------------------------------------|
-| `seccomp=<path>`                    | Applies the seccomp profile from the JSON file.                                         |
-| `seccomp=builtin`                   | Uses the seccomp default configured on each Swarm node.                                |
-| `seccomp=unconfined`                | Disables seccomp.                                                                       |
-| `no-new-privileges[=true\|false]`   | `true` prevents processes from gaining privileges. A bare entry means `true`. `false` leaves the daemon default in place. |
-| `apparmor=unconfined`               | Disables AppArmor.                                                                      |
+| Entry                             | Effect                                                                                                                    |
+|-----------------------------------|---------------------------------------------------------------------------------------------------------------------------|
+| `seccomp=<path>`                  | Applies the seccomp profile from the JSON file.                                                                           |
+| `seccomp=builtin`                 | Uses the seccomp default configured on each Swarm node.                                                                   |
+| `seccomp=unconfined`              | Disables seccomp.                                                                                                         |
+| `no-new-privileges[=true\|false]` | `true` prevents processes from gaining privileges. A bare entry means `true`. `false` leaves the daemon default in place. |
+| `apparmor=unconfined`             | Disables AppArmor.                                                                                                        |
+| `label=disable`                   | Disables SELinux labeling for the containers.                                                                             |
+| `label=user:<user>`               | Sets the SELinux user of the containers.                                                                                  |
+| `label=role:<role>`               | Sets the SELinux role of the containers.                                                                                  |
+| `label=type:<type>`               | Sets the SELinux type of the containers.                                                                                  |
+| `label=level:<level>`             | Sets the SELinux level of the containers, for example `s0:c100,c200`.                                                     |
 
 ```yaml
 services:
@@ -189,13 +194,14 @@ The profile must be a regular JSON file with a `defaultAction` field.
 - doco-cd does not track files outside the repository. They must be readable inside the doco-cd container.
 
 If a key occurs more than once in the merged Compose configuration, all entries must be valid and the last one applies.
+The `label` entries are an exception: doco-cd combines them into one SELinux context. If the same field occurs more than once, the last entry applies.
 
 Unlike Compose, Swarm cannot use `seccomp=builtin` to override a custom daemon default.
 To use the same profile on every node, set an explicit profile file.
 On the next deployment check after an upgrade, doco-cd redeploys existing Swarm stacks that use `security_opt`.
 
 !!! warning
-    Swarm services do not support other entries, for example `label`, a named AppArmor profile or `systempaths`.
+    Swarm services do not support other entries, for example a named AppArmor profile, `label=filetype:<type>` or `systempaths`.
     doco-cd does not ignore them, because the service would then run with weaker isolation than the compose file requests.
     The deployment fails instead.
 

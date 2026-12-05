@@ -9,6 +9,7 @@ import (
 
 // minServicePrivilegesAPIVersion is the first API version (Docker Engine 25.0)
 // that supports the seccomp, AppArmor and no-new-privileges service settings.
+// SELinux labels are older, but doco-cd uses one minimum for all security_opt entries.
 const minServicePrivilegesAPIVersion = "1.44"
 
 // checkServicePrivilegesSupported returns an error if a service requests privileges
@@ -23,10 +24,10 @@ func checkServicePrivilegesSupported(apiVersion string, privileges map[string]sw
 		minServicePrivilegesAPIVersion, apiVersion)
 }
 
-// applyServicePrivileges sets the seccomp, AppArmor and no-new-privileges settings
-// on the converted service specs. The Docker CLI converter ignores security_opt,
-// so the specs do not contain these settings yet. Other privileges, like the
-// credential spec that the converter sets, stay unchanged.
+// applyServicePrivileges sets the seccomp, AppArmor, no-new-privileges and SELinux
+// label settings on the converted service specs. The Docker CLI converter ignores
+// security_opt, so the specs do not contain these settings yet. Other privileges,
+// like the credential spec that the converter sets, stay unchanged.
 //
 // The privileges map is keyed by the service name without the stack namespace,
 // like the map that convert.Services returns.
@@ -47,6 +48,10 @@ func applyServicePrivileges(services map[string]swarmTypes.ServiceSpec, privileg
 		merged.Seccomp = desired.Seccomp
 		merged.AppArmor = desired.AppArmor
 		merged.NoNewPrivileges = desired.NoNewPrivileges
+
+		if desired.SELinuxContext != nil {
+			merged.SELinuxContext = desired.SELinuxContext
+		}
 
 		containerSpec.Privileges = &merged
 		spec.TaskTemplate.ContainerSpec = &containerSpec

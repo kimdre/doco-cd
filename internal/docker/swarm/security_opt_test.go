@@ -109,12 +109,18 @@ func TestApplyServicePrivileges(t *testing.T) {
 	}
 	originalSpec := &swarmTypes.ContainerSpec{Image: "nginx", Privileges: originalPrivileges}
 	untouchedSpec := &swarmTypes.ContainerSpec{Image: "redis"}
+	desiredSELinux := &swarmTypes.SELinuxContext{Type: "svirt_apache_t", Level: "s0:c100,c200"}
+	seLinuxSpec := &swarmTypes.ContainerSpec{
+		Image:      "httpd",
+		Privileges: &swarmTypes.Privileges{CredentialSpec: credentialSpec, SELinuxContext: seLinuxContext},
+	}
 
 	services := map[string]swarmTypes.ServiceSpec{
 		"existing": {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: originalSpec}},
 		"empty":    {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{Image: "alpine"}}},
 		"no-spec":  {TaskTemplate: swarmTypes.TaskSpec{}},
 		"other":    {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: untouchedSpec}},
+		"selinux":  {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: seLinuxSpec}},
 	}
 
 	applyServicePrivileges(services, map[string]swarmTypes.Privileges{
@@ -122,6 +128,7 @@ func TestApplyServicePrivileges(t *testing.T) {
 		"empty":    {NoNewPrivileges: true},
 		"no-spec":  {NoNewPrivileges: true},
 		"missing":  {NoNewPrivileges: true},
+		"selinux":  {SELinuxContext: desiredSELinux},
 	})
 
 	existing := services["existing"].TaskTemplate.ContainerSpec
@@ -148,9 +155,14 @@ func TestApplyServicePrivileges(t *testing.T) {
 	assert.Check(t, services["other"].TaskTemplate.ContainerSpec == untouchedSpec)
 	assert.Check(t, untouchedSpec.Privileges == nil)
 
+	selinux := services["selinux"].TaskTemplate.ContainerSpec
+	assert.Check(t, is.Equal(selinux.Privileges.SELinuxContext, desiredSELinux))
+	assert.Check(t, is.Equal(selinux.Privileges.CredentialSpec, credentialSpec))
+	assert.Check(t, seLinuxSpec.Privileges.SELinuxContext == seLinuxContext)
+
 	_, ok := services["missing"]
 	assert.Check(t, !ok, "a missing service must not be added")
-	assert.Check(t, is.Len(services, 4))
+	assert.Check(t, is.Len(services, 5))
 }
 
 func TestApplyServicePrivileges_NoPrivileges(t *testing.T) {

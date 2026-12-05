@@ -164,6 +164,31 @@ func TestSwarmServicePrivileges(t *testing.T) {
 			opts: []string{"seccomp=unconfined", "seccomp=profiles/seccomp.json", "no-new-privileges", "no-new-privileges=false"},
 			want: swarm.Privileges{Seccomp: customSeccomp},
 		},
+		{
+			name: "selinux label disable",
+			opts: []string{"label=disable"},
+			want: swarm.Privileges{SELinuxContext: &swarm.SELinuxContext{Disable: true}},
+		},
+		{
+			name: "selinux label disable with colon",
+			opts: []string{"label:disable"},
+			want: swarm.Privileges{SELinuxContext: &swarm.SELinuxContext{Disable: true}},
+		},
+		{
+			name: "selinux label fields are combined",
+			opts: []string{"label=user:system_u", "label:role:system_r", "label=type:svirt_apache_t", "label=level:s0:c100,c200"},
+			want: swarm.Privileges{SELinuxContext: &swarm.SELinuxContext{
+				User:  "system_u",
+				Role:  "system_r",
+				Type:  "svirt_apache_t",
+				Level: "s0:c100,c200",
+			}},
+		},
+		{
+			name: "selinux label last field entry wins",
+			opts: []string{"label=type:first_t", "label=type:second_t"},
+			want: swarm.Privileges{SELinuxContext: &swarm.SELinuxContext{Type: "second_t"}},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -230,8 +255,10 @@ func TestSwarmServicePrivileges_Errors(t *testing.T) {
 		wantUnsupported bool
 		wantErrContains string
 	}{
-		{name: "selinux label", opt: "label=type:svirt_apache_t", wantUnsupported: true},
-		{name: "disable selinux label", opt: "label:disable", wantUnsupported: true},
+		{name: "selinux filetype label", opt: "label=filetype:svirt_image_t", wantUnsupported: true},
+		{name: "selinux label without field", opt: "label=foo", wantUnsupported: true},
+		{name: "unknown selinux label field", opt: "label=bogus:x", wantUnsupported: true},
+		{name: "empty selinux label field", opt: "label=type:", wantErrContains: "requires a value"},
 		{name: "named apparmor profile", opt: "apparmor=docker-default", wantUnsupported: true},
 		{name: "systempaths", opt: "systempaths=unconfined", wantUnsupported: true},
 		{name: "unknown key", opt: "foo=bar", wantUnsupported: true},

@@ -20,10 +20,17 @@ const (
 	securityOptSeccomp         = "seccomp"
 	securityOptAppArmor        = "apparmor"
 	securityOptNoNewPrivileges = "no-new-privileges"
+	securityOptLabel           = "label"
 
 	seccompProfileUnconfined  = "unconfined"
 	seccompProfileBuiltin     = "builtin"
 	appArmorProfileUnconfined = "unconfined"
+
+	selinuxLabelDisable = "disable"
+	selinuxLabelUser    = "user"
+	selinuxLabelRole    = "role"
+	selinuxLabelType    = "type"
+	selinuxLabelLevel   = "level"
 )
 
 var errUnsupportedSecurityOpt = errors.New("unsupported security_opt entry in swarm mode")
@@ -123,12 +130,68 @@ func serviceSwarmPrivileges(project *types.Project, opts []string) (swarm.Privil
 			}
 
 			privileges.AppArmor = &swarm.AppArmorOpts{Mode: swarm.AppArmorModeDisabled}
+		case securityOptLabel:
+			if privileges.SELinuxContext == nil {
+				privileges.SELinuxContext = &swarm.SELinuxContext{}
+			}
+
+			if labelErr := applySELinuxLabel(privileges.SELinuxContext, opt, parsed.value); labelErr != nil {
+				return swarm.Privileges{}, labelErr
+			}
 		default:
 			return swarm.Privileges{}, fmt.Errorf("%w: %q", errUnsupportedSecurityOpt, opt)
 		}
 	}
 
 	return privileges, nil
+}
+
+// applySELinuxLabel sets one label entry on the SELinux context.
+// Swarm supports the same label options as "docker run", except "filetype".
+// Several label entries add to the same context. If a field occurs more than
+// once, the last entry wins.
+func applySELinuxLabel(selinux *swarm.SELinuxContext, opt, value string) error {
+	if value == selinuxLabelDisable {
+		selinux.Disable = true
+
+		return nil
+	}
+
+	// Only cut on the first ":", because an MLS level like "s0:c100,c200" contains ":".
+	field, fieldValue, found := strings.Cut(value, ":")
+	if !found {
+		return unsupportedLabelError(opt)
+	}
+
+	var target *string
+
+	switch field {
+	case selinuxLabelUser:
+		target = &selinux.User
+	case selinuxLabelRole:
+		target = &selinux.Role
+	case selinuxLabelType:
+		target = &selinux.Type
+	case selinuxLabelLevel:
+		target = &selinux.Level
+	default:
+		return unsupportedLabelError(opt)
+	}
+
+	if fieldValue == "" {
+		return fmt.Errorf("invalid security_opt: %q requires a value", opt)
+	}
+
+	*target = fieldValue
+
+	return nil
+}
+
+// unsupportedLabelError returns the error for a label entry that Swarm cannot apply.
+func unsupportedLabelError(opt string) error {
+	return fmt.Errorf("%w: %q (only %s=%s and the %s, %s, %s and %s fields are supported)",
+		errUnsupportedSecurityOpt, opt, securityOptLabel, selinuxLabelDisable,
+		selinuxLabelUser, selinuxLabelRole, selinuxLabelType, selinuxLabelLevel)
 }
 
 // swarmSeccompOpts converts the value of a seccomp entry to Swarm seccomp options.
