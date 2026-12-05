@@ -16,12 +16,13 @@ import (
 type changeScope string
 
 const (
-	changeScopeConfigs    changeScope = "configs"
-	changeScopeSecrets    changeScope = "secrets"
-	changeScopeBindMounts changeScope = "bindMounts"
-	changeScopeBuildFiles changeScope = "buildFiles"
-	changeScopeEnvFiles   changeScope = "envFiles"
-	changeScopeVolumes    changeScope = "volumes"
+	changeScopeConfigs          changeScope = "configs"
+	changeScopeSecrets          changeScope = "secrets"
+	changeScopeBindMounts       changeScope = "bindMounts"
+	changeScopeBuildFiles       changeScope = "buildFiles"
+	changeScopeEnvFiles         changeScope = "envFiles"
+	changeScopeSecurityOptFiles changeScope = "securityOptFiles"
+	changeScopeVolumes          changeScope = "volumes"
 )
 
 type (

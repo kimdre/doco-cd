@@ -535,7 +535,7 @@ func TestProjectSkipCacheRejectsExternalInputsAndIncludes(t *testing.T) {
 	writeCompose("services:\n  web:\n    image: nginx\n")
 
 	cfg := &deploy.Config{WorkingDirectory: "stack", ComposeFiles: []string{"compose.yaml"}, AutoDiscovery: deploy.AutoDiscoveryConfig{Enabled: true}}
-	project := &types.Project{ComposeFiles: []string{composePath}, Services: types.Services{"web": {Name: "web"}}}
+	project := &types.Project{WorkingDir: stackDir, ComposeFiles: []string{composePath}, Services: types.Services{"web": {Name: "web"}}}
 	s := &StageManager{
 		Repository:   &RepositoryData{Source: config.SourceTypeGit, MirrorDir: root, Revision: "abc", PathInternal: root, PathExternal: root},
 		DeployConfig: cfg,
@@ -616,6 +616,26 @@ func TestProjectSkipCacheRejectsExternalInputsAndIncludes(t *testing.T) {
 	project.Services["web"] = types.ServiceConfig{Name: "web", CredentialSpec: &types.CredentialSpecConfig{File: filepath.Join(root, "shared.json")}}
 	if s.localProjectInputs(project) == nil {
 		t.Fatal("a credential spec outside the stack must require full project loading")
+	}
+
+	if err := os.Symlink("../shared.json", filepath.Join(stackDir, "linked-profile.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		opt       string
+		cacheable bool
+	}{
+		{opt: "seccomp=profile.json", cacheable: true},
+		{opt: "seccomp:unconfined", cacheable: true},
+		{opt: "seccomp=../shared.json"},
+		{opt: "seccomp=linked-profile.json"},
+	} {
+		project.Services["web"] = types.ServiceConfig{Name: "web", SecurityOpt: []string{tt.opt}}
+
+		if err := s.localProjectInputs(project); (err == nil) != tt.cacheable {
+			t.Errorf("%s: cacheable = %t, want %t (error: %v)", tt.opt, err == nil, tt.cacheable, err)
+		}
 	}
 
 	project.Services["web"] = types.ServiceConfig{Name: "web"}

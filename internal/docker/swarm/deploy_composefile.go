@@ -39,6 +39,18 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		return errors.New("this node is not a swarm manager")
 	}
 
+	// The Info call above negotiated the API version, so the check normally uses
+	// the daemon version. See checkServicePrivilegesSupported for a pinned version.
+	if err = checkServicePrivilegesSupported(dockerCli.Client().ClientVersion(), opts.ServicePrivileges); err != nil {
+		return err
+	}
+
+	if opts.PrepareVolumes != nil {
+		if err = opts.PrepareVolumes(ctx); err != nil {
+			return err
+		}
+	}
+
 	namespace := convert.NewNamespace(opts.Namespace)
 
 	if opts.Prune {
@@ -96,6 +108,8 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 	if err != nil {
 		return err
 	}
+
+	applyServicePrivileges(services, opts.ServicePrivileges)
 
 	// Scheduled job services must not run as a side effect of the deployment.
 	// Pin replicated scheduled services to 0 replicas (recording the intended

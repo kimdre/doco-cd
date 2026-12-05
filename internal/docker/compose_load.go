@@ -224,7 +224,7 @@ func CheckDefaultComposeFiles(composeFiles []string, workingDir string) ([]strin
 }
 
 // DecryptProjectFiles decrypts all files used in the compose project that are encrypted using doco-cd's encryption mechanism.
-// This includes configs, secrets, bind mounts, env files and build contexts.
+// This includes configs, secrets, bind mounts, env files, seccomp profiles and build contexts.
 // Since absolute file paths in types.Project are paths on the docker host, repoPath also needs to be the external path to the repository.
 // We use the symlink inside the container to follow the external path to the correct internal path.
 func DecryptProjectFiles(repoPath string, p *types.Project) ([]string, error) {

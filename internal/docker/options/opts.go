@@ -25,10 +25,16 @@ type Deploy struct {
 	// source, by config key. doco-cd creates these configs from memory.
 	// Never log these values.
 	ConfigValues map[string][]byte
-	Timeout      time.Duration
-	Logger       *slog.Logger
+	// ServicePrivileges holds the privileges from the security_opt entries of the
+	// services, by service name without the stack namespace. The Docker CLI converter
+	// ignores security_opt, so doco-cd applies these privileges after the conversion.
+	ServicePrivileges map[string]swarm.Privileges
+	Timeout           time.Duration
+	Logger            *slog.Logger
 	// ForceUpdateServices names the services whose unchanged tasks must be recreated.
 	ForceUpdateServices []string
+	// PrepareVolumes makes volume changes after the Swarm compatibility checks.
+	PrepareVolumes func(context.Context) error
 	// SelfService is this instance's full Swarm service name. An accepted update
 	// can replace this process, so later cancellation is a handover.
 	SelfService string

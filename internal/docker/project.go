@@ -144,17 +144,21 @@ func ProjectHash(p *types.Project, sourceRoot string) (string, error) {
 	return DeploymentProjectHash(p, sourceRoot, false)
 }
 
-// DeploymentProjectHash accounts for replica preservation in Swarm mode.
+// DeploymentProjectHash accounts for Swarm-specific service and object settings.
 func DeploymentProjectHash(p *types.Project, sourceRoot string, swarmMode bool) (string, error) {
 	pCopy := clone.New(p)
 
+	var hasSwarmSecurityOpt bool
+
 	// External scaling can start a Swarm service whose Compose count is zero.
-	// Keep those services and scheduled jobs in change detection.
+	// Keep services with replica preservation or security options, and scheduled jobs.
 	for name, svc := range pCopy.Services {
 		replicatedSwarm := swarmMode && (svc.Deploy == nil || svc.Deploy.Mode == "" || svc.Deploy.Mode == string(swarm.DeployModeReplicated))
+		swarmSecurityOpt := swarmMode && len(svc.SecurityOpt) > 0
+		hasSwarmSecurityOpt = hasSwarmSecurityOpt || swarmSecurityOpt
 		replicaLabel := DocoCDLabels.Deployment.PreserveReplicas
 
-		if isScaledToZero(svc) && !hasJobLabels(svc) && (!replicatedSwarm || !isTrueLabel(svc.Labels[replicaLabel])) {
+		if isScaledToZero(svc) && !swarmSecurityOpt && !hasJobLabels(svc) && (!replicatedSwarm || !isTrueLabel(svc.Labels[replicaLabel])) {
 			delete(pCopy.Services, name)
 			continue
 		}
@@ -195,6 +199,11 @@ func DeploymentProjectHash(p *types.Project, sourceRoot string, swarmMode bool) 
 		if contentSum := swarmContentDigest(pCopy); contentSum != "" {
 			b = append(b, "\n"+contentSum...)
 		}
+	}
+
+	// Redeploy stacks whose old Swarm project hash included options that were ignored.
+	if hasSwarmSecurityOpt {
+		b = append(b, "\nswarm-security-opt-v1"...)
 	}
 
 	return digest.SHA256.FromBytes(b).Encoded(), nil

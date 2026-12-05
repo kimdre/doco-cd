@@ -70,8 +70,12 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 		req.stackLog.Warn("failed to keep unchanged services on their current artifact", slog.Any("error", err))
 	}
 
-	if err = removeMismatchedRecreatableVolumes(ctx, req.request.DockerCLI.Client(), deployConfig.Name, req.project); err != nil {
-		return fmt.Errorf("failed to remove mismatched recreatable volumes: %w", err)
+	opts.PrepareVolumes = func(ctx context.Context) error {
+		if err := removeMismatchedRecreatableVolumes(ctx, req.request.DockerCLI.Client(), deployConfig.Name, req.project); err != nil {
+			return fmt.Errorf("failed to remove mismatched recreatable volumes: %w", err)
+		}
+
+		return nil
 	}
 
 	if err = DeploySwarmStack(ctx, req.request.DockerCLI, cfg, opts); err != nil {

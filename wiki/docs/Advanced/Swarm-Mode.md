@@ -154,6 +154,63 @@ To convert a shared object back, remove it from all other stacks first. Wait unt
     `docker stack rm` does not remove shared objects, because they do not have the label of the stack.
     Destroy the stack with doco-cd, or remove the objects manually.
 
+## Security options
+
+`docker stack deploy` ignores the `security_opt` setting of a service.
+doco-cd converts the supported entries to the privileges of the Swarm service.
+
+These entries are supported. The value can follow a `=` or a `:`, like in Docker Compose:
+
+| Entry                             | Effect                                                                                                                    |
+|-----------------------------------|---------------------------------------------------------------------------------------------------------------------------|
+| `seccomp=<path>`                  | Applies the seccomp profile from the JSON file.                                                                           |
+| `seccomp=builtin`                 | Uses the seccomp default configured on each Swarm node.                                                                   |
+| `seccomp=unconfined`              | Disables seccomp.                                                                                                         |
+| `no-new-privileges[=true\|false]` | `true` prevents processes from gaining privileges. A bare entry means `true`. `false` leaves the daemon default in place. |
+| `apparmor=unconfined`             | Disables AppArmor.                                                                                                        |
+| `label=disable`                   | Disables SELinux labeling for the containers.                                                                             |
+| `label=user:<user>`               | Sets the SELinux user of the containers.                                                                                  |
+| `label=role:<role>`               | Sets the SELinux role of the containers.                                                                                  |
+| `label=type:<type>`               | Sets the SELinux type of the containers.                                                                                  |
+| `label=level:<level>`             | Sets the SELinux level of the containers, for example `s0:c100,c200`.                                                     |
+
+```yaml
+services:
+  app:
+    image: nginx:latest
+    security_opt:
+      - seccomp=./seccomp/app.json
+      - no-new-privileges
+```
+
+doco-cd reads the seccomp profile and sends its content in the service spec, so the file does not have to exist on the Swarm nodes.
+The profile must be a regular JSON file with a `defaultAction` field.
+
+- A relative path is relative to the project directory. Absolute paths also work.
+  doco-cd resolves `~` to the home directory inside the doco-cd container, not on the host.
+  Use a path in the repository, or an absolute path that is mounted into the doco-cd container.
+- Files in the repository are tracked like other project files.
+  If the profile changes, doco-cd checks the affected services for redeployment.
+  Swarm replaces their tasks when the profile sent to the service changes. Compose recreates the affected containers.
+  doco-cd decrypts SOPS-[encrypted](Encryption.md) profiles before use.
+- doco-cd does not track files outside the repository. They must be readable inside the doco-cd container.
+
+If a key occurs more than once in the merged Compose configuration, all entries must be valid and the last one applies.
+The `label` entries are an exception: doco-cd combines them into one SELinux context. If the same field occurs more than once, the last entry applies.
+
+Unlike Compose, Swarm cannot use `seccomp=builtin` to override a custom daemon default.
+To use the same profile on every node, set an explicit profile file.
+On the next deployment check after an upgrade, doco-cd redeploys existing Swarm stacks that use `security_opt`.
+
+!!! warning
+    Swarm services do not support other entries, for example a named AppArmor profile, `label=filetype:<type>` or `systempaths`.
+    doco-cd does not ignore them, because the service would then run with weaker isolation than the compose file requests.
+    The deployment fails instead.
+
+Swarm services support privileges since Docker Engine 25.0 (API version 1.44).
+doco-cd fails the deployment if a service uses `security_opt` and the Swarm manager uses an older API version.
+Use Docker Engine 25.0 or later on every node that can run these tasks.
+
 ## Image pruning
 
 With `prune_images` enabled, doco-cd runs a global job on every node after a deployment.
