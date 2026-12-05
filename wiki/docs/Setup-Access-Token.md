@@ -132,7 +132,7 @@ The examples below use `github.com`. Replace it with the host of your Git provid
     
             ```sh
             sudo mkdir -p /opt/doco-cd
-            sudo age-keygen -o /opt/doco-cd/sops_age_key.txt
+            sudo age-keygen -pq -o /opt/doco-cd/sops_age_key.txt
             ```
     
         2. On your own computer, encrypt the token with the **public** key and add the result to your repository.
