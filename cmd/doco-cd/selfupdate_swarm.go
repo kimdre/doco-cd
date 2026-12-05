@@ -90,19 +90,37 @@ func finalizeSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli comman
 			return fmt.Errorf("inspect Swarm self-update service: %w", err)
 		}
 
-		networkNames, err := selfupdate.SwarmNetworkNames(ctx, cli.Client(), handover, service.Service.Spec.TaskTemplate)
-		if err != nil {
-			return err
+		deadline := handover.Record.CreatedAt.Add(handover.Record.Deploy.HealthTimeout())
+
+		checkCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+
+		var (
+			networkNames map[string]string
+			lookupErr    error
+		)
+
+		lookup := func(ctx context.Context) (map[string]string, error) {
+			networkNames, lookupErr = selfupdate.SwarmNetworkNames(ctx, cli.Client(), service.Service.Spec.TaskTemplate)
+
+			return networkNames, lookupErr
 		}
 
-		resultErr := selfupdate.SwarmUpdateError(handover, service.Service, networkNames)
+		resultErr := selfupdate.SwarmUpdateError(checkCtx, handover, service.Service, lookup)
+		if errors.Is(checkCtx.Err(), context.DeadlineExceeded) &&
+			(lookupErr != nil || errors.Is(resultErr, context.DeadlineExceeded)) {
+			resultErr = lifecycle.MarkTimedOut(fmt.Errorf("self-update: Swarm task specification confirmation timed out: %w", resultErr))
+		} else if lookupErr != nil {
+			return lookupErr
+		}
+
 		if resultErr == nil {
 			task, err := cli.Client().TaskInspect(ctx, identity.SwarmTaskID, client.TaskInspectOptions{})
 			if err != nil {
 				return fmt.Errorf("inspect Swarm successor task: %w", err)
 			}
 
-			matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task, networkNames)
+			matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task)
 			if err != nil {
 				return err
 			}
@@ -114,7 +132,7 @@ func finalizeSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli comman
 
 				resultErr = lifecycle.MarkTimedOut(errors.New("self-update: no matching Swarm successor became healthy"))
 			} else {
-				resultErr = confirmSwarmSelfUpdate(ctx, log, cli, identity, handover)
+				resultErr = confirmSwarmSelfUpdate(ctx, log, cli, identity, handover, networkNames)
 			}
 		}
 
@@ -137,7 +155,7 @@ func finalizeSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli comman
 	return reportSwarmSelfUpdate(ctx, log, cli.Client(), reporter, handover)
 }
 
-func confirmSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli command.Cli, identity selfupdate.Identity, handover selfupdate.SwarmHandover) error {
+func confirmSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli command.Cli, identity selfupdate.Identity, handover selfupdate.SwarmHandover, networkNames map[string]string) error {
 	remaining := time.Until(handover.Record.CreatedAt.Add(handover.Record.Deploy.HealthTimeout()))
 	if remaining <= 0 {
 		return lifecycle.MarkTimedOut(errors.New("self-update: Swarm confirmation timed out"))
@@ -173,12 +191,17 @@ func confirmSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli command
 		return fmt.Errorf("recheck Swarm self-update service: %w", err)
 	}
 
-	networkNames, err := selfupdate.SwarmNetworkNames(ctx, cli.Client(), handover, service.Service.Spec.TaskTemplate)
-	if err != nil {
-		return err
+	// Reuse the names for the service we matched before waiting. A new network ID is not the same attachment.
+	var lookup selfupdate.SwarmNetworkLookup
+	if len(networkNames) != 0 {
+		lookup = func(context.Context) (map[string]string, error) { return networkNames, nil }
 	}
 
-	if err := selfupdate.SwarmUpdateError(handover, service.Service, networkNames); err != nil {
+	if err := selfupdate.SwarmUpdateError(waitCtx, handover, service.Service, lookup); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("self-update: Swarm task specification confirmation timed out: %w", err)
+		}
+
 		return err
 	}
 
@@ -187,7 +210,7 @@ func confirmSwarmSelfUpdate(ctx context.Context, log *logger.Logger, cli command
 		return fmt.Errorf("recheck Swarm successor task: %w", err)
 	}
 
-	matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task, networkNames)
+	matches, err := selfupdate.SwarmTaskMatches(handover, service.Service, task.Task)
 	if err != nil {
 		return err
 	}

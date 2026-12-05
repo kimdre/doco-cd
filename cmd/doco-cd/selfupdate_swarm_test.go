@@ -15,6 +15,7 @@ import (
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/streams"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 
@@ -26,12 +27,15 @@ import (
 
 type swarmFinalizerClient struct {
 	client.APIClient
-	config       *swarm.Config
-	service      swarm.Service
-	tasks        map[string]swarm.Task
-	claims       int
-	removed      int
-	containerErr error
+	config        *swarm.Config
+	service       swarm.Service
+	tasks         map[string]swarm.Task
+	claims        int
+	removed       int
+	containerErr  error
+	networkErr    error
+	networkCalls  int
+	claimTimedOut bool
 }
 
 func (c *swarmFinalizerClient) ConfigInspect(_ context.Context, _ string, _ client.ConfigInspectOptions) (client.ConfigInspectResult, error) {
@@ -54,6 +58,7 @@ func (c *swarmFinalizerClient) ConfigUpdate(_ context.Context, id string, opts c
 	c.config.Spec = *clone.New(&opts.Spec)
 	c.config.Version.Index += 7
 	c.claims++
+	c.claimTimedOut = opts.Spec.Labels["cd.doco.self.swarm.timed_out"] == "true"
 
 	return client.ConfigUpdateResult{}, nil
 }
@@ -71,6 +76,12 @@ func (c *swarmFinalizerClient) ConfigRemove(_ context.Context, id string, _ clie
 
 func (c *swarmFinalizerClient) ServiceInspect(_ context.Context, _ string, _ client.ServiceInspectOptions) (client.ServiceInspectResult, error) {
 	return client.ServiceInspectResult{Service: *clone.New(&c.service)}, nil
+}
+
+func (c *swarmFinalizerClient) NetworkInspect(_ context.Context, id string, _ client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
+	c.networkCalls++
+
+	return client.NetworkInspectResult{Network: network.Inspect{Network: network.Network{ID: id, Name: "self_default"}}}, c.networkErr
 }
 
 func (c *swarmFinalizerClient) TaskInspect(_ context.Context, id string, _ client.TaskInspectOptions) (client.TaskInspectResult, error) {
@@ -200,6 +211,93 @@ func TestSwarmFinalizerReportsSuccessAndFailure(t *testing.T) {
 
 			if apiClient.config != nil || apiClient.removed != 1 || apiClient.claims != 1 {
 				t.Fatalf("handover cleanup = %+v", apiClient)
+			}
+		})
+	}
+}
+
+func TestSwarmFinalizerLegacyNetworkLookup(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"retry transient lookup failure", "report rollback without network lookup", "report persistent lookup failure at deadline"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder := newCommitStatusRecorder(t)
+			apiClient, identity, handover := newSwarmFinalizerTest(t, recorder.URL)
+
+			desired := clone.New(&apiClient.service.Spec.TaskTemplate)
+			desired.Networks = []swarm.NetworkAttachmentConfig{{Target: "self_default"}}
+
+			// With no restart policy or mounts, only the network name differs in the legacy hash.
+			hash, err := selfupdate.SwarmTaskSpecHash(*desired)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			handover.TaskTemplateHash = hash
+			handover.TaskTemplateHashVersion = 0
+
+			stored := &apiClient.service.Spec.TaskTemplate
+			stored.Networks = []swarm.NetworkAttachmentConfig{{Target: "stored-network-id"}}
+
+			task := apiClient.tasks[identity.SwarmTaskID]
+			task.Spec = *clone.New(stored)
+			apiClient.tasks[identity.SwarmTaskID] = task
+			lookupErr := errors.New("network inspect failed")
+			apiClient.networkErr = lookupErr
+
+			finalize := func() error {
+				return finalizeSwarmSelfUpdate(t.Context(), logger.New(slog.LevelError), swarmFinalizerCLI{apiClient: apiClient},
+					newSelfUpdateReporter(recorder.appConfig(), nil), identity, handover)
+			}
+
+			if name == "report rollback without network lookup" {
+				apiClient.service.UpdateStatus = &swarm.UpdateStatus{State: swarm.UpdateStateRollbackCompleted}
+
+				if err := finalize(); err != nil {
+					t.Fatal(err)
+				}
+
+				recorder.requireSingle(t, commitstatus.StateFailure)
+
+				if apiClient.networkCalls != 0 {
+					t.Fatal("rollback reporting depended on a network lookup")
+				}
+
+				return
+			}
+
+			if err := finalize(); !errors.Is(err, lookupErr) || apiClient.claims != 0 {
+				t.Fatalf("lookup failure = %v, claims = %d; handover should be retried", err, apiClient.claims)
+			}
+
+			if name == "report persistent lookup failure at deadline" {
+				handover.Record.CreatedAt = time.Now().Add(-time.Hour)
+
+				if err := finalize(); err != nil {
+					t.Fatal(err)
+				}
+
+				recorder.requireSingle(t, commitstatus.StateFailure)
+
+				if apiClient.claims != 1 || !apiClient.claimTimedOut || apiClient.removed != 1 || apiClient.networkCalls != 1 {
+					t.Fatalf("expired handover was not finalized as a timeout: %+v", apiClient)
+				}
+
+				return
+			}
+
+			apiClient.networkErr = nil
+
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+
+			recorder.requireSingle(t, commitstatus.StateSuccess)
+
+			if apiClient.networkCalls != 2 {
+				t.Fatalf("network lookups = %d, want one per attempt", apiClient.networkCalls)
 			}
 		})
 	}

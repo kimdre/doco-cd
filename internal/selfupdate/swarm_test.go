@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -226,12 +228,12 @@ func TestSwarmSuccessorCorrelation(t *testing.T) {
 				wantUpdateErr = true
 			}
 
-			if err := SwarmUpdateError(handover, service, nil); (err != nil) != wantUpdateErr {
+			if err := SwarmUpdateError(t.Context(), handover, service, nil); (err != nil) != wantUpdateErr {
 				t.Fatalf("update error = %v, want error %v", err, wantUpdateErr)
 			}
 
 			if !wantUpdateErr {
-				matches, err := SwarmTaskMatches(handover, service, task, nil)
+				matches, err := SwarmTaskMatches(handover, service, task)
 				if err != nil || matches != wantMatch {
 					t.Fatalf("task matches = %v, %v, want %v", matches, err, wantMatch)
 				}
@@ -353,10 +355,27 @@ func swarmRoundTripSpecs() (desired, stored swarm.TaskSpec) {
 	return desired, stored
 }
 
+func swarmTestNetworks() map[string]network.Network {
+	defaultNetwork := network.Network{ID: "default-network-id", Name: "self_default"}
+	proxyNetwork := network.Network{ID: "proxy-network-id", Name: "proxy"}
+
+	return map[string]network.Network{
+		defaultNetwork.ID: defaultNetwork, defaultNetwork.Name: defaultNetwork,
+		proxyNetwork.ID: proxyNetwork, proxyNetwork.Name: proxyNetwork,
+	}
+}
+
 func TestSwarmTaskSpecHashIgnoresDockerChanges(t *testing.T) {
 	t.Parallel()
 
 	desired, stored := swarmRoundTripSpecs()
+
+	apiClient := &swarmNetworkClient{networks: swarmTestNetworks()}
+
+	unresolved := desired
+	if err := ResolveSwarmTaskNetworkIDs(t.Context(), apiClient, &desired); err != nil {
+		t.Fatal(err)
+	}
 
 	desiredHash, err := SwarmTaskSpecHash(desired)
 	if err != nil {
@@ -372,7 +391,8 @@ func TestSwarmTaskSpecHashIgnoresDockerChanges(t *testing.T) {
 		t.Fatal("Docker changes to the stored specification changed the hash")
 	}
 
-	if desired.Networks[0].Target != "self_default" || desired.RestartPolicy.MaxAttempts != nil ||
+	if desired.Networks[0].Target != stored.Networks[0].Target || unresolved.Networks[0].Target != "self_default" ||
+		desired.RestartPolicy.MaxAttempts != nil ||
 		desired.ContainerSpec.Mounts[1].Type != "" || desired.ContainerSpec.Mounts[3].BindOptions.Propagation != "RSHARED" {
 		t.Fatal("hash changed the specification")
 	}
@@ -390,6 +410,7 @@ func TestSwarmTaskSpecHashDetectsChanges(t *testing.T) {
 		"maximum attempts": func(spec *swarm.TaskSpec) { *spec.RestartPolicy.MaxAttempts = 3 },
 		"network alias":    func(spec *swarm.TaskSpec) { spec.Networks[0].Aliases = []string{"other"} },
 		"network order":    func(spec *swarm.TaskSpec) { spec.Networks[0], spec.Networks[1] = spec.Networks[1], spec.Networks[0] },
+		"network identity": func(spec *swarm.TaskSpec) { spec.Networks[0].Target = "recreated-network-id" },
 		"added network": func(spec *swarm.TaskSpec) {
 			spec.Networks = append(spec.Networks, swarm.NetworkAttachmentConfig{Target: "backend-network-id"})
 		},
@@ -410,6 +431,10 @@ func TestSwarmTaskSpecHashDetectsChanges(t *testing.T) {
 
 			handover := SwarmHandover{TaskTemplateHashVersion: SwarmTaskSpecHashVersion}
 
+			if err := ResolveSwarmTaskNetworkIDs(t.Context(), &swarmNetworkClient{networks: swarmTestNetworks()}, &desired); err != nil {
+				t.Fatal(err)
+			}
+
 			hash, err := SwarmTaskSpecHash(desired)
 			if err != nil {
 				t.Fatal(err)
@@ -417,11 +442,28 @@ func TestSwarmTaskSpecHashDetectsChanges(t *testing.T) {
 
 			handover.TaskTemplateHash = hash
 
-			if matches, err := swarmTaskSpecMatches(handover, stored, nil); err != nil || matches {
+			if matches, err := swarmTaskSpecMatches(t.Context(), handover, stored, nil); err != nil || matches {
 				t.Fatalf("changed specification matches = %v, %v", matches, err)
 			}
 		})
 	}
+}
+
+// legacySwarmHash computes the hash stored by releases before the hash version was added.
+func legacySwarmHash(t *testing.T, spec swarm.TaskSpec) string {
+	t.Helper()
+
+	canonical, err := swarmTaskSpecForHash(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hash, err := hashSwarmTaskSpec(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return hash
 }
 
 func TestLegacySwarmTaskSpecMatches(t *testing.T) {
@@ -438,7 +480,11 @@ func TestLegacySwarmTaskSpecMatches(t *testing.T) {
 		return desired, stored
 	}
 
-	for _, name := range []string{"stored specification", "explicit restart policy", "no restart policy", "unknown network", "changed specification", "versioned hash"} {
+	for _, name := range []string{
+		"stored specification", "explicit restart policy", "no restart policy",
+		"network IDs", "mixed network targets and bind options", "many mixed bind mounts",
+		"unknown network", "changed specification", "versioned hash",
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -453,6 +499,29 @@ func TestLegacySwarmTaskSpecMatches(t *testing.T) {
 			case "no restart policy":
 				desired.RestartPolicy = nil
 				stored.RestartPolicy = nil
+			case "network IDs":
+				desired.Networks = stored.Networks
+			case "mixed network targets and bind options":
+				desired.Networks[0].Target = stored.Networks[0].Target
+				plainMount := mount.Mount{Type: mount.TypeBind, Source: "/opt", Target: "/opt"}
+				desired.ContainerSpec.Mounts = append(desired.ContainerSpec.Mounts, plainMount)
+				stored.ContainerSpec.Mounts = append(stored.ContainerSpec.Mounts, plainMount)
+			case "many mixed bind mounts":
+				desired.Networks[0].Target = stored.Networks[0].Target
+
+				for i := range 8 {
+					desiredMount := desired.ContainerSpec.Mounts[0]
+					storedMount := stored.ContainerSpec.Mounts[0]
+
+					if i%2 == 0 {
+						desiredMount.BindOptions = nil
+					}
+
+					desiredMount.Target += strconv.Itoa(i)
+					storedMount.Target = desiredMount.Target
+					desired.ContainerSpec.Mounts = append(desired.ContainerSpec.Mounts, desiredMount)
+					stored.ContainerSpec.Mounts = append(stored.ContainerSpec.Mounts, storedMount)
+				}
 			case "unknown network":
 				names = map[string]string{"default-network-id": "self_default"}
 				want = false
@@ -461,23 +530,52 @@ func TestLegacySwarmTaskSpecMatches(t *testing.T) {
 				want = false
 			}
 
-			hash, err := swarmTaskSpecHash(desired, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			handover := SwarmHandover{TaskTemplateHash: hash}
+			handover := SwarmHandover{TaskTemplateHash: legacySwarmHash(t, desired)}
 			if name == "versioned hash" {
 				// A versioned handover does not accept the hash format of older releases.
 				handover.TaskTemplateHashVersion = SwarmTaskSpecHashVersion
 				want = false
 			}
 
-			matches, err := swarmTaskSpecMatches(handover, stored, names)
+			lookup := func(context.Context) (map[string]string, error) { return names, nil }
+
+			matches, err := swarmTaskSpecMatches(t.Context(), handover, stored, lookup)
 			if err != nil || matches != want {
 				t.Fatalf("legacy matches = %v, %v, want %v", matches, err, want)
 			}
 		})
+	}
+}
+
+func TestLegacySwarmTaskSpecHonorsDeadline(t *testing.T) {
+	t.Parallel()
+
+	desired, stored := swarmRoundTripSpecs()
+	handover := SwarmHandover{TaskTemplateHash: legacySwarmHash(t, desired)}
+
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	lookup := func(context.Context) (map[string]string, error) {
+		t.Fatal("network lookup started after the deadline")
+
+		return nil, nil
+	}
+
+	if matches, err := swarmTaskSpecMatches(ctx, handover, stored, lookup); matches || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("legacy matches = %v, %v, want deadline exceeded", matches, err)
+	}
+}
+
+func TestSwarmTaskSpecRejectsUnknownHashVersion(t *testing.T) {
+	t.Parallel()
+
+	handover, service, _ := testSwarmHandover(t)
+	handover.TaskTemplateHashVersion++
+
+	err := SwarmUpdateError(t.Context(), handover, service, nil)
+	if err == nil || !strings.Contains(err.Error(), "unsupported Swarm task spec hash version") {
+		t.Fatalf("unexpected hash version error: %v", err)
 	}
 }
 
@@ -497,52 +595,67 @@ func TestSwarmHandoverWithoutHashVersion(t *testing.T) {
 type swarmNetworkClient struct {
 	client.APIClient
 	mu       sync.Mutex
-	networks map[string]string
+	networks map[string]network.Network
 	inspects []string
 }
 
-func (c *swarmNetworkClient) NetworkInspect(_ context.Context, id string, _ client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
+func (c *swarmNetworkClient) NetworkInspect(_ context.Context, id string, opts client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.inspects = append(c.inspects, id)
 
+	if opts.Scope != "swarm" {
+		return client.NetworkInspectResult{}, fmt.Errorf("inspect scope = %q, want swarm", opts.Scope)
+	}
+
 	if id == "broken-network-id" {
 		return client.NetworkInspectResult{}, errors.New("daemon unavailable")
 	}
 
-	name, ok := c.networks[id]
+	nw, ok := c.networks[id]
 	if !ok {
 		return client.NetworkInspectResult{}, errdefs.ErrNotFound
 	}
 
-	return client.NetworkInspectResult{Network: network.Inspect{Network: network.Network{Name: name}}}, nil
+	return client.NetworkInspectResult{Network: network.Inspect{Network: nw}}, nil
+}
+
+func TestResolveSwarmTaskNetworkIDsRejectsUnresolvedNetworks(t *testing.T) {
+	t.Parallel()
+
+	for _, target := range []string{"missing-network", "network-without-id"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+
+			desired, _ := swarmRoundTripSpecs()
+			desired.Networks[1].Target = target
+			networks := swarmTestNetworks()
+			networks["network-without-id"] = network.Network{Name: "network-without-id"}
+			apiClient := &swarmNetworkClient{networks: networks}
+
+			if err := ResolveSwarmTaskNetworkIDs(t.Context(), apiClient, &desired); err == nil || !strings.Contains(err.Error(), target) {
+				t.Fatalf("network resolution error = %v", err)
+			}
+
+			if desired.Networks[0].Target != "self_default" || desired.Networks[1].Target != target {
+				t.Fatalf("failed resolution changed the network targets: %+v", desired.Networks)
+			}
+		})
+	}
 }
 
 func TestSwarmNetworkNames(t *testing.T) {
 	t.Parallel()
 
-	_, stored := swarmRoundTripSpecs()
-	task := *clone.New(&stored)
-	task.Networks = append(task.Networks, swarm.NetworkAttachmentConfig{Target: "removed-network-id"})
-
-	t.Run("versioned hash", func(t *testing.T) {
+	t.Run("missing and repeated networks", func(t *testing.T) {
 		t.Parallel()
 
-		apiClient := &swarmNetworkClient{}
+		_, stored := swarmRoundTripSpecs()
+		stored.Networks = append(stored.Networks, stored.Networks[0], swarm.NetworkAttachmentConfig{Target: "removed-network-id"})
+		apiClient := &swarmNetworkClient{networks: swarmTestNetworks()}
 
-		names, err := SwarmNetworkNames(t.Context(), apiClient, SwarmHandover{TaskTemplateHashVersion: SwarmTaskSpecHashVersion}, stored)
-		if err != nil || names != nil || len(apiClient.inspects) != 0 {
-			t.Fatalf("names = %v, %v, inspects %v", names, err, apiClient.inspects)
-		}
-	})
-
-	t.Run("legacy hash", func(t *testing.T) {
-		t.Parallel()
-
-		apiClient := &swarmNetworkClient{networks: map[string]string{"default-network-id": "self_default", "proxy-network-id": "proxy"}}
-
-		names, err := SwarmNetworkNames(t.Context(), apiClient, SwarmHandover{}, stored, task)
+		names, err := SwarmNetworkNames(t.Context(), apiClient, stored)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -560,10 +673,9 @@ func TestSwarmNetworkNames(t *testing.T) {
 	t.Run("inspect error", func(t *testing.T) {
 		t.Parallel()
 
-		broken := *clone.New(&stored)
-		broken.Networks = append(broken.Networks, swarm.NetworkAttachmentConfig{Target: "broken-network-id"})
+		spec := swarm.TaskSpec{Networks: []swarm.NetworkAttachmentConfig{{Target: "broken-network-id"}}}
 
-		if _, err := SwarmNetworkNames(t.Context(), &swarmNetworkClient{}, SwarmHandover{}, broken); err == nil {
+		if _, err := SwarmNetworkNames(t.Context(), &swarmNetworkClient{}, spec); err == nil {
 			t.Fatal("network inspect error was ignored")
 		}
 	})

@@ -180,6 +180,9 @@ Webhook senders should retry requests that receive 503.
     The replacement completes the original commit status or GitHub Check after the stack converges and it becomes healthy.
     Rollbacks, paused updates, and confirmation timeouts are reported as failures.
     Confirmation requires a compatible running doco-cd instance with Swarm manager access.
+    Self-updates resolve network names to IDs before submitting the update to Swarm. Confirmation checks those same IDs.
+    For handovers from older releases, doco-cd retries network lookups and tries to reconstruct the original task specification within the deployment timeout.
+    Confirmation can still fail if Docker discarded task settings that cannot be reconstructed.
 
 ## Alternative: two instances
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/cli/cli/compose/convert"
 	composeTypes "github.com/docker/cli/cli/compose/types"
 	"github.com/moby/moby/api/types/swarm"
@@ -89,7 +90,7 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 		// Docker detaches the service tasks from the network with a delay.
 		for {
 			_, err := apiClient.NetworkRemove(cleanupCtx, createdNetwork.ID, client.NetworkRemoveOptions{})
-			if err == nil {
+			if err == nil || errdefs.IsNotFound(err) {
 				return
 			}
 
@@ -168,6 +169,15 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 
 	desired := clone.New(&spec)
 	desired.TaskTemplate.ContainerSpec.Args = []string{"sleep", "500"}
+	legacyHash := legacySwarmHash(t, desired.TaskTemplate)
+
+	if err := ResolveSwarmTaskNetworkIDs(ctx, apiClient, &desired.TaskTemplate); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(desired.TaskTemplate.Networks) != 1 || desired.TaskTemplate.Networks[0].Target != createdNetwork.ID {
+		t.Fatalf("network targets submitted to Swarm = %+v, want %s", desired.TaskTemplate.Networks, createdNetwork.ID)
+	}
 
 	hash, err := SwarmTaskSpecHash(desired.TaskTemplate)
 	if err != nil {
@@ -204,36 +214,30 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := SwarmUpdateError(handover, current.Service, nil); err != nil {
+	if err := SwarmUpdateError(ctx, handover, current.Service, nil); err != nil {
 		beforeJSON, _ := json.Marshal(desired.TaskTemplate)
 		afterJSON, _ := json.Marshal(current.Service.Spec.TaskTemplate)
 		t.Fatalf("desired service was not recognized: %v\nbefore: %s\nafter: %s", err, beforeJSON, afterJSON)
 	}
 
-	if matches, err := SwarmTaskMatches(handover, current.Service, newTask, nil); err != nil || !matches {
+	if matches, err := SwarmTaskMatches(handover, current.Service, newTask); err != nil || !matches {
 		t.Fatalf("successor does not match: %v, %v", matches, err)
 	}
 
 	// Older releases store an unnormalized hash without a version.
-	legacyHash, err := swarmTaskSpecHash(desired.TaskTemplate, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	legacy := handover
 	legacy.TaskTemplateHash = legacyHash
 	legacy.TaskTemplateHashVersion = 0
 
-	networkNames, err := SwarmNetworkNames(ctx, apiClient, legacy, current.Service.Spec.TaskTemplate, newTask.Spec)
-	if err != nil {
-		t.Fatal(err)
+	lookup := func(ctx context.Context) (map[string]string, error) {
+		return SwarmNetworkNames(ctx, apiClient, current.Service.Spec.TaskTemplate)
 	}
 
-	if err := SwarmUpdateError(legacy, current.Service, networkNames); err != nil {
+	if err := SwarmUpdateError(ctx, legacy, current.Service, lookup); err != nil {
 		t.Fatalf("legacy handover was not recognized: %v", err)
 	}
 
-	if matches, err := SwarmTaskMatches(legacy, current.Service, newTask, networkNames); err != nil || !matches {
+	if matches, err := SwarmTaskMatches(legacy, current.Service, newTask); err != nil || !matches {
 		t.Fatalf("legacy successor does not match: %v, %v", matches, err)
 	}
 
@@ -274,7 +278,7 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 		}
 	}
 
-	if err := SwarmUpdateError(handover, current.Service, nil); err == nil {
+	if err := SwarmUpdateError(ctx, handover, current.Service, nil); err == nil {
 		t.Fatal("rolled-back service was confirmed as the desired update")
 	}
 

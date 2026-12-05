@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -205,8 +206,8 @@ func SwarmTaskAlive(task swarm.Task) bool {
 }
 
 // SwarmUpdateError rejects rollbacks and revisions which replaced the pending update.
-// networkNames maps network IDs to names. Only handovers without a hash version need it.
-func SwarmUpdateError(handover SwarmHandover, service swarm.Service, networkNames map[string]string) error {
+// lookup supplies network names only if a legacy handover needs them.
+func SwarmUpdateError(ctx context.Context, handover SwarmHandover, service swarm.Service, lookup SwarmNetworkLookup) error {
 	if status := service.UpdateStatus; status != nil {
 		switch status.State {
 		case swarm.UpdateStateRollbackStarted, swarm.UpdateStateRollbackPaused, swarm.UpdateStateRollbackCompleted,
@@ -223,7 +224,7 @@ func SwarmUpdateError(handover SwarmHandover, service swarm.Service, networkName
 		return errors.New("self-update: Swarm update was superseded before confirmation")
 	}
 
-	matches, err := swarmTaskSpecMatches(handover, service.Spec.TaskTemplate, networkNames)
+	matches, err := swarmTaskSpecMatches(ctx, handover, service.Spec.TaskTemplate, lookup)
 	if err != nil {
 		return err
 	}
@@ -252,18 +253,51 @@ func SwarmUpdateError(handover SwarmHandover, service swarm.Service, networkName
 	return nil
 }
 
-// SwarmTaskSpecHash ignores image metadata Docker resolves from the registry.
-// It also ignores the fields Docker changes when it stores the specification, so the
-// desired specification and the stored specification have the same hash.
-// Only the hash is persisted, not environment values or other task configuration.
-func SwarmTaskSpecHash(spec swarm.TaskSpec) (string, error) {
-	return swarmTaskSpecHash(spec, true)
+// ResolveSwarmTaskNetworkIDs pins the same network IDs for fingerprinting and submission.
+func ResolveSwarmTaskNetworkIDs(ctx context.Context, apiClient client.NetworkAPIClient, spec *swarm.TaskSpec) error {
+	networks := *clone.New(&spec.Networks)
+	resolved := make(map[string]string, len(networks))
+
+	for i, attachment := range networks {
+		id, ok := resolved[attachment.Target]
+		if !ok {
+			network, err := apiClient.NetworkInspect(ctx, attachment.Target, client.NetworkInspectOptions{Scope: "swarm"})
+			if err != nil {
+				return fmt.Errorf("resolve Swarm self-update network %q: %w", attachment.Target, err)
+			}
+
+			id = network.Network.ID
+			if id == "" {
+				return fmt.Errorf("resolve Swarm self-update network %q: Docker returned no network ID", attachment.Target)
+			}
+
+			resolved[attachment.Target] = id
+		}
+
+		networks[i].Target = id
+	}
+
+	spec.Networks = networks
+
+	return nil
 }
 
-// swarmTaskSpecHash without normalization gives the hash of handovers without a hash version.
-func swarmTaskSpecHash(spec swarm.TaskSpec, normalize bool) (string, error) {
+// SwarmTaskSpecHash hashes a task spec whose network targets are already IDs.
+// It normalizes Docker defaults and ignores registry metadata added to the image.
+func SwarmTaskSpecHash(spec swarm.TaskSpec) (string, error) {
+	canonical, err := swarmTaskSpecForHash(spec)
+	if err != nil {
+		return "", err
+	}
+
+	normalizeSwarmTaskSpec(canonical)
+
+	return hashSwarmTaskSpec(canonical)
+}
+
+func swarmTaskSpecForHash(spec swarm.TaskSpec) (*swarm.TaskSpec, error) {
 	if spec.ContainerSpec == nil {
-		return "", errors.New("self-update: Swarm task has no container specification")
+		return nil, errors.New("self-update: Swarm task has no container specification")
 	}
 
 	copySpec := clone.New(&spec)
@@ -279,7 +313,7 @@ func swarmTaskSpecHash(spec swarm.TaskSpec, normalize bool) (string, error) {
 
 	image, err := reference.ParseNormalizedNamed(copySpec.ContainerSpec.Image)
 	if err != nil {
-		return "", fmt.Errorf("parse Swarm self-update image: %w", err)
+		return nil, fmt.Errorf("parse Swarm self-update image: %w", err)
 	}
 
 	copySpec.ContainerSpec.Image = image.Name()
@@ -297,11 +331,11 @@ func swarmTaskSpecHash(spec swarm.TaskSpec, normalize bool) (string, error) {
 		}
 	}
 
-	if normalize {
-		normalizeSwarmTaskSpec(copySpec)
-	}
+	return copySpec, nil
+}
 
-	data, err := json.Marshal(copySpec)
+func hashSwarmTaskSpec(spec *swarm.TaskSpec) (string, error) {
+	data, err := json.Marshal(spec)
 	if err != nil {
 		return "", fmt.Errorf("hash Swarm self-update task: %w", err)
 	}
@@ -312,12 +346,6 @@ func swarmTaskSpecHash(spec swarm.TaskSpec, normalize bool) (string, error) {
 // normalizeSwarmTaskSpec removes the differences between a specification sent to Docker
 // and the same specification returned by Docker.
 func normalizeSwarmTaskSpec(spec *swarm.TaskSpec) {
-	// Docker returns network IDs, but the desired specification can use network names.
-	// Docker keeps the order of the attachments, and aliases and driver options stay in the hash.
-	for i := range spec.Networks {
-		spec.Networks[i].Target = ""
-	}
-
 	if policy := spec.RestartPolicy; policy != nil {
 		if policy.Condition == "" {
 			policy.Condition = swarm.RestartPolicyConditionAny
@@ -340,6 +368,7 @@ func normalizeSwarmMount(m *mount.Mount) {
 		m.Type = mount.TypeBind
 	}
 
+	m.Type = mount.Type(strings.ToLower(string(m.Type)))
 	m.Consistency = ""
 	m.ImageOptions = nil
 	m.ClusterOptions = nil
@@ -365,123 +394,168 @@ func normalizeSwarmMount(m *mount.Mount) {
 }
 
 // swarmTaskSpecMatches compares a specification returned by Docker with the handover hash.
-func swarmTaskSpecMatches(handover SwarmHandover, spec swarm.TaskSpec, networkNames map[string]string) (bool, error) {
-	if handover.TaskTemplateHashVersion == 0 {
-		return legacySwarmTaskSpecMatches(handover.TaskTemplateHash, spec, networkNames)
-	}
-
-	hash, err := swarmTaskSpecHash(spec, true)
-	if err != nil {
-		return false, err
-	}
-
-	return hash == handover.TaskTemplateHash, nil
-}
-
-// legacySwarmTaskSpecMatches accepts handovers from releases without a hash version.
-// These releases hashed the desired specification. Docker returns network IDs instead of
-// names, and it changes the restart policy and bind mounts. The function undoes these
-// changes and tries each combination, because the desired values are not known.
-func legacySwarmTaskSpecMatches(hash string, spec swarm.TaskSpec, networkNames map[string]string) (bool, error) {
-	if spec.ContainerSpec == nil {
-		return false, errors.New("self-update: Swarm task has no container specification")
-	}
-
-	base := clone.New(&spec)
-	for i := range base.Networks {
-		if name, ok := networkNames[base.Networks[i].Target]; ok {
-			base.Networks[i].Target = name
-		}
-	}
-
-	undo := []func(*swarm.TaskSpec){
-		func(candidate *swarm.TaskSpec) {
-			if policy := candidate.RestartPolicy; policy != nil && policy.MaxAttempts != nil && *policy.MaxAttempts == 0 {
-				policy.MaxAttempts = nil
-			}
-		},
-		func(candidate *swarm.TaskSpec) {
-			if policy := candidate.RestartPolicy; policy != nil && policy.Condition == swarm.RestartPolicyConditionAny {
-				policy.Condition = ""
-			}
-		},
-		func(candidate *swarm.TaskSpec) {
-			for i := range candidate.ContainerSpec.Mounts {
-				if m := &candidate.ContainerSpec.Mounts[i]; m.Type == mount.TypeBind && m.BindOptions == nil {
-					m.BindOptions = &mount.BindOptions{}
-				}
-			}
-		},
-	}
-
-	for variant := range 1 << len(undo) {
-		candidate := clone.New(base)
-
-		for i, apply := range undo {
-			if variant&(1<<i) != 0 {
-				apply(candidate)
-			}
-		}
-
-		candidateHash, err := swarmTaskSpecHash(*candidate, false)
+func swarmTaskSpecMatches(ctx context.Context, handover SwarmHandover, spec swarm.TaskSpec, lookup SwarmNetworkLookup) (bool, error) {
+	switch handover.TaskTemplateHashVersion {
+	case 0:
+		return legacySwarmTaskSpecMatches(ctx, handover.TaskTemplateHash, spec, lookup)
+	case SwarmTaskSpecHashVersion:
+		hash, err := SwarmTaskSpecHash(spec)
 		if err != nil {
 			return false, err
 		}
 
-		if candidateHash == hash {
-			return true, nil
+		return hash == handover.TaskTemplateHash, nil
+	default:
+		return false, fmt.Errorf("self-update: unsupported Swarm task spec hash version %d", handover.TaskTemplateHashVersion)
+	}
+}
+
+// SwarmNetworkLookup maps stored network IDs to legacy network names.
+type SwarmNetworkLookup func(context.Context) (map[string]string, error)
+
+// legacySwarmTaskSpecMatches accepts handovers from releases without a hash version.
+func legacySwarmTaskSpecMatches(ctx context.Context, hash string, spec swarm.TaskSpec, lookup SwarmNetworkLookup) (bool, error) {
+	candidate, err := swarmTaskSpecForHash(spec)
+	if err != nil {
+		return false, err
+	}
+
+	var policyVariants, mountVariants, networkVariants []func()
+
+	if policy := candidate.RestartPolicy; policy != nil {
+		if policy.MaxAttempts != nil && *policy.MaxAttempts == 0 {
+			policyVariants = append(policyVariants, swapSwarmHashValue(&policy.MaxAttempts, nil))
+		}
+
+		if policy.Condition == swarm.RestartPolicyConditionAny {
+			policyVariants = append(policyVariants, swapSwarmHashValue(&policy.Condition, ""))
 		}
 	}
 
-	return false, nil
-}
-
-// SwarmNetworkNames maps the network IDs in the specifications to network names.
-// Only handovers without a hash version need the names, because their hash uses names.
-// The map does not include networks that no longer exist.
-func SwarmNetworkNames(ctx context.Context, apiClient client.APIClient, handover SwarmHandover, specs ...swarm.TaskSpec) (map[string]string, error) {
-	if handover.TaskTemplateHashVersion != 0 {
-		return nil, nil
+	for i := range candidate.ContainerSpec.Mounts {
+		if m := &candidate.ContainerSpec.Mounts[i]; m.Type == mount.TypeBind && m.BindOptions == nil {
+			mountVariants = append(mountVariants, swapSwarmHashValue(&m.BindOptions, &mount.BindOptions{}))
+		}
 	}
 
+	// Try the common forms first so handovers already using IDs need no lookup.
+	common := slices.Concat(policyVariants, groupSwarmHashVariants(mountVariants))
+	if matches, err := matchSwarmHashVariants(ctx, candidate, hash, common); matches || err != nil {
+		return matches, err
+	}
+
+	if lookup != nil && len(candidate.Networks) != 0 {
+		networkNames, err := lookup(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		for i := range candidate.Networks {
+			target := &candidate.Networks[i].Target
+			if name := networkNames[*target]; name != "" && name != *target {
+				networkVariants = append(networkVariants, swapSwarmHashValue(target, name))
+			}
+		}
+	}
+
+	if len(networkVariants) != 0 {
+		common = append(common, groupSwarmHashVariants(networkVariants)...)
+
+		if matches, err := matchSwarmHashVariants(ctx, candidate, hash, common); matches || err != nil {
+			return matches, err
+		}
+	}
+
+	variants := slices.Concat(policyVariants, mountVariants, networkVariants)
+	if len(variants) == len(common) {
+		return false, nil
+	}
+
+	// Irregular combinations can require exponential work. Stop at the confirmation deadline.
+	return matchSwarmHashVariants(ctx, candidate, hash, variants)
+}
+
+func swapSwarmHashValue[T any](field *T, alternate T) func() {
+	return func() { *field, alternate = alternate, *field }
+}
+
+func groupSwarmHashVariants(variants []func()) []func() {
+	if len(variants) <= 1 {
+		return variants
+	}
+
+	return []func(){func() {
+		for _, swap := range variants {
+			swap()
+		}
+	}}
+}
+
+func matchSwarmHashVariants(ctx context.Context, spec *swarm.TaskSpec, expected string, variants []func()) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	if len(variants) == 0 {
+		hash, err := hashSwarmTaskSpec(spec)
+
+		return hash == expected, err
+	}
+
+	if matches, err := matchSwarmHashVariants(ctx, spec, expected, variants[1:]); matches || err != nil {
+		return matches, err
+	}
+
+	variants[0]()
+	matches, err := matchSwarmHashVariants(ctx, spec, expected, variants[1:])
+	variants[0]()
+
+	return matches, err
+}
+
+// SwarmNetworkNames maps stored network IDs to names for legacy handovers.
+// The map does not include networks that no longer exist.
+func SwarmNetworkNames(ctx context.Context, apiClient client.NetworkAPIClient, spec swarm.TaskSpec) (map[string]string, error) {
 	names := make(map[string]string)
 
-	for _, spec := range specs {
-		for _, attachment := range spec.Networks {
-			if _, ok := names[attachment.Target]; ok || attachment.Target == "" {
+	for _, attachment := range spec.Networks {
+		if _, ok := names[attachment.Target]; ok || attachment.Target == "" {
+			continue
+		}
+
+		result, err := apiClient.NetworkInspect(ctx, attachment.Target, client.NetworkInspectOptions{Scope: "swarm"})
+		if err != nil {
+			if errdefs.IsNotFound(err) {
 				continue
 			}
 
-			result, err := apiClient.NetworkInspect(ctx, attachment.Target, client.NetworkInspectOptions{})
-			if err != nil {
-				if errdefs.IsNotFound(err) {
-					continue
-				}
-
-				return nil, fmt.Errorf("inspect Swarm self-update network: %w", err)
-			}
-
-			names[attachment.Target] = result.Network.Name
+			return nil, fmt.Errorf("inspect Swarm self-update network %q: %w", attachment.Target, err)
 		}
+
+		names[attachment.Target] = result.Network.Name
 	}
 
 	return names, nil
 }
 
-// SwarmTaskMatches requires a running task with the current service's exact resolved image.
-// networkNames maps network IDs to names. Only handovers without a hash version need it.
-func SwarmTaskMatches(handover SwarmHandover, service swarm.Service, task swarm.Task, networkNames map[string]string) (bool, error) {
+// SwarmTaskMatches requires a running task from a service already verified by SwarmUpdateError.
+func SwarmTaskMatches(handover SwarmHandover, service swarm.Service, task swarm.Task) (bool, error) {
 	if task.ServiceID != handover.ServiceID || task.ID == handover.PredecessorTaskID ||
 		task.DesiredState != swarm.TaskStateRunning || task.Status.State != swarm.TaskStateRunning {
 		return false, nil
 	}
 
-	matches, err := swarmTaskSpecMatches(handover, task.Spec, networkNames)
+	taskHash, err := SwarmTaskSpecHash(task.Spec)
 	if err != nil {
 		return false, err
 	}
 
-	return matches && task.Spec.ContainerSpec.Image == service.Spec.TaskTemplate.ContainerSpec.Image, nil
+	serviceHash, err := SwarmTaskSpecHash(service.Spec.TaskTemplate)
+	if err != nil {
+		return false, err
+	}
+
+	return taskHash == serviceHash && task.Spec.ContainerSpec.Image == service.Spec.TaskTemplate.ContainerSpec.Image, nil
 }
 
 func sanitizeReportingURL(value *string) error {
