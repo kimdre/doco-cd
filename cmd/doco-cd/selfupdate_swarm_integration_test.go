@@ -119,7 +119,7 @@ func TestSwarmFinalizerDockerIntegration(t *testing.T) {
 	handover := selfupdate.SwarmHandover{
 		Record: record, ServiceID: created.ID, PredecessorTaskID: oldTask.ID,
 		ServiceVersion: current.Service.Version.Index, TaskTemplateHash: hash,
-		DesiredImage: desired.TaskTemplate.ContainerSpec.Image,
+		TaskTemplateHashVersion: selfupdate.SwarmTaskSpecHashVersion, DesiredImage: desired.TaskTemplate.ContainerSpec.Image,
 	}
 	if err := selfupdate.CreateSwarmHandover(ctx, apiClient, &handover); err != nil {
 		t.Fatal(err)

@@ -111,6 +111,11 @@ func prepareSwarmSelfUpdate(ctx context.Context, req runtimeDeployRequest, curre
 		return nil, errors.New("cannot journal Swarm self-update: service or task identity is unavailable")
 	}
 
+	apiClient := req.request.DockerCLI.Client()
+	if err := selfupdate.ResolveSwarmTaskNetworkIDs(ctx, apiClient, &desired.TaskTemplate); err != nil {
+		return nil, err
+	}
+
 	taskHash, err := selfupdate.SwarmTaskSpecHash(desired.TaskTemplate)
 	if err != nil {
 		return nil, err
@@ -127,12 +132,13 @@ func prepareSwarmSelfUpdate(ctx context.Context, req runtimeDeployRequest, curre
 	}
 	record.Source.RepoName = deploymentStateRepositoryKey(req.request)
 	handover := &selfupdate.SwarmHandover{
-		Record:            record,
-		ServiceID:         current.ID,
-		PredecessorTaskID: identity.SwarmTaskID,
-		ServiceVersion:    current.Version.Index,
-		TaskTemplateHash:  taskHash,
-		DesiredImage:      desired.TaskTemplate.ContainerSpec.Image,
+		Record:                  record,
+		ServiceID:               current.ID,
+		PredecessorTaskID:       identity.SwarmTaskID,
+		ServiceVersion:          current.Version.Index,
+		TaskTemplateHash:        taskHash,
+		TaskTemplateHashVersion: selfupdate.SwarmTaskSpecHashVersion,
+		DesiredImage:            desired.TaskTemplate.ContainerSpec.Image,
 	}
 
 	if req.request.SelfUpdateRecovery != nil {
@@ -146,7 +152,7 @@ func prepareSwarmSelfUpdate(ctx context.Context, req runtimeDeployRequest, curre
 		}
 	}
 
-	if err := selfupdate.CreateSwarmHandover(ctx, req.request.DockerCLI.Client(), handover); err != nil {
+	if err := selfupdate.CreateSwarmHandover(ctx, apiClient, handover); err != nil {
 		return nil, err
 	}
 

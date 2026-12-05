@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/cli/cli/compose/convert"
 	composeTypes "github.com/docker/cli/cli/compose/types"
 	"github.com/moby/moby/api/types/swarm"
@@ -72,15 +73,59 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 	}
 
 	stack := test.ConvertTestName(t.Name())
+	namespace := convert.NewNamespace(stack)
 
-	spec, err := convert.Service(convert.NewNamespace(stack), composeTypes.ServiceConfig{
-		Name: "app", Image: "busybox:latest", Command: []string{"sleep", "600"},
-	}, nil, nil, nil, nil)
+	// The stack network makes Docker replace the network name with its ID.
+	createdNetwork, err := apiClient.NetworkCreate(ctx, namespace.Scope("default"), client.NetworkCreateOptions{
+		Driver: "overlay", Labels: map[string]string{convert.LabelNamespace: stack},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	spec.TaskTemplate.Networks = nil
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		// Docker detaches the service tasks from the network with a delay.
+		for {
+			_, err := apiClient.NetworkRemove(cleanupCtx, createdNetwork.ID, client.NetworkRemoveOptions{})
+			if err == nil || errdefs.IsNotFound(err) {
+				return
+			}
+
+			select {
+			case <-cleanupCtx.Done():
+				t.Logf("remove test network: %v", err)
+
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	})
+
+	restartDelay := composeTypes.Duration(10 * time.Second)
+	// Swarm reports a task as running only after the first health check.
+	// A short interval keeps the test fast.
+	healthInterval := composeTypes.Duration(time.Second)
+
+	// These options match the Compose file from issue 2281. Docker changes them
+	// when it stores the service, so the hash must not depend on these changes.
+	spec, err := convert.Service(namespace, composeTypes.ServiceConfig{
+		Name: "app", Image: "busybox:latest", Command: []string{"sleep", "600"},
+		Deploy: composeTypes.DeployConfig{
+			RestartPolicy: &composeTypes.RestartPolicy{Condition: "any", Delay: &restartDelay},
+		},
+		HealthCheck: &composeTypes.HealthCheckConfig{
+			Test: []string{"CMD", "true"}, Interval: &healthInterval,
+		},
+		Volumes: []composeTypes.ServiceVolumeConfig{
+			{Type: "bind", Source: "/tmp", Target: "/host-tmp", Bind: &composeTypes.ServiceVolumeBind{}},
+		},
+	}, map[string]composeTypes.NetworkConfig{}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	created, err := apiClient.ServiceCreate(ctx, client.ServiceCreateOptions{Spec: spec})
 	if err != nil {
@@ -124,6 +169,15 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 
 	desired := clone.New(&spec)
 	desired.TaskTemplate.ContainerSpec.Args = []string{"sleep", "500"}
+	legacyHash := legacySwarmHash(t, desired.TaskTemplate)
+
+	if err := ResolveSwarmTaskNetworkIDs(ctx, apiClient, &desired.TaskTemplate); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(desired.TaskTemplate.Networks) != 1 || desired.TaskTemplate.Networks[0].Target != createdNetwork.ID {
+		t.Fatalf("network targets submitted to Swarm = %+v, want %s", desired.TaskTemplate.Networks, createdNetwork.ID)
+	}
 
 	hash, err := SwarmTaskSpecHash(desired.TaskTemplate)
 	if err != nil {
@@ -133,7 +187,7 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 	handover := SwarmHandover{
 		Record:    Record{ID: "integration-handover", Stack: stack},
 		ServiceID: created.ID, PredecessorTaskID: oldTask.ID, ServiceVersion: current.Service.Version.Index,
-		TaskTemplateHash: hash, DesiredImage: desired.TaskTemplate.ContainerSpec.Image,
+		TaskTemplateHash: hash, TaskTemplateHashVersion: SwarmTaskSpecHashVersion, DesiredImage: desired.TaskTemplate.ContainerSpec.Image,
 	}
 	if err := CreateSwarmHandover(ctx, apiClient, &handover); err != nil {
 		t.Fatal(err)
@@ -160,7 +214,7 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := SwarmUpdateError(handover, current.Service); err != nil {
+	if err := SwarmUpdateError(ctx, handover, current.Service, nil); err != nil {
 		beforeJSON, _ := json.Marshal(desired.TaskTemplate)
 		afterJSON, _ := json.Marshal(current.Service.Spec.TaskTemplate)
 		t.Fatalf("desired service was not recognized: %v\nbefore: %s\nafter: %s", err, beforeJSON, afterJSON)
@@ -168,6 +222,23 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 
 	if matches, err := SwarmTaskMatches(handover, current.Service, newTask); err != nil || !matches {
 		t.Fatalf("successor does not match: %v, %v", matches, err)
+	}
+
+	// Older releases store an unnormalized hash without a version.
+	legacy := handover
+	legacy.TaskTemplateHash = legacyHash
+	legacy.TaskTemplateHashVersion = 0
+
+	lookup := func(ctx context.Context) (map[string]string, error) {
+		return SwarmNetworkNames(ctx, apiClient, current.Service.Spec.TaskTemplate)
+	}
+
+	if err := SwarmUpdateError(ctx, legacy, current.Service, lookup); err != nil {
+		t.Fatalf("legacy handover was not recognized: %v", err)
+	}
+
+	if matches, err := SwarmTaskMatches(legacy, current.Service, newTask); err != nil || !matches {
+		t.Fatalf("legacy successor does not match: %v, %v", matches, err)
 	}
 
 	pending, err := LoadSwarmHandover(ctx, apiClient, created.ID)
@@ -207,7 +278,7 @@ func TestSwarmHandoverDockerIntegration(t *testing.T) {
 		}
 	}
 
-	if err := SwarmUpdateError(handover, current.Service); err == nil {
+	if err := SwarmUpdateError(ctx, handover, current.Service, nil); err == nil {
 		t.Fatal("rolled-back service was confirmed as the desired update")
 	}
 

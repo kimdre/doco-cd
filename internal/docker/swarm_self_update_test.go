@@ -13,6 +13,7 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/docker/cli/cli/command"
+	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 	metricdto "github.com/prometheus/client_model/go"
@@ -68,6 +69,14 @@ func (c *swarmSelfUpdateClient) ServiceInspect(context.Context, string, client.S
 	return client.ServiceInspectResult{Service: c.service}, c.serviceErr
 }
 
+func (c *swarmSelfUpdateClient) NetworkInspect(_ context.Context, name string, opts client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
+	if name != "self_default" || opts.Scope != "swarm" {
+		return client.NetworkInspectResult{}, errdefs.ErrNotFound
+	}
+
+	return client.NetworkInspectResult{Network: network.Inspect{Network: network.Network{ID: "self-network-id", Name: name}}}, nil
+}
+
 type swarmSelfUpdateCLI struct {
 	command.Cli
 	apiClient client.APIClient
@@ -85,7 +94,10 @@ func prepareTestSwarmSelfUpdate(t *testing.T) (*swarmSelfUpdateClient, *selfupda
 	ConfigureSelfUpdate(options)
 
 	apiClient := &swarmSelfUpdateClient{}
-	desired := swarm.ServiceSpec{TaskTemplate: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{Image: "busybox:latest"}}}
+	desired := swarm.ServiceSpec{TaskTemplate: swarm.TaskSpec{
+		ContainerSpec: &swarm.ContainerSpec{Image: "busybox:latest"},
+		Networks:      []swarm.NetworkAttachmentConfig{{Target: "self_default"}},
+	}}
 	req := runtimeDeployRequest{request: DeployRequest{
 		DockerCLI: swarmSelfUpdateCLI{apiClient: apiClient}, DeployConfig: &deploy.Config{Name: "self"},
 		LatestCommit: "original-commit", RepositoryName: "example.com/owner/repo",
@@ -100,6 +112,14 @@ func prepareTestSwarmSelfUpdate(t *testing.T) (*swarmSelfUpdateClient, *selfupda
 	if desired.Labels[selfupdate.SwarmHandoverLabel] != handover.Record.ID ||
 		desired.TaskTemplate.ContainerSpec.Labels[selfupdate.SwarmHandoverLabel] != "" {
 		t.Fatal("handover marker was not confined to service metadata")
+	}
+
+	if got := desired.TaskTemplate.Networks[0].Target; got != "self-network-id" {
+		t.Fatalf("network target submitted to Swarm = %s, want self-network-id", got)
+	}
+
+	if err := selfupdate.SwarmUpdateError(t.Context(), *handover, swarm.Service{Spec: desired}, nil); err != nil {
+		t.Fatalf("submitted task spec does not match the handover: %v", err)
 	}
 
 	return apiClient, handover
