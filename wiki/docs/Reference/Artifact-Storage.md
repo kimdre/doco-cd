@@ -97,7 +97,8 @@ The source directory is organized by source type and source name, and contains t
     ```
 
     - `mirror` is a bare Git mirror used to resolve revisions. It is never checked out directly.
-      Its packfiles are [compacted](#git-mirror-compaction) automatically.
+      Its packfiles are [compacted](#git-mirror-compaction) automatically, and a corrupt mirror is
+      [cloned again](#git-mirror-repair).
     - `artifacts/<revision>` is an immutable export of a Git tree. Deployments use this directory,
       allowing multiple revisions of the same source to be deployed in parallel.
     - `mirror.lock`, `<revision>.lock`, `<revision>.publish.lock` and `submodules/<url-hash>.lock` coordinate access
@@ -360,3 +361,26 @@ repack of 3 mirrors: 2 compacted, 1 skipped_busy; packfiles 22.2 MiB -> 12.1 MiB
 
 The compactions are counted in `doco_cd_git_mirror_compactions_total` with the `mode` label set to `repack` or
 `copy`. The consolidation after a fetch is counted with `mode="copy"` as well.
+
+## Git Mirror Repair
+
+A Git mirror can become corrupt, e.g. when doco-cd stops during a fetch or the disk runs full. When a fetch into a
+mirror fails with an error that points to corruption, doco-cd deletes the mirror and clones the repository again
+in the same run. Other fetch errors (e.g. network or authentication errors) leave the mirror untouched, and the next
+fetch tries again. The mirrors of submodules are repaired the same way.
+
+Each repair is logged as a warning (`bare mirror corruption detected, re-cloning`) with the repository, the reason
+and the fetch error. Repairs are counted in the `doco_cd_git_mirror_repairs_total`
+[Prometheus metric](../Endpoints/Metrics.md) with one of the following `reason` labels:
+
+| Reason                | Meaning                                                                                                         |
+|-----------------------|-----------------------------------------------------------------------------------------------------------------|
+| `empty_packfile`      | The remote sent no objects although doco-cd asked for some. The refs and objects of the mirror no longer match. |
+| `object_not_found`    | An object that a ref or another object points to is missing from the mirror.                                    |
+| `reference_not_found` | A ref that the mirror needs is missing.                                                                         |
+| `invalid_reference`   | A ref in the mirror is invalid.                                                                                 |
+| `ref_file_corrupt`    | A ref file or the `packed-refs` file of the mirror is empty, malformed or has duplicate entries.                |
+
+A repair is counted once the old mirror is deleted, even if the new clone fails. In that case, the next poll or
+webhook run clones the repository into the empty path. If a mirror is repaired again and again, check the disk
+and the remote repository.

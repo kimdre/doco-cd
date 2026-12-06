@@ -127,7 +127,7 @@ func cloneOrFetchBareMirrorLocked(
 
 	if err := fetchRepositoryLocked(repo, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth); err != nil {
 		if !isRefNamespaceError(err) && IsCorruptionError(err) {
-			return repairBareMirrorLocked(path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth, log)
+			return repairBareMirrorLocked(log, err, path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
 		}
 
 		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
@@ -258,14 +258,30 @@ func cloneBareWithRetry(path string, opts *git.CloneOptions) (*git.Repository, e
 // bare mirrors have nothing to check out, so a successful fetch is
 // already the strongest in-place repair signal available; if the fetch
 // itself reported corruption, re-cloning is the only remaining option.
-func repairBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int, log *slog.Logger) (*git.Repository, error) {
+// cause is the fetch error that IsCorruptionError matched.
+func repairBareMirrorLocked(
+	log *slog.Logger, cause error,
+	path, url, ref string,
+	skipTLSVerify bool, proxyOpts transport.ProxyOptions,
+	auth transport.AuthMethod, depth int,
+) (*git.Repository, error) {
+	repository := GetRepoName(url)
+	reason := corruptionReason(cause)
+
 	log.Warn("bare mirror corruption detected, re-cloning",
+		slog.String("repository", repository),
+		slog.String("reason", reason),
 		slog.String("path", path),
-		slog.String("url", url))
+		slog.String("url", url),
+		slog.String("error", FormatGitErrorMessage(cause)))
 
 	if err := os.RemoveAll(filepath.Clean(path)); err != nil {
 		return nil, fmt.Errorf("failed to remove corrupted bare mirror at %s: %w", path, err)
 	}
+
+	// Count the repair once the old mirror is gone. A failed re-clone still
+	// counts, because the next poll starts from an empty mirror path.
+	notifyMirrorRepairObserver(repository, reason)
 
 	repo, err := cloneBareMirrorLocked(path, url, ref, skipTLSVerify, proxyOpts, auth, depth)
 	if err != nil {

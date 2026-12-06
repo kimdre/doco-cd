@@ -19,6 +19,10 @@ func init() {
 		GitMirrorLockHeldDuration.WithLabelValues(mode).Observe(held.Seconds())
 	})
 
+	gitInternal.SetMirrorRepairObserver(func(repository, reason string) {
+		GitMirrorRepairsTotal.WithLabelValues(repository, reason).Inc()
+	})
+
 	prometheus.MustRegister(
 		AppInfo,
 		PollTotal, PollErrors, PollDuration,
@@ -34,6 +38,7 @@ func init() {
 		ScheduledRunDuration, ScheduledRunsActive,
 		McpRequestsTotal, McpErrorsTotal, McpRequestDuration,
 		GitMirrorPacks, GitMirrorSizeBytes, GitMirrorCompactionsTotal, GitMirrorCompactionDuration,
+		GitMirrorRepairsTotal,
 		ArtifactGCRemovedTotal, ArtifactGCKept,
 		SourceGCEvictedTotal,
 		serviceStates,
@@ -257,6 +262,11 @@ var (
 		Help:      "Duration of bare git mirror packfile compactions by mode in seconds",
 		Buckets:   prometheus.ExponentialBuckets(0.05, 2, 12),
 	}, []string{"repository", "mode"})
+	GitMirrorRepairsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: MetricsNamespace,
+		Name:      "git_mirror_repairs_total",
+		Help:      "Total number of corrupt bare git mirrors that were deleted for a re-clone, by corruption reason",
+	}, []string{"repository", "reason"})
 	ServiceDesiredTasks = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: MetricsNamespace,
 		Name:      "service_desired_tasks",

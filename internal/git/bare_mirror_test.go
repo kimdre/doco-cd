@@ -3,10 +3,17 @@ package git_test
 import (
 	"bytes"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/cgi" //nolint:gosec // The test serves git http-backend through CGI. Modern Go is not affected by Httpoxy.
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	gogit "github.com/go-git/go-git/v5"
@@ -402,6 +409,10 @@ func TestCloneOrUpdateBareMirror_RepairsCorruptionModes(t *testing.T) {
 				t.Fatalf("expected corruption repair to be triggered, log output = %q", logBuf.String())
 			}
 
+			if !strings.Contains(logBuf.String(), "reason=") || strings.Contains(logBuf.String(), "reason="+git.CorruptionReasonUnknown) {
+				t.Fatalf("expected a known corruption reason in the repair log, log output = %q", logBuf.String())
+			}
+
 			repairedHash, err := git.GetLatestCommit(repairedRepo, git.MainBranch)
 			if err != nil {
 				t.Fatalf("GetLatestCommit() after repair error = %v", err)
@@ -411,5 +422,117 @@ func TestCloneOrUpdateBareMirror_RepairsCorruptionModes(t *testing.T) {
 				t.Fatalf("repaired mirror commit = %s, want %s", repairedHash, originHash)
 			}
 		})
+	}
+}
+
+// TestCloneOrUpdateBareMirror_RepairsEmptyPackfile reproduces issue #2286.
+// The server sends no packfile for incremental fetches, so every update of
+// the existing mirror fails with "empty packfile". The mirror must be
+// deleted and re-cloned on the first failure, and the repair must be
+// reported with the empty_packfile reason.
+// The test is not parallel because it sets the global repair observer.
+func TestCloneOrUpdateBareMirror_RepairsEmptyPackfile(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("empty packfile test requires the git executable: %v", err)
+	}
+
+	root := t.TempDir()
+	srcPath := filepath.Join(root, "repo.git")
+	srcRepo := initLocalTestRepo(t, srcPath)
+
+	backend := &cgi.Handler{
+		Path: gitPath,
+		Args: []string{"http-backend"},
+		Env:  []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"},
+	}
+
+	var emptyPacks atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/git-upload-pack") {
+			body, readErr := io.ReadAll(req.Body)
+			if readErr != nil {
+				http.Error(w, readErr.Error(), http.StatusBadRequest)
+
+				return
+			}
+
+			// Only an update of an existing mirror sends "have" lines. A clone
+			// sends none, so the initial clone and the re-clone get a real pack.
+			if bytes.Contains(body, []byte("have ")) {
+				emptyPacks.Add(1)
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+				_, _ = io.WriteString(w, "0008NAK\n")
+
+				return
+			}
+
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			req.ContentLength = int64(len(body))
+		}
+
+		backend.ServeHTTP(w, req)
+	}))
+	t.Cleanup(server.Close)
+
+	url := server.URL + "/repo.git"
+	mirrorPath := filepath.Join(t.TempDir(), "mirror")
+
+	if _, err := git.CloneOrUpdateBareMirror(nil, url, git.MainBranch, mirrorPath,
+		false, "", "", false, transport.ProxyOptions{}, 0); err != nil {
+		t.Fatalf("initial CloneOrUpdateBareMirror() error = %v", err)
+	}
+
+	newHash := commitLocalTestFile(t, srcRepo, srcPath, "README.md", "updated\n", "update")
+
+	type repair struct{ repository, reason string }
+
+	var (
+		repairsMu sync.Mutex
+		repairs   []repair
+	)
+
+	git.SetMirrorRepairObserver(func(repository, reason string) {
+		repairsMu.Lock()
+		defer repairsMu.Unlock()
+
+		repairs = append(repairs, repair{repository: repository, reason: reason})
+	})
+	t.Cleanup(func() { git.SetMirrorRepairObserver(nil) })
+
+	var logBuf bytes.Buffer
+
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	repairedRepo, err := git.CloneOrUpdateBareMirror(log, url, git.MainBranch, mirrorPath,
+		false, "", "", false, transport.ProxyOptions{}, 0)
+	if err != nil {
+		t.Fatalf("update CloneOrUpdateBareMirror() error = %v, log output = %q", err, logBuf.String())
+	}
+
+	if emptyPacks.Load() == 0 {
+		t.Fatal("expected the update to request an incremental pack")
+	}
+
+	if !strings.Contains(logBuf.String(), "reason="+git.CorruptionReasonEmptyPackfile) {
+		t.Fatalf("expected an empty_packfile repair, log output = %q", logBuf.String())
+	}
+
+	repairedHash, err := git.GetLatestCommit(repairedRepo, git.MainBranch)
+	if err != nil {
+		t.Fatalf("GetLatestCommit() after repair error = %v", err)
+	}
+
+	if repairedHash != newHash.String() {
+		t.Fatalf("repaired mirror commit = %s, want %s", repairedHash, newHash)
+	}
+
+	repairsMu.Lock()
+	defer repairsMu.Unlock()
+
+	want := repair{repository: git.GetRepoName(url), reason: git.CorruptionReasonEmptyPackfile}
+	if len(repairs) != 1 || repairs[0] != want {
+		t.Fatalf("observed repairs = %+v, want [%+v]", repairs, want)
 	}
 }

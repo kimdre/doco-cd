@@ -10,6 +10,7 @@ import (
 
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
@@ -32,6 +33,15 @@ func TestIsCorruptionError(t *testing.T) {
 		{name: "duplicated packed ref", err: dotgit.ErrPackedRefsDuplicatedRef, want: true},
 		{name: "symbolic ref target not found", err: dotgit.ErrSymRefTargetNotFound, want: true},
 		{name: "wrapped message fallback", err: errors.New("fetch failed: reference not found"), want: true},
+		{name: "empty packfile", err: packfile.ErrEmptyPackfile, want: true},
+		{name: "wrapped empty packfile", err: fmt.Errorf("compatibility fetch failed: %w", packfile.ErrEmptyPackfile), want: true},
+		{
+			name: "empty packfile joined with missing remote ref",
+			err:  errors.Join(packfile.ErrEmptyPackfile, errMissingRemoteRef),
+			want: true,
+		},
+		{name: "empty packfile message fallback", err: errors.New("fetch failed: empty packfile"), want: true},
+		{name: "missing remote ref only", err: errMissingRemoteRef, want: false},
 		{name: "other error", err: ErrMissingAuthToken, want: false},
 	}
 
@@ -41,6 +51,72 @@ func TestIsCorruptionError(t *testing.T) {
 				t.Fatalf("IsCorruptionError(%v)=%v want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// errMissingRemoteRef has the message of gogit.NoMatchingRefSpecError.
+// The real type has an unexported refspec field, and its zero value panics in Error().
+var errMissingRemoteRef = errors.New(`couldn't find remote ref "refs/tags/main"`)
+
+func TestCorruptionReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "nil error", err: nil, want: CorruptionReasonUnknown},
+		{name: "not a corruption error", err: ErrMissingAuthToken, want: CorruptionReasonUnknown},
+		{name: "empty packfile", err: packfile.ErrEmptyPackfile, want: CorruptionReasonEmptyPackfile},
+		{
+			// The issue #2286 error: the broad fetch fails with an empty packfile and
+			// the tag fallback cannot find the ref. The packfile is the cause.
+			name: "empty packfile joined with missing remote ref",
+			err: errors.Join(
+				fmt.Errorf("compatibility fetch failed: %w", packfile.ErrEmptyPackfile),
+				errMissingRemoteRef,
+			),
+			want: CorruptionReasonEmptyPackfile,
+		},
+		{
+			// A sentinel match wins over an earlier class that only matches by text.
+			name: "sentinel before message pattern",
+			err:  fmt.Errorf("empty packfile hint: %w", plumbing.ErrObjectNotFound),
+			want: CorruptionReasonObjectNotFound,
+		},
+		{name: "object not found", err: plumbing.ErrObjectNotFound, want: CorruptionReasonObjectNotFound},
+		{name: "reference not found", err: plumbing.ErrReferenceNotFound, want: CorruptionReasonReferenceNotFound},
+		{name: "invalid reference", err: ErrInvalidReference, want: CorruptionReasonInvalidReference},
+		{name: "empty ref file", err: dotgit.ErrEmptyRefFile, want: CorruptionReasonRefFileCorrupt},
+		{name: "malformed packed refs", err: dotgit.ErrPackedRefsBadFormat, want: CorruptionReasonRefFileCorrupt},
+		{name: "message fallback", err: errors.New("lookup: object not found"), want: CorruptionReasonObjectNotFound},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := corruptionReason(tt.err); got != tt.want {
+				t.Fatalf("corruptionReason(%v)=%q want %q", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSetMirrorRepairObserver_NilResetsToNoop(t *testing.T) {
+	var calls int
+
+	SetMirrorRepairObserver(func(string, string) { calls++ })
+	t.Cleanup(func() { SetMirrorRepairObserver(nil) })
+
+	notifyMirrorRepairObserver("example.com/owner/repo", CorruptionReasonEmptyPackfile)
+
+	if calls != 1 {
+		t.Fatalf("observer calls = %d, want 1", calls)
+	}
+
+	SetMirrorRepairObserver(nil)
+	notifyMirrorRepairObserver("example.com/owner/repo", CorruptionReasonEmptyPackfile)
+
+	if calls != 1 {
+		t.Fatalf("observer calls after reset = %d, want 1", calls)
 	}
 }
 

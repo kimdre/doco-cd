@@ -217,6 +217,7 @@ func TestGitMirrorMetricsAreRegistered(t *testing.T) {
 	GitMirrorCompactionsTotal.WithLabelValues("example.com/owner/registered", string(gitInternal.MirrorCompactionCopy),
 		gitInternal.MirrorCompactionCompacted).Inc()
 	GitMirrorCompactionDuration.WithLabelValues("example.com/owner/registered", string(gitInternal.MirrorCompactionCopy)).Observe(0.1)
+	GitMirrorRepairsTotal.WithLabelValues("example.com/owner/registered", gitInternal.CorruptionReasonEmptyPackfile).Inc()
 
 	metricFamilies, err := clientPrometheus.DefaultGatherer.Gather()
 	if err != nil {
@@ -232,6 +233,7 @@ func TestGitMirrorMetricsAreRegistered(t *testing.T) {
 		"doco_cd_git_mirror_size_bytes",
 		"doco_cd_git_mirror_compactions_total",
 		"doco_cd_git_mirror_compaction_duration_seconds",
+		"doco_cd_git_mirror_repairs_total",
 	} {
 		if !slices.Contains(metricNames, expectedName) {
 			t.Errorf("expected gathered metrics to contain %q", expectedName)
