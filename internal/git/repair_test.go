@@ -3,6 +3,7 @@ package git
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,8 @@ import (
 
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
+	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
@@ -32,6 +35,68 @@ func TestIsCorruptionError(t *testing.T) {
 		{name: "duplicated packed ref", err: dotgit.ErrPackedRefsDuplicatedRef, want: true},
 		{name: "symbolic ref target not found", err: dotgit.ErrSymRefTargetNotFound, want: true},
 		{name: "wrapped message fallback", err: errors.New("fetch failed: reference not found"), want: true},
+		{name: "empty packfile", err: packfile.ErrEmptyPackfile, want: true},
+		{name: "wrapped empty packfile", err: fmt.Errorf("compatibility fetch failed: %w", packfile.ErrEmptyPackfile), want: true},
+		{
+			name: "empty packfile joined with missing remote ref",
+			err:  errors.Join(packfile.ErrEmptyPackfile, errMissingRemoteRef),
+			want: true,
+		},
+		{name: "empty packfile text alone", err: errors.New("fetch failed: empty packfile"), want: false},
+		{
+			name: "authentication failure mentioning an empty packfile",
+			err:  fmt.Errorf("%w: empty packfile", transport.ErrAuthenticationRequired),
+			want: false,
+		},
+		{
+			name: "missing remote repository mentioning a missing reference",
+			err:  fmt.Errorf("%w: reference not found", transport.ErrRepositoryNotFound),
+			want: false,
+		},
+		{
+			name: "empty packfile followed by a network failure",
+			err: errors.Join(
+				packfile.ErrEmptyPackfile,
+				&url.Error{Op: "Get", URL: "https://example.com/repo.git", Err: errors.New("connection reset")},
+			),
+			want: false,
+		},
+		{
+			name: "remote error line mentioning a missing object",
+			err:  fmt.Errorf("fetch failed: %w", &pktline.ErrorLine{Text: "upload-pack: object not found"}),
+			want: false,
+		},
+		{
+			name: "remote sideband error mentioning a missing object",
+			err:  fmt.Errorf("fetch failed: %w", errors.New("unexpected error: upload-pack: object not found")),
+			want: false,
+		},
+		{
+			name: "formatted sideband error mentioning a missing reference",
+			err:  fmt.Errorf("zlib reset error: %s", errors.New("unexpected error: reference not found")),
+			want: false,
+		},
+		{
+			name: "empty packfile joined with a sideband error",
+			err:  errors.Join(packfile.ErrEmptyPackfile, errors.New("unexpected error: pack-objects died")),
+			want: false,
+		},
+		{
+			name: "unknown sideband channel",
+			err:  errors.New("unknown channel \x04object not found"),
+			want: false,
+		},
+		{
+			name: "unexpected client error with a missing object",
+			err:  plumbing.NewUnexpectedError(plumbing.ErrObjectNotFound),
+			want: true,
+		},
+		{
+			name: "empty remote repository joined with an empty packfile",
+			err:  errors.Join(packfile.ErrEmptyPackfile, transport.ErrEmptyRemoteRepository),
+			want: false,
+		},
+		{name: "missing remote ref only", err: errMissingRemoteRef, want: false},
 		{name: "other error", err: ErrMissingAuthToken, want: false},
 	}
 
@@ -41,6 +106,72 @@ func TestIsCorruptionError(t *testing.T) {
 				t.Fatalf("IsCorruptionError(%v)=%v want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// errMissingRemoteRef has the message of gogit.NoMatchingRefSpecError.
+// The real type has an unexported refspec field, and its zero value panics in Error().
+var errMissingRemoteRef = errors.New(`couldn't find remote ref "refs/tags/main"`)
+
+func TestCorruptionReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "nil error", err: nil, want: CorruptionReasonUnknown},
+		{name: "not a corruption error", err: ErrMissingAuthToken, want: CorruptionReasonUnknown},
+		{name: "empty packfile", err: packfile.ErrEmptyPackfile, want: CorruptionReasonEmptyPackfile},
+		{
+			// The issue #2286 error: the broad fetch fails with an empty packfile and
+			// the tag fallback cannot find the ref. The packfile is the cause.
+			name: "empty packfile joined with missing remote ref",
+			err: errors.Join(
+				fmt.Errorf("compatibility fetch failed: %w", packfile.ErrEmptyPackfile),
+				errMissingRemoteRef,
+			),
+			want: CorruptionReasonEmptyPackfile,
+		},
+		{
+			// A sentinel match wins over an earlier class that only matches by text.
+			name: "sentinel before message pattern",
+			err:  fmt.Errorf("object not found hint: %w", plumbing.ErrReferenceNotFound),
+			want: CorruptionReasonReferenceNotFound,
+		},
+		{name: "object not found", err: plumbing.ErrObjectNotFound, want: CorruptionReasonObjectNotFound},
+		{name: "reference not found", err: plumbing.ErrReferenceNotFound, want: CorruptionReasonReferenceNotFound},
+		{name: "invalid reference", err: ErrInvalidReference, want: CorruptionReasonInvalidReference},
+		{name: "empty ref file", err: dotgit.ErrEmptyRefFile, want: CorruptionReasonRefFileCorrupt},
+		{name: "malformed packed refs", err: dotgit.ErrPackedRefsBadFormat, want: CorruptionReasonRefFileCorrupt},
+		{name: "message fallback", err: errors.New("lookup: object not found"), want: CorruptionReasonObjectNotFound},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := corruptionReason(tt.err); got != tt.want {
+				t.Fatalf("corruptionReason(%v)=%q want %q", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSetMirrorRepairObserver_NilResetsToNoop(t *testing.T) {
+	var calls int
+
+	SetMirrorRepairObserver(func(string, string) { calls++ })
+	t.Cleanup(func() { SetMirrorRepairObserver(nil) })
+
+	notifyMirrorRepairObserver("example.com/owner/repo", CorruptionReasonEmptyPackfile)
+
+	if calls != 1 {
+		t.Fatalf("observer calls = %d, want 1", calls)
+	}
+
+	SetMirrorRepairObserver(nil)
+	notifyMirrorRepairObserver("example.com/owner/repo", CorruptionReasonEmptyPackfile)
+
+	if calls != 1 {
+		t.Fatalf("observer calls after reset = %d, want 1", calls)
 	}
 }
 

@@ -126,8 +126,10 @@ func cloneOrFetchBareMirrorLocked(
 	}
 
 	if err := fetchRepositoryLocked(repo, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth); err != nil {
-		if !isRefNamespaceError(err) && IsCorruptionError(err) {
-			return repairBareMirrorLocked(path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth, log)
+		if !isRefNamespaceError(err) {
+			if reason := corruptionReason(err); reason != CorruptionReasonUnknown {
+				return repairBareMirrorLocked(log, err, reason, path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
+			}
 		}
 
 		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
@@ -253,19 +255,27 @@ func cloneBareWithRetry(path string, opts *git.CloneOptions) (*git.Repository, e
 	return repo, nil
 }
 
-// repairBareMirrorLocked recovers from a corrupted bare mirror by re-cloning
-// it. Unlike repairRepositoryLocked, it never attempts an in-place checkout repair:
-// bare mirrors have nothing to check out, so a successful fetch is
-// already the strongest in-place repair signal available; if the fetch
-// itself reported corruption, re-cloning is the only remaining option.
-func repairBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int, log *slog.Logger) (*git.Repository, error) {
+// repairBareMirrorLocked re-clones a bare mirror after its fetch reported corruption.
+func repairBareMirrorLocked(
+	log *slog.Logger, cause error,
+	reason, path, url, ref string,
+	skipTLSVerify bool, proxyOpts transport.ProxyOptions,
+	auth transport.AuthMethod, depth int,
+) (*git.Repository, error) {
+	repository := GetRepoName(url)
+
 	log.Warn("bare mirror corruption detected, re-cloning",
+		slog.String("repository", repository),
+		slog.String("reason", reason),
 		slog.String("path", path),
-		slog.String("url", url))
+		slog.String("error", FormatGitErrorMessage(cause)))
 
 	if err := os.RemoveAll(filepath.Clean(path)); err != nil {
 		return nil, fmt.Errorf("failed to remove corrupted bare mirror at %s: %w", path, err)
 	}
+
+	// Count deletions, not successful clones. A failed re-clone still counts.
+	notifyMirrorRepairObserver(repository, reason)
 
 	repo, err := cloneBareMirrorLocked(path, url, ref, skipTLSVerify, proxyOpts, auth, depth)
 	if err != nil {
