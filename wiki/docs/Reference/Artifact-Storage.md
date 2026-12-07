@@ -364,10 +364,11 @@ The compactions are counted in `doco_cd_git_mirror_compactions_total` with the `
 
 ## Git Mirror Repair
 
-A Git mirror can become corrupt, e.g. when doco-cd stops during a fetch or the disk runs full. When a fetch into a
+A Git mirror can become corrupt, for example when doco-cd stops during a fetch or the disk fills up. When a fetch into a
 mirror fails with an error that points to corruption, doco-cd deletes the mirror and clones the repository again
-in the same run. Other fetch errors (e.g. network or authentication errors) leave the mirror untouched, and the next
-fetch tries again. The mirrors of submodules are repaired the same way.
+in the same run. Recognized remote failures, such as network or authentication errors and error messages sent by the
+Git server, do not trigger this repair.
+The mirrors of submodules are repaired the same way.
 
 Each repair is logged as a warning (`bare mirror corruption detected, re-cloning`) with the repository, the reason
 and the fetch error. Repairs are counted in the `doco_cd_git_mirror_repairs_total`
@@ -375,12 +376,11 @@ and the fetch error. Repairs are counted in the `doco_cd_git_mirror_repairs_tota
 
 | Reason                | Meaning                                                                                                         |
 |-----------------------|-----------------------------------------------------------------------------------------------------------------|
-| `empty_packfile`      | The remote sent no objects although doco-cd asked for some. The refs and objects of the mirror no longer match. |
+| `empty_packfile`      | go-git reports that the fetch returned no pack data even though it requested objects.                          |
 | `object_not_found`    | An object that a ref or another object points to is missing from the mirror.                                    |
 | `reference_not_found` | A ref that the mirror needs is missing.                                                                         |
 | `invalid_reference`   | A ref in the mirror is invalid.                                                                                 |
 | `ref_file_corrupt`    | A ref file or the `packed-refs` file of the mirror is empty, malformed or has duplicate entries.                |
 
-A repair is counted once the old mirror is deleted, even if the new clone fails. In that case, the next poll or
-webhook run clones the repository into the empty path. If a mirror is repaired again and again, check the disk
-and the remote repository.
+A repair is counted once the old mirror is deleted, even if the new clone fails. The next poll or webhook run retries
+the repository update. If a mirror is repaired repeatedly, check the disk and the remote repository.

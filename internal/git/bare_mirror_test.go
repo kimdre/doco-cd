@@ -476,7 +476,7 @@ func TestCloneOrUpdateBareMirror_RepairsEmptyPackfile(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	url := server.URL + "/repo.git"
+	url := "http://mirror-user:mirror-password@" + server.Listener.Addr().String() + "/repo.git"
 	mirrorPath := filepath.Join(t.TempDir(), "mirror")
 
 	if _, err := git.CloneOrUpdateBareMirror(nil, url, git.MainBranch, mirrorPath,
@@ -517,6 +517,10 @@ func TestCloneOrUpdateBareMirror_RepairsEmptyPackfile(t *testing.T) {
 
 	if !strings.Contains(logBuf.String(), "reason="+git.CorruptionReasonEmptyPackfile) {
 		t.Fatalf("expected an empty_packfile repair, log output = %q", logBuf.String())
+	}
+
+	if strings.Contains(logBuf.String(), "mirror-password") {
+		t.Fatal("repair log contains the clone URL password")
 	}
 
 	repairedHash, err := git.GetLatestCommit(repairedRepo, git.MainBranch)

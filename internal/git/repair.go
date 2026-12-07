@@ -4,11 +4,13 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
+	"github.com/go-git/go-git/v5/plumbing/format/pktline"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 )
 
@@ -30,16 +32,12 @@ type corruptionClass struct {
 }
 
 // corruptionClasses lists the known corruption signatures. The order sets the
-// reported reason when one error matches more than one class. An empty
-// packfile comes first: its fetch error is often joined with a
-// NoMatchingRefSpecError from the tag fallback, and the packfile is the cause.
+// reported reason when one error matches more than one class.
 var corruptionClasses = []corruptionClass{
 	{
-		// The remote sent no objects although go-git asked for some. The local
-		// object store disagrees with its own refs, so later fetches fail the same way.
-		reason:   CorruptionReasonEmptyPackfile,
-		targets:  []error{packfile.ErrEmptyPackfile},
-		patterns: []string{"empty packfile"},
+		// Require the sentinel because remote error messages can contain the same text.
+		reason:  CorruptionReasonEmptyPackfile,
+		targets: []error{packfile.ErrEmptyPackfile},
 	},
 	{
 		reason:   CorruptionReasonObjectNotFound,
@@ -67,80 +65,94 @@ var corruptionClasses = []corruptionClass{
 	},
 }
 
-// IsCorruptionError checks if an error indicates repository corruption rather than a transient failure.
+// IsCorruptionError checks if an error indicates repository corruption.
+// It returns false for remote and connection failures, even if they contain a corruption error.
 func IsCorruptionError(err error) bool {
-	return matchCorruptionClass(err) != nil
+	return corruptionReason(err) != CorruptionReasonUnknown
 }
 
-// corruptionReason returns the reason label for a corruption error.
-// It returns CorruptionReasonUnknown when err does not match a known class.
+// corruptionReason returns the first matching reason, or CorruptionReasonUnknown
+// if the error does not justify a repair. Sentinels take priority over text.
 func corruptionReason(err error) string {
-	if class := matchCorruptionClass(err); class != nil {
-		return class.reason
-	}
-
-	return CorruptionReasonUnknown
-}
-
-// matchCorruptionClass returns the first corruption class that matches err.
-// Sentinel matches take priority over message patterns, because go-git can
-// wrap or join errors so that only their text stays available.
-func matchCorruptionClass(err error) *corruptionClass {
 	if err == nil {
-		return nil
+		return CorruptionReasonUnknown
 	}
 
-	for i := range corruptionClasses {
-		if slices.ContainsFunc(corruptionClasses[i].targets, func(target error) bool {
+	// A focused fetch can fail differently from its fallback. Keep the mirror
+	// if a remote failure would prevent a fresh clone.
+	if isRemoteFailure(err) {
+		return CorruptionReasonUnknown
+	}
+
+	for _, class := range corruptionClasses {
+		if slices.ContainsFunc(class.targets, func(target error) bool {
 			return errors.Is(err, target)
 		}) {
-			return &corruptionClasses[i]
+			return class.reason
 		}
 	}
 
 	msg := err.Error()
 
-	for i := range corruptionClasses {
-		if slices.ContainsFunc(corruptionClasses[i].patterns, func(pattern string) bool {
+	for _, class := range corruptionClasses {
+		if slices.ContainsFunc(class.patterns, func(pattern string) bool {
 			return strings.Contains(msg, pattern)
 		}) {
-			return &corruptionClasses[i]
+			return class.reason
 		}
 	}
 
-	return nil
+	return CorruptionReasonUnknown
 }
 
-// MirrorRepairObserver receives each automatic bare mirror repair.
+// sidebandErrorMarkers are the fixed parts of the go-git sideband demuxer errors.
+// These errors contain server text and have no error type. go-git can also format
+// them into other errors with %s, so the marker can be in the middle of the message.
+var sidebandErrorMarkers = []string{
+	"unexpected error: ", // Error channel message from the remote.
+	"unknown channel ",   // Sideband packet with an unknown channel byte.
+}
+
+// isRemoteFailure reports whether err comes from the remote or the connection to it.
+// Remote ERR lines and sideband errors contain server text, which can match a corruption pattern.
+func isRemoteFailure(err error) bool {
+	if _, ok := errors.AsType[*pktline.ErrorLine](err); ok {
+		return true
+	}
+
+	msg := err.Error()
+
+	if slices.ContainsFunc(sidebandErrorMarkers, func(marker string) bool {
+		return strings.Contains(msg, marker)
+	}) {
+		return true
+	}
+
+	return isNonRecoverableError(err) || isTransientError(err) ||
+		errors.Is(err, transport.ErrRepositoryNotFound) ||
+		errors.Is(err, transport.ErrEmptyRemoteRepository)
+}
+
+// MirrorRepairObserver runs after each automatic deletion of a corrupt bare mirror.
 // repository is the repository name and reason is one of the CorruptionReason constants.
 type MirrorRepairObserver func(repository, reason string)
 
-var (
-	mirrorRepairObserverMu sync.RWMutex
-	mirrorRepairObserver   MirrorRepairObserver = func(string, string) {}
-)
+var mirrorRepairObserver atomic.Pointer[MirrorRepairObserver]
 
 // SetMirrorRepairObserver configures an observer for automatic bare mirror repairs.
 // A nil observer turns reporting off.
 func SetMirrorRepairObserver(observer MirrorRepairObserver) {
-	mirrorRepairObserverMu.Lock()
-	defer mirrorRepairObserverMu.Unlock()
-
 	if observer == nil {
-		mirrorRepairObserver = func(string, string) {}
+		mirrorRepairObserver.Store(nil)
 
 		return
 	}
 
-	mirrorRepairObserver = observer
+	mirrorRepairObserver.Store(&observer)
 }
 
 func notifyMirrorRepairObserver(repository, reason string) {
-	mirrorRepairObserverMu.RLock()
-
-	observer := mirrorRepairObserver
-
-	mirrorRepairObserverMu.RUnlock()
-
-	observer(repository, reason)
+	if observer := mirrorRepairObserver.Load(); observer != nil {
+		(*observer)(repository, reason)
+	}
 }

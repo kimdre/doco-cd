@@ -3,6 +3,7 @@ package git
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
+	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
@@ -40,7 +42,60 @@ func TestIsCorruptionError(t *testing.T) {
 			err:  errors.Join(packfile.ErrEmptyPackfile, errMissingRemoteRef),
 			want: true,
 		},
-		{name: "empty packfile message fallback", err: errors.New("fetch failed: empty packfile"), want: true},
+		{name: "empty packfile text alone", err: errors.New("fetch failed: empty packfile"), want: false},
+		{
+			name: "authentication failure mentioning an empty packfile",
+			err:  fmt.Errorf("%w: empty packfile", transport.ErrAuthenticationRequired),
+			want: false,
+		},
+		{
+			name: "missing remote repository mentioning a missing reference",
+			err:  fmt.Errorf("%w: reference not found", transport.ErrRepositoryNotFound),
+			want: false,
+		},
+		{
+			name: "empty packfile followed by a network failure",
+			err: errors.Join(
+				packfile.ErrEmptyPackfile,
+				&url.Error{Op: "Get", URL: "https://example.com/repo.git", Err: errors.New("connection reset")},
+			),
+			want: false,
+		},
+		{
+			name: "remote error line mentioning a missing object",
+			err:  fmt.Errorf("fetch failed: %w", &pktline.ErrorLine{Text: "upload-pack: object not found"}),
+			want: false,
+		},
+		{
+			name: "remote sideband error mentioning a missing object",
+			err:  fmt.Errorf("fetch failed: %w", errors.New("unexpected error: upload-pack: object not found")),
+			want: false,
+		},
+		{
+			name: "formatted sideband error mentioning a missing reference",
+			err:  fmt.Errorf("zlib reset error: %s", errors.New("unexpected error: reference not found")),
+			want: false,
+		},
+		{
+			name: "empty packfile joined with a sideband error",
+			err:  errors.Join(packfile.ErrEmptyPackfile, errors.New("unexpected error: pack-objects died")),
+			want: false,
+		},
+		{
+			name: "unknown sideband channel",
+			err:  errors.New("unknown channel \x04object not found"),
+			want: false,
+		},
+		{
+			name: "unexpected client error with a missing object",
+			err:  plumbing.NewUnexpectedError(plumbing.ErrObjectNotFound),
+			want: true,
+		},
+		{
+			name: "empty remote repository joined with an empty packfile",
+			err:  errors.Join(packfile.ErrEmptyPackfile, transport.ErrEmptyRemoteRepository),
+			want: false,
+		},
 		{name: "missing remote ref only", err: errMissingRemoteRef, want: false},
 		{name: "other error", err: ErrMissingAuthToken, want: false},
 	}
@@ -80,8 +135,8 @@ func TestCorruptionReason(t *testing.T) {
 		{
 			// A sentinel match wins over an earlier class that only matches by text.
 			name: "sentinel before message pattern",
-			err:  fmt.Errorf("empty packfile hint: %w", plumbing.ErrObjectNotFound),
-			want: CorruptionReasonObjectNotFound,
+			err:  fmt.Errorf("object not found hint: %w", plumbing.ErrReferenceNotFound),
+			want: CorruptionReasonReferenceNotFound,
 		},
 		{name: "object not found", err: plumbing.ErrObjectNotFound, want: CorruptionReasonObjectNotFound},
 		{name: "reference not found", err: plumbing.ErrReferenceNotFound, want: CorruptionReasonReferenceNotFound},
