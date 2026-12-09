@@ -1,6 +1,6 @@
 module github.com/kimdre/doco-cd
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	github.com/bombsimon/wsl/v5/cmd/wsl
