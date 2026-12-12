@@ -55,6 +55,8 @@ linters:
             - io.Closer.Close
             - io.Writer.Write
             - strings.Builder.WriteString
+            - strings.Builder.WriteRune
+            - strings.Builder.WriteByte
         - name: unreachable-code
         - name: unused-parameter
         - name: var-declaration

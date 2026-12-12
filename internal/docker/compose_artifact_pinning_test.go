@@ -37,7 +37,7 @@ func writePinningTestFiles(t *testing.T, root string, files map[string]string) {
 			t.Fatal(err)
 		}
 
-		if err := os.WriteFile(path, []byte(content), filesystem.PermPublic); err != nil {
+		if err := os.WriteFile(path, []byte(content), filesystem.PermOwner); err != nil {
 			t.Fatal(err)
 		}
 	}

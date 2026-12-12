@@ -70,7 +70,7 @@ func (h *Handler) dockerCliForRequest(
 			errMsg = "unknown docker context: " + displayName
 		}
 
-		jobLog.Error(errMsg, logger.ErrAttr(err))
+		jobLog.Error("failed to resolve docker context", slog.String("context", displayName), logger.ErrAttr(err))
 		restapi.JSONError(w, errMsg, err.Error(), jobID, status)
 
 		return nil, "", false

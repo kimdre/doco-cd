@@ -396,7 +396,7 @@ func reportHealthFailure(
 // the second notification is dropped.
 func onError(w http.ResponseWriter, log *slog.Logger, errMsg string, details any, statusCode int, metadata notification.Metadata, cause error, notifier notification.Sender) {
 	prometheus.WebhookErrorsTotal.WithLabelValues(metadata.Repository).Inc()
-	log.Error(errMsg)
+	log.Error(errMsg) // #nosec G706 -- the JSON log handler escapes the message.
 	restAPI.JSONError(w,
 		errMsg,
 		details,
