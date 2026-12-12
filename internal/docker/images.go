@@ -43,7 +43,7 @@ const (
 	TestRemoteDockerImage = "docker:29-dind@sha256:637dfe00c0d4978768f4037864ecf8cb35f7a7ca6125f588fda21846f324141f"
 	// DefaultSwarmHelperImage is the image for Swarm helper jobs such as image-prune.
 	// The digest pins the image index for all supported platforms. Renovate updates it.
-	DefaultSwarmHelperImage = "docker:29-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c"
+	DefaultSwarmHelperImage = "docker:29-cli@sha256:eade43d42d61395f3378ab33afb671f8f31cdc1429a525341911346348173c35"
 )
 
 // resolveSwarmHelperImage returns the image for Swarm helper jobs.
