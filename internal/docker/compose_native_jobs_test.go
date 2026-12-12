@@ -251,7 +251,7 @@ jobs:
         - cron: "0 3 * * *"
 `
 
-	if err = os.WriteFile(composePath, []byte(composeYAML), filesystem.PermPublic); err != nil {
+	if err = os.WriteFile(composePath, []byte(composeYAML), filesystem.PermOwner); err != nil {
 		t.Fatal(err)
 	}
 

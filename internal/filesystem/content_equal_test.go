@@ -25,7 +25,7 @@ func writeTestTree(t *testing.T, root string, files map[string]string) {
 			t.Fatal(err)
 		}
 
-		if err := os.WriteFile(path, []byte(content), PermPublic); err != nil {
+		if err := os.WriteFile(path, []byte(content), PermOwner); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -61,7 +61,7 @@ func (h *Handler) ProjectApiHandler(w http.ResponseWriter, r *http.Request) {
 		containers, err := docker.GetProjectContainers(ctx, dockerCli, projectName)
 		if err != nil {
 			errMsg := "failed to get project: " + projectName
-			jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+			jobLog.With(logger.ErrAttr(err), slog.String("project", projectName)).Error("failed to get project")
 			restapi.JSONError(w, errMsg, err.Error(), jobID, http.StatusInternalServerError)
 
 			return
@@ -98,7 +98,7 @@ func (h *Handler) ProjectApiHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			errMsg := "failed to remove project: " + projectName
-			jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+			jobLog.With(logger.ErrAttr(err), slog.String("project", projectName)).Error("failed to remove project")
 			restapi.JSONError(w, errMsg, err.Error(), jobID, http.StatusInternalServerError)
 
 			return
@@ -234,7 +234,7 @@ func (h *Handler) ProjectActionApiHandler(w http.ResponseWriter, r *http.Request
 
 		if lookupErr, ok := errors.AsType[*controlplane.ProjectLookupError](err); ok {
 			errMsg := "failed to get project: " + projectName
-			jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+			jobLog.With(logger.ErrAttr(err), slog.String("project", projectName)).Error("failed to get project")
 			restapi.JSONError(w, errMsg, errors.Unwrap(lookupErr).Error(), jobID, http.StatusInternalServerError)
 
 			return
@@ -248,7 +248,7 @@ func (h *Handler) ProjectActionApiHandler(w http.ResponseWriter, r *http.Request
 		}
 
 		errMsg := "failed to " + action + " project"
-		jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+		jobLog.With(logger.ErrAttr(err), slog.String("action", action)).Error("project action failed")
 		restapi.JSONError(w, err, errMsg, jobID, http.StatusInternalServerError)
 
 		return
@@ -283,7 +283,7 @@ func (h *Handler) ProjectActionApiHandler(w http.ResponseWriter, r *http.Request
 		}
 
 		errMsg := "failed to " + action + " project"
-		jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+		jobLog.With(logger.ErrAttr(err), slog.String("action", action)).Error("project action failed")
 		restapi.JSONError(w, err, errMsg, jobID, http.StatusInternalServerError)
 
 		return

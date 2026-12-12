@@ -261,7 +261,7 @@ func TestSyncDirectoryContents_PreservesDestinationInode(t *testing.T) {
 		t.Fatalf("create src: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(src, "file.txt"), []byte("hello"), filesystem.PermPublic); err != nil {
+	if err := os.WriteFile(filepath.Join(src, "file.txt"), []byte("hello"), filesystem.PermOwner); err != nil {
 		t.Fatalf("write src file: %v", err)
 	}
 
@@ -293,7 +293,7 @@ func TestSyncDirectoryContents_RemovesStaleEntries(t *testing.T) {
 
 	// Write a stale file that must be removed during sync.
 	stale := filepath.Join(dst, "stale.txt")
-	if err := os.WriteFile(stale, []byte("old"), filesystem.PermPublic); err != nil {
+	if err := os.WriteFile(stale, []byte("old"), filesystem.PermOwner); err != nil {
 		t.Fatalf("write stale file: %v", err)
 	}
 
@@ -302,7 +302,7 @@ func TestSyncDirectoryContents_RemovesStaleEntries(t *testing.T) {
 		t.Fatalf("create src: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(src, "new.txt"), []byte("new"), filesystem.PermPublic); err != nil {
+	if err := os.WriteFile(filepath.Join(src, "new.txt"), []byte("new"), filesystem.PermOwner); err != nil {
 		t.Fatalf("write src file: %v", err)
 	}
 

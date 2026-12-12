@@ -431,7 +431,7 @@ func TestComposeLiveResourcesReadManifest_RejectsEscapingEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err = os.WriteFile(filepath.Join(live.dir, composeLiveManifestFile), content, filesystem.PermPublic); err != nil {
+	if err = os.WriteFile(filepath.Join(live.dir, composeLiveManifestFile), content, filesystem.PermOwner); err != nil {
 		t.Fatal(err)
 	}
 

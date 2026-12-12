@@ -69,7 +69,7 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 		}
 
 		errMsg := "failed to get stack: " + stackName
-		jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+		jobLog.With(logger.ErrAttr(err), slog.String("stack", stackName)).Error("failed to get stack")
 		restapi.JSONError(w, errMsg, err.Error(), jobID, http.StatusInternalServerError)
 
 		return
@@ -221,7 +221,7 @@ func (h *Handler) StackApiHandler(w http.ResponseWriter, r *http.Request) {
 		services, err := swarm.GetStackServices(ctx, dockerCli.Client(), stackName)
 		if err != nil {
 			errMsg := "failed to get stack: " + stackName
-			jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+			jobLog.With(logger.ErrAttr(err), slog.String("stack", stackName)).Error("failed to get stack")
 			restapi.JSONError(w, errMsg, err.Error(), jobID, http.StatusInternalServerError)
 
 			return
@@ -237,7 +237,7 @@ func (h *Handler) StackApiHandler(w http.ResponseWriter, r *http.Request) {
 		err := controlplane.RemoveStack(ctx, dockerCli, stackName, jobLog)
 		if err != nil {
 			errMsg := "failed to remove stack: " + stackName
-			jobLog.With(logger.ErrAttr(err)).Error(errMsg)
+			jobLog.With(logger.ErrAttr(err), slog.String("stack", stackName)).Error("failed to remove stack")
 			restapi.JSONError(w, errMsg, err.Error(), jobID, http.StatusInternalServerError)
 
 			return

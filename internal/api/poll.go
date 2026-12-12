@@ -105,7 +105,7 @@ func (h *Handler) TriggerPollHandler(w http.ResponseWriter, r *http.Request) {
 			detail = validationErr.Err.Error()
 		}
 
-		jobLog.Error(errMsg, logger.ErrAttr(err))
+		jobLog.Error("invalid poll request", slog.String("reason", errMsg), logger.ErrAttr(err))
 		restapi.JSONError(w, errMsg, detail, jobID, http.StatusBadRequest)
 
 		return
