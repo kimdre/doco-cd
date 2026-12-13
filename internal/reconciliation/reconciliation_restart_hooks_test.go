@@ -277,18 +277,32 @@ func TestRestartContainerRunsComposeLifecycleHooks(t *testing.T) {
 }
 
 // startupScanQueries lists fixed containers. All of them are unhealthy.
+// The containers in stopped are not running, and only a list with all=true returns them.
 type startupScanQueries struct {
 	RuntimeQueries
 
 	containers []container.Summary
+	stopped    map[string]bool
 }
 
-func (q startupScanQueries) ListManagedRepositoryContainers(context.Context, client.APIClient, string, bool) ([]container.Summary, error) {
-	return q.containers, nil
+func (q startupScanQueries) ListManagedRepositoryContainers(_ context.Context, _ client.APIClient, _ string, all bool) ([]container.Summary, error) {
+	if all {
+		return q.containers, nil
+	}
+
+	running := make([]container.Summary, 0, len(q.containers))
+
+	for _, c := range q.containers {
+		if !q.stopped[c.ID] {
+			running = append(running, c)
+		}
+	}
+
+	return running, nil
 }
 
-func (q startupScanQueries) InspectContainerState(context.Context, client.APIClient, string) (*container.State, error) {
-	return &container.State{Running: true, Health: &container.Health{Status: container.Unhealthy}}, nil
+func (q startupScanQueries) InspectContainerState(_ context.Context, _ client.APIClient, containerID string) (*container.State, error) {
+	return &container.State{Running: !q.stopped[containerID], Health: &container.Health{Status: container.Unhealthy}}, nil
 }
 
 func TestRestartUnhealthyContainersOnStartupRunsComposeLifecycleHooks(t *testing.T) {
@@ -330,7 +344,7 @@ func TestRestartUnhealthyContainersOnStartupRunsComposeLifecycleHooks(t *testing
 	req := DeployRequest{Logger: log, DeployConfigs: []*deployConfig.Config{dc}}
 	j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
 
-	j.restartUnhealthyContainersOnStartup(t.Context(), log, swarmEventNameCLI{client: apiClient}, false, []*deployConfig.Config{dc})
+	j.restartUnhealthyContainersOnStartup(t.Context(), log, "", swarmEventNameCLI{client: apiClient}, false, []*deployConfig.Config{dc})
 
 	// The hook runner is not a service replica. Only the service container restarts.
 	wantCalls := []string{"exec web-1 pre_stop", "restart web-1", "exec web-1 post_start"}
@@ -340,5 +354,113 @@ func TestRestartUnhealthyContainersOnStartupRunsComposeLifecycleHooks(t *testing
 
 	if len(loadedLabels) != 1 || loadedLabels[0][api.ServiceLabel] != "web" || loadedLabels[0]["name"] != "stack-a-web-1" {
 		t.Fatalf("hook loader got labels %v, want the container labels and its name", loadedLabels)
+	}
+}
+
+func TestRestartUnhealthyContainersOnStartupSkipsHeldAndStoppedContainers(t *testing.T) {
+	t.Parallel()
+
+	serviceLabels := map[string]string{
+		docker.DocoCDLabels.Deployment.Name: "stack-a",
+		api.ProjectLabel:                    "stack-a",
+		api.ServiceLabel:                    "web",
+	}
+
+	tests := []struct {
+		name    string
+		held    bool
+		stopped bool
+	}{
+		// A scheduled job stopped the service. Docker keeps its last health status.
+		{name: "held and stopped", held: true, stopped: true},
+		// The hold is active while the container still runs, for example during its stop.
+		{name: "held and running", held: true},
+		// The health status of a stopped container is stale.
+		{name: "stopped without hold", stopped: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			log := slog.New(slog.DiscardHandler)
+			apiClient := &restartHookClient{}
+
+			manager := &Manager{
+				notifier:       &recordingNotifier{},
+				deployments:    deploymentTracker{stacks: make(map[string]int)},
+				schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
+				runtimeQueries: startupScanQueries{
+					containers: []container.Summary{
+						{ID: "web-1", Names: []string{"/stack-a-web-1"}, Labels: serviceLabels},
+					},
+					stopped: map[string]bool{"web-1": tc.stopped},
+				},
+				loadHookService: func(context.Context, *slog.Logger, command.Cli, map[string]string) (types.ServiceConfig, bool) {
+					return types.ServiceConfig{Name: "web"}, true
+				},
+			}
+
+			if tc.held {
+				manager.MarkSchedulerStopHeld("", "stack-a", "web")
+			}
+
+			dc := deployConfig.New("stack-a", "main")
+			req := DeployRequest{Logger: log, DeployConfigs: []*deployConfig.Config{dc}}
+			j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
+
+			j.restartUnhealthyContainersOnStartup(t.Context(), log, "", swarmEventNameCLI{client: apiClient}, false, []*deployConfig.Config{dc})
+
+			if got := apiClient.recorded(); len(got) != 0 {
+				t.Fatalf("calls = %q, want no restart", got)
+			}
+		})
+	}
+}
+
+func TestFindMissingContainersOnStartupSkipsHeldStacks(t *testing.T) {
+	t.Parallel()
+
+	labelsFor := func(stack string) map[string]string {
+		return map[string]string{
+			docker.DocoCDLabels.Deployment.Name: stack,
+			api.ProjectLabel:                    stack,
+			api.ServiceLabel:                    "web",
+		}
+	}
+
+	log := slog.New(slog.DiscardHandler)
+
+	manager := &Manager{
+		schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
+		runtimeQueries: startupScanQueries{
+			containers: []container.Summary{
+				{ID: "held-web-1", Labels: labelsFor("stack-held")},
+				{ID: "stopped-web-1", Labels: labelsFor("stack-stopped")},
+				{ID: "running-web-1", Labels: labelsFor("stack-running")},
+			},
+			stopped: map[string]bool{"held-web-1": true, "stopped-web-1": true},
+		},
+	}
+	manager.MarkSchedulerStopHeld("", "stack-held", "web")
+
+	candidates := []*deployConfig.Config{
+		deployConfig.New("stack-held", "main"),
+		deployConfig.New("stack-stopped", "main"),
+		deployConfig.New("stack-running", "main"),
+	}
+	req := DeployRequest{Logger: log, DeployConfigs: candidates}
+	j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
+
+	missing := j.findMissingContainersOnStartup(t.Context(), log, "", swarmEventNameCLI{client: &restartHookClient{}}, candidates)
+
+	// Only the stopped stack without a scheduler hold is missing.
+	if len(missing) != 1 || missing[0].Name != "stack-stopped" {
+		names := make([]string, 0, len(missing))
+		for _, dc := range missing {
+			names = append(names, dc.Name)
+		}
+
+		t.Fatalf("missing = %q, want [stack-stopped]", names)
 	}
 }
