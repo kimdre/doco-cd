@@ -166,6 +166,16 @@ func (h *orchestrationHandler) PollHandler(ctx context.Context, pollJob *poll.Jo
 		}
 	}
 
+	globalThreshold := 1
+	if h.appConfig != nil {
+		globalThreshold = h.appConfig.AppriseNotifyPollFailureThreshold
+	}
+
+	// One tracker lives for the whole poll job, so it counts failures across
+	// runs. Manual runs through the API, MCP or signal take other paths and
+	// do not use it.
+	failureTracker := newPollFailureTracker(pollJob.Config.EffectiveNotifyAfterFailures(globalThreshold))
+
 	doRun := func(trigger string) {
 		logger.Debug("start poll job", slog.String("trigger", trigger))
 
@@ -174,7 +184,7 @@ func (h *orchestrationHandler) PollHandler(ctx context.Context, pollJob *poll.Jo
 			triggerReason = pollTriggerWatch
 		}
 
-		_, _ = h.controlPlaneRuns.RunConfiguredPoll(ctx, pollJob.Config, h.log.Logger, triggerReason)
+		_, _ = h.controlPlaneRuns.RunConfiguredPoll(withPollFailureTracker(ctx, failureTracker), pollJob.Config, h.log.Logger, triggerReason)
 
 		pollJob.LastRun = time.Now().Unix()
 
@@ -317,7 +327,9 @@ func watcherClosedFallback(ctx context.Context, logger *slog.Logger, configuredI
 	return fallbackInterval, false
 }
 
-func pollError(jobLog *slog.Logger, metadata notification.Metadata, err error, notifier notification.Sender) {
+func pollError(
+	jobLog *slog.Logger, metadata notification.Metadata, err error, notifier notification.Sender, tracker *pollFailureTracker,
+) {
 	prometheus.PollErrors.WithLabelValues(metadata.Repository).Inc()
 
 	if metadata.Stack != "" {
@@ -326,30 +338,30 @@ func pollError(jobLog *slog.Logger, metadata notification.Metadata, err error, n
 		jobLog.Error("error during poll job", log.ErrAttr(err))
 	}
 
+	failures, reached := tracker.recordFailure()
+
 	// The stack that failed already sent its own notification with the same
 	// error text, so a job-level one only says it twice.
 	if notification.WasNotified(err) {
 		return
 	}
 
-	if notifier == nil {
+	if !notification.WouldSend(notifier, notification.Failure) {
 		return
 	}
 
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.LogRecoveredPanic(jobLog, "poll error notification", r)
-			}
-		}()
+	if !reached {
+		jobLog.Debug("poll failure notification held back until the failure threshold is reached",
+			slog.Int("consecutive_failures", failures),
+			slog.Int("threshold", tracker.thresholdValue()))
 
-		sendLog := jobLog.With()
+		return
+	}
 
-		err = notifier.Send(notification.Failure, "Poll Job failed", err.Error(), metadata)
-		if err != nil {
-			sendLog.Error("failed to send notification", log.ErrAttr(err))
-		}
-	}()
+	sendErr := sendPollNotification(jobLog, notifier, notification.Failure, "Poll Job failed", err.Error(), metadata, "poll error notification")
+	if sendErr == nil || errors.Is(sendErr, notification.ErrNotifyPartial) {
+		tracker.markNotified()
+	}
 }
 
 // RunPoll deploys compose projects based on the provided configuration. triggerReason
@@ -431,7 +443,7 @@ func RunPoll(ctx context.Context, pollConfig poll.Config, appConfig *app.Config,
 	nextRun := formatPollNextRun(pollConfig.NextRun(time.Now()))
 	elapsedTime := time.Since(startTime)
 
-	reportPollOutcome(jobLog, metadata, deployErr, notifier, elapsedTime, nextRun)
+	reportPollOutcome(jobLog, metadata, deployErr, notifier, pollFailureTrackerFrom(ctx), elapsedTime, nextRun)
 
 	prometheus.PollTotal.WithLabelValues(repoName).Inc()
 	prometheus.PollDuration.WithLabelValues(repoName).Observe(elapsedTime.Seconds())
@@ -451,10 +463,12 @@ func formatPollNextRun(next time.Time) string {
 
 // reportPollOutcome logs how a poll run ended and reports genuine failures.
 // A run interrupted by application shutdown is expected, so it stays at debug
-// level and is neither counted nor notified as a poll failure.
+// level and is neither counted nor notified as a poll failure. Skipped and
+// deferred runs also leave tracker unchanged, because they neither fail nor
+// prove that the source is reachable again.
 func reportPollOutcome(
 	jobLog *slog.Logger, metadata notification.Metadata, deployErr error, notifier notification.Sender,
-	elapsedTime time.Duration, nextRun string,
+	tracker *pollFailureTracker, elapsedTime time.Duration, nextRun string,
 ) {
 	elapsed := slog.String("elapsed_time", elapsedTime.Truncate(time.Millisecond).String())
 
@@ -474,9 +488,10 @@ func reportPollOutcome(
 	case errors.Is(deployErr, stages.ErrDeploymentPaused):
 		jobLog.Info("job skipped by deployment pause", slog.String("reason", deployErr.Error()), elapsed, slog.String("next_run", nextRun))
 	case deployErr != nil:
-		pollError(jobLog, metadata, deployErr, notifier)
+		pollError(jobLog, metadata, deployErr, notifier, tracker)
 		jobLog.Warn("job completed with errors", log.ErrAttr(deployErr), elapsed, slog.String("next_run", nextRun))
 	default:
+		pollRecovered(jobLog, metadata, notifier, tracker)
 		jobLog.Info("job completed successfully", elapsed, slog.String("next_run", nextRun))
 	}
 }
@@ -487,13 +502,14 @@ func pollConfigLogValue(pollConfig poll.Config) slog.Value {
 	}
 
 	type configLogValue struct {
-		Source       config.SourceType    `yaml:"source"`
-		Reference    string               `yaml:"reference"`
-		Interval     time.Duration        `yaml:"interval"`
-		Schedule     string               `yaml:"schedule,omitempty"`
-		CustomTarget string               `yaml:"target"`
-		RunOnce      bool                 `yaml:"run_once"`
-		Deployments  []deploymentLogValue `yaml:"deployments"`
+		Source              config.SourceType    `yaml:"source"`
+		Reference           string               `yaml:"reference"`
+		Interval            time.Duration        `yaml:"interval"`
+		Schedule            string               `yaml:"schedule,omitempty"`
+		CustomTarget        string               `yaml:"target"`
+		RunOnce             bool                 `yaml:"run_once"`
+		NotifyAfterFailures int                  `yaml:"notify_after_failures,omitempty"`
+		Deployments         []deploymentLogValue `yaml:"deployments"`
 	}
 
 	deployments := make([]deploymentLogValue, 0, len(pollConfig.Deployments))
@@ -504,13 +520,14 @@ func pollConfigLogValue(pollConfig poll.Config) slog.Value {
 	}
 
 	value := configLogValue{
-		Source:       pollConfig.Source,
-		Reference:    pollConfig.Reference,
-		Interval:     pollConfig.Interval,
-		Schedule:     pollConfig.Schedule,
-		CustomTarget: pollConfig.CustomTarget,
-		RunOnce:      pollConfig.RunOnce,
-		Deployments:  deployments,
+		Source:              pollConfig.Source,
+		Reference:           pollConfig.Reference,
+		Interval:            pollConfig.Interval,
+		Schedule:            pollConfig.Schedule,
+		CustomTarget:        pollConfig.CustomTarget,
+		RunOnce:             pollConfig.RunOnce,
+		NotifyAfterFailures: pollConfig.NotifyAfterFailures,
+		Deployments:         deployments,
 	}
 	if config.NormalizeSourceType(pollConfig.Source) == config.SourceTypeOCI {
 		value.Reference = ""

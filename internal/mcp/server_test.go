@@ -507,7 +507,7 @@ func TestMCPServerListsTools(t *testing.T) {
 				}
 			}
 
-			for _, property := range []string{"interval", "schedule", "run_once"} {
+			for _, property := range []string{"interval", "schedule", "run_once", "notify_after_failures"} {
 				if toolSchemaHasProperty(items, property) {
 					t.Fatalf("trigger_poll config schema exposes ignored property %q: %#v", property, items)
 				}

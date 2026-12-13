@@ -19,6 +19,7 @@ For that, specify the required settings in the app `environment` section and add
 | `APPRISE_NOTIFY_URLS_FILE`           | string   | Path to the file inside the container containing the Apprise-URLs (see `APPRISE_NOTIFY_URLS`). Mutually exclusive with `APPRISE_NOTIFY_URLS`.                                                               |               |
 | `APPRISE_NOTIFY_LEVEL`               | string   | The minimum level of notifications to send. Possible values: `info`, `success`, `warning`, `failure`                                                                                                        | `success`     |
 | `APPRISE_NOTIFY_REPEAT_INTERVAL`     | duration | How long an unchanged failure notification is suppressed before it is sent again as a reminder (see [Repeated failures](#repeated-failures)). `0` sends every failure.                                      | `1h`          |
+| `APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD` | number | Number of consecutive failed runs of a poll job before doco-cd sends a `Poll Job failed` notification (see [Poll failure threshold](#poll-failure-threshold)). `1` notifies on the first failure. Minimum: `1`. | `1` |
 | `APPRISE_NOTIFY_BODY_TEMPLATE`       | string   | Optional [Go `text/template`](https://pkg.go.dev/text/template) rendering the notification body (see [Custom notification body](#custom-notification-body)). Empty uses the built-in format.                |               |
 | `APPRISE_NOTIFY_BODY_TEMPLATE_FILE`  | string   | Path to a file inside the container containing the template (see `APPRISE_NOTIFY_BODY_TEMPLATE`). Mutually exclusive with `APPRISE_NOTIFY_BODY_TEMPLATE`.                                                   |               |
 | `APPRISE_NOTIFY_TITLE_TEMPLATE`      | string   | Optional [Go `text/template`](https://pkg.go.dev/text/template) rendering the notification title (see [Custom notification title](#custom-notification-title)). Empty uses the built-in title.             |               |
@@ -89,6 +90,29 @@ state is in memory: a restarted daemon sends the next failure again.
 For the same reason a failed deployment notifies **once**, not twice. The stack
 reports its own failure, and the poll job or webhook that received the same error
 no longer repeats it under its own title. Logs and metrics are unchanged.
+
+## Poll failure threshold
+
+A poll job on an unreliable network can fail for one run and then succeed on the next run.
+Each such failure sends a `Poll Job failed` notification, although nobody must do anything.
+
+Set `APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD` to the number of consecutive failed runs that must occur before doco-cd sends a notification.
+A poll job can override the global value with [`notify_after_failures`](../Poll-Settings.md).
+
+- doco-cd counts the consecutive failed runs of each poll job.
+- Below the threshold, doco-cd logs the failure but does not send a notification.
+- When the count reaches the threshold, doco-cd sends a `Poll Job failed` notification.
+  [Repeated failures](#repeated-failures) then apply as usual.
+- A successful run resets the count. If doco-cd sent a failure notification, it also sends a `Poll Job recovered` notification.
+- Runs that doco-cd skips, for example because of a [sync window](Sync-Windows.md) or a paused deployment, do not change the count.
+- Manual polls (API, MCP, or signal) and the [self-update bootstrap](Self-Updating.md#bootstrap) always notify on failure.
+  Somebody waits for these results, so doco-cd does not hide them.
+- A failure that a stack already reported, such as a failed deployment, counts as a failed run. It is not sent again.
+
+The count is in memory. A restart of doco-cd sets it back to zero.
+
+For example, with a poll `interval` of `60s` and `APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD=5`, doco-cd sends a notification only after about 5 minutes of continuous failures.
+Combine the threshold with [Git retries](../Git-Settings.md#retrying-transient-errors) to also hide very short outages inside a single run.
 
 ## Metadata fields
 

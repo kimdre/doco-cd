@@ -1601,3 +1601,60 @@ func TestGetConfig_ArtifactGCIntervalRejectsZero(t *testing.T) {
 		t.Fatal("expected ARTIFACT_GC_INTERVAL=0 to be rejected")
 	}
 }
+
+func TestGetConfig_PollFailureThresholdAndGitRetry(t *testing.T) {
+	tests := []struct {
+		name         string
+		env          map[string]string
+		wantErr      bool
+		wantAttempts uint
+		wantDelay    time.Duration
+		wantNotify   int
+	}{
+		{name: "defaults", wantAttempts: 3, wantDelay: 250 * time.Millisecond, wantNotify: 1},
+		{
+			name: "custom values",
+			env: map[string]string{
+				"GIT_RETRY_ATTEMPTS":                    "5",
+				"GIT_RETRY_DELAY":                       "2s",
+				"APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD": "4",
+			},
+			wantAttempts: 5,
+			wantDelay:    2 * time.Second,
+			wantNotify:   4,
+		},
+		{name: "zero retry attempts", env: map[string]string{"GIT_RETRY_ATTEMPTS": "0"}, wantErr: true},
+		{name: "negative retry delay", env: map[string]string{"GIT_RETRY_DELAY": "-1s"}, wantErr: true},
+		{name: "zero failure threshold", env: map[string]string{"APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD": "0"}, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WEBHOOK_SECRET", "secret")
+
+			for _, name := range []string{"GIT_RETRY_ATTEMPTS", "GIT_RETRY_DELAY", "APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD"} {
+				t.Setenv(name, tc.env[name])
+			}
+
+			cfg, err := GetConfig()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected a config error")
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+
+			if cfg.GitRetryAttempts != tc.wantAttempts || cfg.GitRetryDelay != tc.wantDelay ||
+				cfg.AppriseNotifyPollFailureThreshold != tc.wantNotify {
+				t.Fatalf("got attempts=%d delay=%s threshold=%d, want attempts=%d delay=%s threshold=%d",
+					cfg.GitRetryAttempts, cfg.GitRetryDelay, cfg.AppriseNotifyPollFailureThreshold,
+					tc.wantAttempts, tc.wantDelay, tc.wantNotify)
+			}
+		})
+	}
+}

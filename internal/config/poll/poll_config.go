@@ -24,27 +24,29 @@ import (
 )
 
 type Config struct {
-	Source       config.SourceType `yaml:"source" json:"source" default:"git"`          // Source selects the poll source backend (git or oci)
-	SourceUrl    string            `yaml:"url" json:"url"`                              // SourceUrl is the repository/artifact URL; validated as GitUrl or OciUrl depending on Source
-	Reference    string            `yaml:"reference" json:"reference"`                  // Reference is the Git reference to the deployment, e.g., refs/heads/main, main, refs/tags/v1.0.0 or v1.0.0
-	Interval     time.Duration     `yaml:"interval" json:"interval" default:"180s"`     // Interval is the interval at which to poll for changes
-	Schedule     string            `yaml:"schedule" json:"schedule" default:""`         // Schedule is an optional cron expression (5-field or descriptor) evaluated in the local timezone (TZ) that replaces Interval
-	CustomTarget string            `yaml:"target" json:"target" default:""`             // CustomTarget is the name of an optional custom deployment config file, e.g. ".doco-cd.custom-name.yaml"
-	RunOnce      bool              `yaml:"run_once" json:"run_once" default:"false"`    // RunOnce when true, performs a single run and exits
-	Watch        bool              `yaml:"watch" json:"watch" default:"true"`           // Watch enables a filesystem watcher for local git repositories that triggers a poll immediately on new commits; ignored for non-local git and OCI sources
-	Deployments  []*deploy.Config  `yaml:"deployments" json:"deployments" default:"[]"` // Deployments allows defining deployment configs inline in the poll configuration
+	Source              config.SourceType `yaml:"source" json:"source" default:"git"`                                              // Source selects the poll source backend (git or oci)
+	SourceUrl           string            `yaml:"url" json:"url"`                                                                  // SourceUrl is the repository/artifact URL; validated as GitUrl or OciUrl depending on Source
+	Reference           string            `yaml:"reference" json:"reference"`                                                      // Reference is the Git reference to the deployment, e.g., refs/heads/main, main, refs/tags/v1.0.0 or v1.0.0
+	Interval            time.Duration     `yaml:"interval" json:"interval" default:"180s"`                                         // Interval is the interval at which to poll for changes
+	Schedule            string            `yaml:"schedule" json:"schedule" default:""`                                             // Schedule is an optional cron expression (5-field or descriptor) evaluated in the local timezone (TZ) that replaces Interval
+	CustomTarget        string            `yaml:"target" json:"target" default:""`                                                 // CustomTarget is the name of an optional custom deployment config file, e.g. ".doco-cd.custom-name.yaml"
+	RunOnce             bool              `yaml:"run_once" json:"run_once" default:"false"`                                        // RunOnce when true, performs a single run and exits
+	Watch               bool              `yaml:"watch" json:"watch" default:"true"`                                               // Watch enables a filesystem watcher for local git repositories that triggers a poll immediately on new commits; ignored for non-local git and OCI sources
+	Deployments         []*deploy.Config  `yaml:"deployments" json:"deployments" default:"[]"`                                     // Deployments allows defining deployment configs inline in the poll configuration
+	NotifyAfterFailures int               `yaml:"notify_after_failures" json:"notify_after_failures" default:"0" validate:"min=0"` // NotifyAfterFailures is the number of consecutive failed scheduled runs before a poll failure notification is sent. 0 uses APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD
 }
 
 type rawConfig struct {
-	Source       config.SourceType `yaml:"source" json:"source" default:"git"`
-	SourceUrl    string            `yaml:"url" json:"url"`
-	Reference    string            `yaml:"reference" json:"reference"`
-	Interval     any               `yaml:"interval" json:"interval" default:"180s"`
-	Schedule     string            `yaml:"schedule" json:"schedule" default:""`
-	CustomTarget string            `yaml:"target" json:"target" default:""`
-	RunOnce      bool              `yaml:"run_once" json:"run_once" default:"false"`
-	Watch        bool              `yaml:"watch" json:"watch" default:"true"`
-	Deployments  []*deploy.Config  `yaml:"deployments" json:"deployments" default:"[]"`
+	Source              config.SourceType `yaml:"source" json:"source" default:"git"`
+	SourceUrl           string            `yaml:"url" json:"url"`
+	Reference           string            `yaml:"reference" json:"reference"`
+	Interval            any               `yaml:"interval" json:"interval" default:"180s"`
+	Schedule            string            `yaml:"schedule" json:"schedule" default:""`
+	CustomTarget        string            `yaml:"target" json:"target" default:""`
+	RunOnce             bool              `yaml:"run_once" json:"run_once" default:"false"`
+	Watch               bool              `yaml:"watch" json:"watch" default:"true"`
+	Deployments         []*deploy.Config  `yaml:"deployments" json:"deployments" default:"[]"`
+	NotifyAfterFailures int               `yaml:"notify_after_failures" json:"notify_after_failures" default:"0"`
 }
 
 type Job struct {
@@ -164,6 +166,18 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// EffectiveNotifyAfterFailures returns the failure threshold for this poll.
+// A positive NotifyAfterFailures overrides the global value. The result is
+// never less than 1, so a failure is always reported eventually.
+func (c *Config) EffectiveNotifyAfterFailures(global int) int {
+	threshold := global
+	if c.NotifyAfterFailures > 0 {
+		threshold = c.NotifyAfterFailures
+	}
+
+	return max(threshold, 1)
+}
+
 func (c *Config) validateSchedule() error {
 	c.Schedule = strings.TrimSpace(c.Schedule)
 	if c.Schedule == "" {
@@ -270,15 +284,16 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 // interval apart from an explicit one.
 func (c *Config) newRawConfig() rawConfig {
 	return rawConfig{
-		Source:       c.Source,
-		SourceUrl:    c.SourceUrl,
-		Reference:    c.Reference,
-		Interval:     intervalNotSet{},
-		Schedule:     c.Schedule,
-		CustomTarget: c.CustomTarget,
-		RunOnce:      c.RunOnce,
-		Watch:        c.Watch,
-		Deployments:  c.Deployments,
+		Source:              c.Source,
+		SourceUrl:           c.SourceUrl,
+		Reference:           c.Reference,
+		Interval:            intervalNotSet{},
+		Schedule:            c.Schedule,
+		CustomTarget:        c.CustomTarget,
+		RunOnce:             c.RunOnce,
+		Watch:               c.Watch,
+		Deployments:         c.Deployments,
+		NotifyAfterFailures: c.NotifyAfterFailures,
 	}
 }
 
@@ -314,6 +329,7 @@ func (c *Config) applyRawConfig(raw rawConfig) error {
 	c.RunOnce = raw.RunOnce
 	c.Watch = raw.Watch
 	c.Deployments = raw.Deployments
+	c.NotifyAfterFailures = raw.NotifyAfterFailures
 
 	return nil
 }
