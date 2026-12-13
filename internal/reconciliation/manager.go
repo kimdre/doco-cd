@@ -525,6 +525,39 @@ func (r *schedulerHoldRegistry) isServiceHeld(contextName, project, service stri
 	return false
 }
 
+// hasActiveForContext reports whether any service on contextName currently has
+// an active scheduler hold or is still inside the post-release grace period.
+func (r *schedulerHoldRegistry) hasActiveForContext(contextName string) bool {
+	prefix := docker.NormalizeContextName(contextName) + "/"
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.services) == 0 {
+		return false
+	}
+
+	now := time.Now()
+
+	for key, entry := range r.services {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+
+		if entry.count > 0 {
+			return true
+		}
+
+		if !entry.expiresAt.IsZero() && now.Before(entry.expiresAt) {
+			return true
+		}
+
+		delete(r.services, key)
+	}
+
+	return false
+}
+
 // stackDeploymentKey builds the tracking key for a deployment. Stack names are
 // only guaranteed unique within a Docker context, so context is included to
 // avoid conflating same-named stacks deployed to different contexts.

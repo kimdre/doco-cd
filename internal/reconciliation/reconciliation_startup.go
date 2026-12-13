@@ -228,7 +228,11 @@ func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.L
 		return nil
 	}
 
-	heldStacks := j.schedulerHeldStacks(ctx, jobLog, contextName, cli, repositoryLabelValue)
+	heldStacks, err := j.schedulerHeldStacks(ctx, contextName, cli, repositoryLabelValue)
+	if err != nil {
+		jobLog.Error("failed to list containers for scheduler hold check", logger.ErrAttr(err))
+		return nil
+	}
 
 	result := make([]*deployConfig.Config, 0, len(missing))
 
@@ -246,14 +250,17 @@ func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.L
 }
 
 // schedulerHeldStacks returns the names of the stacks that have a container which a scheduled
-// job holds stopped. It lists stopped containers too, because held containers are not running.
-func (j *job) schedulerHeldStacks(ctx context.Context, jobLog *slog.Logger, contextName string, cli command.Cli, repository string) set.Set[string] {
+// job holds stopped. It lists stopped containers only when contextName has an active hold,
+// because held containers are not running.
+func (j *job) schedulerHeldStacks(ctx context.Context, contextName string, cli command.Cli, repository string) (set.Set[string], error) {
 	heldStacks := set.New[string]()
+	if !j.manager.schedulerHolds.hasActiveForContext(contextName) {
+		return heldStacks, nil
+	}
 
 	containers, err := j.manager.runtimeQueries.ListManagedRepositoryContainers(ctx, cli.Client(), repository, true)
 	if err != nil {
-		jobLog.Debug("failed to list containers for scheduler hold check", logger.ErrAttr(err))
-		return heldStacks
+		return nil, err
 	}
 
 	for _, c := range containers {
@@ -263,7 +270,7 @@ func (j *job) schedulerHeldStacks(ctx context.Context, jobLog *slog.Logger, cont
 		}
 	}
 
-	return heldStacks
+	return heldStacks, nil
 }
 
 // findMissingSwarmServicesOnStartup lists all swarm services for this repository and returns
