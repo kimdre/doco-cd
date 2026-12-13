@@ -172,7 +172,7 @@ func (j *job) run(ctx context.Context) {
 
 			startupRecoveryWG.Add(2)
 
-			go func(entry contextCLIEntry, swarmMode bool, unhealthyConfigs []*deployConfig.Config) {
+			go func(ctxName string, entry contextCLIEntry, swarmMode bool, unhealthyConfigs []*deployConfig.Config) {
 				defer startupRecoveryWG.Done()
 				defer func() {
 					if recovered := recover(); recovered != nil {
@@ -180,8 +180,8 @@ func (j *job) run(ctx context.Context) {
 					}
 				}()
 
-				j.restartUnhealthyContainersOnStartup(ctx, jobLog, entry.cli, swarmMode, unhealthyConfigs)
-			}(entry, swarmMode, unhealthyConfigs)
+				j.restartUnhealthyContainersOnStartup(ctx, jobLog, ctxName, entry.cli, swarmMode, unhealthyConfigs)
+			}(ctxName, entry, swarmMode, unhealthyConfigs)
 
 			go func(ctxName string, entry contextCLIEntry, swarmMode bool, configs []*deployConfig.Config) {
 				defer startupRecoveryWG.Done()

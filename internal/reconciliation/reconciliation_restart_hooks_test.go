@@ -3,6 +3,7 @@ package reconciliation
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"net"
@@ -277,18 +278,37 @@ func TestRestartContainerRunsComposeLifecycleHooks(t *testing.T) {
 }
 
 // startupScanQueries lists fixed containers. All of them are unhealthy.
+// The containers in stopped are not running, and only a list with all=true returns them.
 type startupScanQueries struct {
 	RuntimeQueries
 
 	containers []container.Summary
+	stopped    map[string]bool
+	listAllErr error
 }
 
-func (q startupScanQueries) ListManagedRepositoryContainers(context.Context, client.APIClient, string, bool) ([]container.Summary, error) {
-	return q.containers, nil
+func (q startupScanQueries) ListManagedRepositoryContainers(_ context.Context, _ client.APIClient, _ string, all bool) ([]container.Summary, error) {
+	if all {
+		if q.listAllErr != nil {
+			return nil, q.listAllErr
+		}
+
+		return q.containers, nil
+	}
+
+	running := make([]container.Summary, 0, len(q.containers))
+
+	for _, c := range q.containers {
+		if !q.stopped[c.ID] {
+			running = append(running, c)
+		}
+	}
+
+	return running, nil
 }
 
-func (q startupScanQueries) InspectContainerState(context.Context, client.APIClient, string) (*container.State, error) {
-	return &container.State{Running: true, Health: &container.Health{Status: container.Unhealthy}}, nil
+func (q startupScanQueries) InspectContainerState(_ context.Context, _ client.APIClient, containerID string) (*container.State, error) {
+	return &container.State{Running: !q.stopped[containerID], Health: &container.Health{Status: container.Unhealthy}}, nil
 }
 
 func TestRestartUnhealthyContainersOnStartupRunsComposeLifecycleHooks(t *testing.T) {
@@ -330,7 +350,7 @@ func TestRestartUnhealthyContainersOnStartupRunsComposeLifecycleHooks(t *testing
 	req := DeployRequest{Logger: log, DeployConfigs: []*deployConfig.Config{dc}}
 	j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
 
-	j.restartUnhealthyContainersOnStartup(t.Context(), log, swarmEventNameCLI{client: apiClient}, false, []*deployConfig.Config{dc})
+	j.restartUnhealthyContainersOnStartup(t.Context(), log, "", swarmEventNameCLI{client: apiClient}, false, []*deployConfig.Config{dc})
 
 	// The hook runner is not a service replica. Only the service container restarts.
 	wantCalls := []string{"exec web-1 pre_stop", "restart web-1", "exec web-1 post_start"}
@@ -341,4 +361,202 @@ func TestRestartUnhealthyContainersOnStartupRunsComposeLifecycleHooks(t *testing
 	if len(loadedLabels) != 1 || loadedLabels[0][api.ServiceLabel] != "web" || loadedLabels[0]["name"] != "stack-a-web-1" {
 		t.Fatalf("hook loader got labels %v, want the container labels and its name", loadedLabels)
 	}
+}
+
+func TestRestartUnhealthyContainersOnStartupSkipsHeldAndStoppedContainers(t *testing.T) {
+	t.Parallel()
+
+	serviceLabels := map[string]string{
+		docker.DocoCDLabels.Deployment.Name: "stack-a",
+		api.ProjectLabel:                    "stack-a",
+		api.ServiceLabel:                    "web",
+	}
+
+	tests := []struct {
+		name        string
+		scanContext string
+		holdContext string
+		held        bool
+		stopped     bool
+		wantRestart bool
+	}{
+		// A scheduled job stopped the service. Docker keeps its last health status.
+		{name: "held and stopped", held: true, stopped: true},
+		// The hold is active while the container still runs, for example during its stop.
+		{name: "held and running", held: true},
+		// The hold also applies on a non-default Docker context.
+		{name: "held on remote context", scanContext: "remote", holdContext: "remote", held: true},
+		// A hold on another context must not block restarts on this context.
+		{name: "held on other context", scanContext: "remote", holdContext: "other", held: true, wantRestart: true},
+		// The health status of a stopped container is stale.
+		{name: "stopped without hold", stopped: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			log := slog.New(slog.DiscardHandler)
+			apiClient := &restartHookClient{}
+
+			manager := &Manager{
+				notifier:       &recordingNotifier{},
+				deployments:    deploymentTracker{stacks: make(map[string]int)},
+				schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
+				runtimeQueries: startupScanQueries{
+					containers: []container.Summary{
+						{ID: "web-1", Names: []string{"/stack-a-web-1"}, Labels: serviceLabels},
+					},
+					stopped: map[string]bool{"web-1": tc.stopped},
+				},
+				loadHookService: func(context.Context, *slog.Logger, command.Cli, map[string]string) (types.ServiceConfig, bool) {
+					return types.ServiceConfig{Name: "web"}, true
+				},
+			}
+
+			if tc.held {
+				manager.MarkSchedulerStopHeld(tc.holdContext, "stack-a", "web")
+			}
+
+			dc := deployConfig.New("stack-a", "main")
+			dc.Context = tc.scanContext
+			req := DeployRequest{Logger: log, DeployConfigs: []*deployConfig.Config{dc}}
+			j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
+
+			j.restartUnhealthyContainersOnStartup(t.Context(), log, tc.scanContext, swarmEventNameCLI{client: apiClient}, false, []*deployConfig.Config{dc})
+
+			var wantCalls []string
+			if tc.wantRestart {
+				wantCalls = []string{"restart web-1"}
+			}
+
+			if got := apiClient.recorded(); !slices.Equal(got, wantCalls) {
+				t.Fatalf("calls = %q, want %q", got, wantCalls)
+			}
+		})
+	}
+}
+
+func TestFindMissingContainersOnStartupSkipsHeldStacks(t *testing.T) {
+	t.Parallel()
+
+	labelsFor := func(stack string) map[string]string {
+		return map[string]string{
+			docker.DocoCDLabels.Deployment.Name: stack,
+			api.ProjectLabel:                    stack,
+			api.ServiceLabel:                    "web",
+		}
+	}
+
+	newCandidates := func(contextName string) []*deployConfig.Config {
+		candidates := []*deployConfig.Config{
+			deployConfig.New("stack-held", "main"),
+			deployConfig.New("stack-other-ctx", "main"),
+			deployConfig.New("stack-stopped", "main"),
+			deployConfig.New("stack-running", "main"),
+		}
+		for _, dc := range candidates {
+			dc.Context = contextName
+		}
+
+		return candidates
+	}
+
+	t.Run("skips held stacks on matching context", func(t *testing.T) {
+		t.Parallel()
+
+		log := slog.New(slog.DiscardHandler)
+
+		manager := &Manager{
+			schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
+			runtimeQueries: startupScanQueries{
+				containers: []container.Summary{
+					{ID: "held-web-1", Labels: labelsFor("stack-held")},
+					{ID: "other-ctx-web-1", Labels: labelsFor("stack-other-ctx")},
+					{ID: "stopped-web-1", Labels: labelsFor("stack-stopped")},
+					{ID: "running-web-1", Labels: labelsFor("stack-running")},
+				},
+				stopped: map[string]bool{
+					"held-web-1":      true,
+					"other-ctx-web-1": true,
+					"stopped-web-1":   true,
+				},
+			},
+		}
+		manager.MarkSchedulerStopHeld("remote", "stack-held", "web")
+		manager.MarkSchedulerStopHeld("other", "stack-other-ctx", "web")
+
+		candidates := newCandidates("remote")
+		req := DeployRequest{Logger: log, DeployConfigs: candidates}
+		j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
+
+		missing := j.findMissingContainersOnStartup(t.Context(), log, "remote", swarmEventNameCLI{client: &restartHookClient{}}, candidates)
+
+		// Only stopped stacks without a hold on the scanned context are missing.
+		got := make([]string, 0, len(missing))
+		for _, dc := range missing {
+			got = append(got, dc.Name)
+		}
+
+		want := []string{"stack-other-ctx", "stack-stopped"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("missing = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("aborts scan when hold container list fails", func(t *testing.T) {
+		t.Parallel()
+
+		log := slog.New(slog.DiscardHandler)
+
+		manager := &Manager{
+			schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
+			runtimeQueries: startupScanQueries{
+				containers: []container.Summary{
+					{ID: "held-web-1", Labels: labelsFor("stack-held")},
+				},
+				stopped:    map[string]bool{"held-web-1": true},
+				listAllErr: errors.New("docker unavailable"),
+			},
+		}
+		manager.MarkSchedulerStopHeld("remote", "stack-held", "web")
+
+		candidates := []*deployConfig.Config{deployConfig.New("stack-held", "main")}
+		candidates[0].Context = "remote"
+		req := DeployRequest{Logger: log, DeployConfigs: candidates}
+		j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
+
+		missing := j.findMissingContainersOnStartup(t.Context(), log, "remote", swarmEventNameCLI{client: &restartHookClient{}}, candidates)
+		if len(missing) != 0 {
+			t.Fatalf("missing = %v, want none when hold check fails", missing)
+		}
+	})
+
+	t.Run("skips stopped container list when context has no active holds", func(t *testing.T) {
+		t.Parallel()
+
+		log := slog.New(slog.DiscardHandler)
+
+		manager := &Manager{
+			schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
+			runtimeQueries: startupScanQueries{
+				containers: []container.Summary{
+					{ID: "stopped-web-1", Labels: labelsFor("stack-stopped")},
+				},
+				stopped:    map[string]bool{"stopped-web-1": true},
+				listAllErr: errors.New("unexpected all=true container list"),
+			},
+		}
+		manager.MarkSchedulerStopHeld("other", "stack-stopped", "web")
+
+		candidates := []*deployConfig.Config{deployConfig.New("stack-stopped", "main")}
+		candidates[0].Context = "remote"
+		req := DeployRequest{Logger: log, DeployConfigs: candidates}
+		j := newJob(manager, req, getDeployConfigGroupByEvent(req.DeployConfigs))
+
+		missing := j.findMissingContainersOnStartup(t.Context(), log, "remote", swarmEventNameCLI{client: &restartHookClient{}}, candidates)
+		if len(missing) != 1 || missing[0].Name != "stack-stopped" {
+			t.Fatalf("missing = %v, want [stack-stopped]", missing)
+		}
+	})
 }

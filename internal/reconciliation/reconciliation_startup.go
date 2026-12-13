@@ -20,7 +20,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/logger"
 )
 
-func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *slog.Logger, cli command.Cli, swarmMode bool, unhealthyDCs []*deployConfig.Config) {
+func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *slog.Logger, contextName string, cli command.Cli, swarmMode bool, unhealthyDCs []*deployConfig.Config) {
 	if len(unhealthyDCs) == 0 || swarmMode {
 		return
 	}
@@ -56,6 +56,21 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 			continue
 		}
 
+		containerName := ""
+		if len(c.Names) > 0 {
+			containerName = strings.TrimPrefix(c.Names[0], "/")
+		}
+
+		// A scheduled job stopped this service on purpose. Do not start it during the stop window.
+		if j.manager.schedulerHolds.isHeld(contextName, c.Labels) {
+			jobLog.Debug("skipping startup unhealthy restart for service intentionally held stopped by job scheduler",
+				slog.String("stack", stackName),
+				slog.String("container_name", containerName),
+			)
+
+			continue
+		}
+
 		state, err := j.manager.runtimeQueries.InspectContainerState(ctx, cli.Client(), c.ID)
 		if err != nil {
 			jobLog.Debug("failed to inspect container during startup unhealthy scan",
@@ -66,13 +81,11 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 			continue
 		}
 
-		if state == nil || state.Health == nil || strings.ToLower(strings.TrimSpace(string(state.Health.Status))) != "unhealthy" {
+		// Docker keeps the last health status of a stopped container. That status is stale,
+		// so only a running container can be unhealthy.
+		if state == nil || !state.Running || state.Health == nil ||
+			strings.ToLower(strings.TrimSpace(string(state.Health.Status))) != "unhealthy" {
 			continue
-		}
-
-		containerName := ""
-		if len(c.Names) > 0 {
-			containerName = strings.TrimPrefix(c.Names[0], "/")
 		}
 
 		traceID := id.New()
@@ -157,7 +170,7 @@ func (j *job) redeployMissingServicesOnStartup(ctx context.Context, jobLog *slog
 	if swarmMode {
 		missingDCs = j.findMissingSwarmServicesOnStartup(ctx, jobLog, cli, candidates)
 	} else {
-		missingDCs = j.findMissingContainersOnStartup(ctx, jobLog, cli, candidates)
+		missingDCs = j.findMissingContainersOnStartup(ctx, jobLog, contextName, cli, candidates)
 	}
 
 	if len(missingDCs) == 0 {
@@ -179,8 +192,9 @@ func (j *job) redeployMissingServicesOnStartup(ctx context.Context, jobLog *slog
 }
 
 // findMissingContainersOnStartup lists all running containers for this repository and returns
-// deploy configs whose stacks have no running containers at all.
-func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.Logger, cli command.Cli, candidates []*deployConfig.Config) []*deployConfig.Config {
+// deploy configs whose stacks have no running containers at all. A stack with a container that
+// a scheduled job holds stopped is not missing.
+func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.Logger, contextName string, cli command.Cli, candidates []*deployConfig.Config) []*deployConfig.Config {
 	repositoryLabelValue := gitInternal.GetFullName(j.info.Repository.SourceUrl)
 	if j.info.Payload != nil && strings.TrimSpace(j.info.Payload.FullName) != "" {
 		repositoryLabelValue = j.info.Payload.FullName
@@ -206,12 +220,57 @@ func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.L
 
 	for _, dc := range candidates {
 		if !runningStacks.Contains(dc.Name) {
-			jobLog.Debug("detected missing containers on startup", slog.String("stack", dc.Name))
 			missing = append(missing, dc)
 		}
 	}
 
-	return missing
+	if len(missing) == 0 {
+		return nil
+	}
+
+	heldStacks, err := j.schedulerHeldStacks(ctx, contextName, cli, repositoryLabelValue)
+	if err != nil {
+		jobLog.Error("failed to list containers for scheduler hold check", logger.ErrAttr(err))
+		return nil
+	}
+
+	result := make([]*deployConfig.Config, 0, len(missing))
+
+	for _, dc := range missing {
+		if heldStacks.Contains(dc.Name) {
+			jobLog.Debug("skipping startup redeploy of stack held stopped by job scheduler", slog.String("stack", dc.Name))
+			continue
+		}
+
+		jobLog.Debug("detected missing containers on startup", slog.String("stack", dc.Name))
+		result = append(result, dc)
+	}
+
+	return result
+}
+
+// schedulerHeldStacks returns the names of the stacks that have a container which a scheduled
+// job holds stopped. It lists stopped containers only when contextName has an active hold,
+// because held containers are not running.
+func (j *job) schedulerHeldStacks(ctx context.Context, contextName string, cli command.Cli, repository string) (set.Set[string], error) {
+	heldStacks := set.New[string]()
+	if !j.manager.schedulerHolds.hasActiveForContext(contextName) {
+		return heldStacks, nil
+	}
+
+	containers, err := j.manager.runtimeQueries.ListManagedRepositoryContainers(ctx, cli.Client(), repository, true)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, c := range containers {
+		stackName := strings.TrimSpace(c.Labels[docker.DocoCDLabels.Deployment.Name])
+		if stackName != "" && j.manager.schedulerHolds.isHeld(contextName, c.Labels) {
+			heldStacks.Add(stackName)
+		}
+	}
+
+	return heldStacks, nil
 }
 
 // findMissingSwarmServicesOnStartup lists all swarm services for this repository and returns
