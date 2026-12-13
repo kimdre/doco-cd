@@ -716,5 +716,5 @@
   },
   "title": "Doco-CD deployment configuration",
   "type": "object",
-  "x-doco-cd-version": "e2139cec2f638e79ba093e6f2039a1471763d3a0"
+  "x-doco-cd-version": "v0.141.0"
 }
