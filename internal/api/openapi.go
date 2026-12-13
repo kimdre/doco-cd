@@ -1104,6 +1104,10 @@ func customizePollSchema(schema *openapi3.SchemaRef) error {
 	scheduleSchema.Description = "Cron expression (5-field or descriptor such as @hourly) evaluated in the doco-cd timezone; mutually exclusive with interval and ignored for API-triggered runs."
 	schema.Value.Properties["schedule"] = &openapi3.SchemaRef{Value: scheduleSchema}
 
+	notifySchema := openapi3.NewIntegerSchema().WithMin(0).WithDefault(0)
+	notifySchema.Description = "Number of consecutive failed scheduled runs before a poll failure notification is sent; 0 uses APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD. Ignored for API-triggered runs."
+	schema.Value.Properties["notify_after_failures"] = &openapi3.SchemaRef{Value: notifySchema}
+
 	for name, defaultValue := range map[string]bool{"run_once": false, "watch": true} {
 		property := schema.Value.Properties[name]
 		if property == nil || property.Value == nil {

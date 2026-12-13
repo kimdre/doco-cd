@@ -743,3 +743,70 @@ func TestConfig_Validate_InlineDependencies(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_NotifyAfterFailures(t *testing.T) {
+	t.Parallel()
+
+	var fromYAML Config
+	if err := yaml.Unmarshal([]byte("source: oci\nurl: ghcr.io/example/app:test\nnotify_after_failures: 5\n"), &fromYAML); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+
+	if fromYAML.NotifyAfterFailures != 5 {
+		t.Fatalf("YAML NotifyAfterFailures = %d, want 5", fromYAML.NotifyAfterFailures)
+	}
+
+	var fromJSON Config
+	if err := json.Unmarshal([]byte(`{"source":"oci","url":"ghcr.io/example/app:test","notify_after_failures":4}`), &fromJSON); err != nil {
+		t.Fatalf("unmarshal JSON: %v", err)
+	}
+
+	if fromJSON.NotifyAfterFailures != 4 {
+		t.Fatalf("JSON NotifyAfterFailures = %d, want 4", fromJSON.NotifyAfterFailures)
+	}
+
+	var unset Config
+	if err := yaml.Unmarshal([]byte("source: oci\nurl: ghcr.io/example/app:test\n"), &unset); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+
+	if unset.NotifyAfterFailures != 0 {
+		t.Fatalf("default NotifyAfterFailures = %d, want 0", unset.NotifyAfterFailures)
+	}
+
+	var negative Config
+	if err := yaml.Unmarshal([]byte("source: oci\nurl: ghcr.io/example/app:test\nnotify_after_failures: -1\n"), &negative); err != nil {
+		t.Fatalf("unmarshal YAML: %v", err)
+	}
+
+	if err := negative.Validate(); err == nil {
+		t.Fatal("expected a validation error for a negative notify_after_failures")
+	}
+}
+
+func TestConfig_EffectiveNotifyAfterFailures(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		poll   int
+		global int
+		want   int
+	}{
+		{name: "global value", poll: 0, global: 3, want: 3},
+		{name: "poll override", poll: 5, global: 3, want: 5},
+		{name: "poll override below global", poll: 1, global: 3, want: 1},
+		{name: "invalid global clamps to one", poll: 0, global: 0, want: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := Config{NotifyAfterFailures: tc.poll}
+			if got := cfg.EffectiveNotifyAfterFailures(tc.global); got != tc.want {
+				t.Fatalf("EffectiveNotifyAfterFailures(%d) = %d, want %d", tc.global, got, tc.want)
+			}
+		})
+	}
+}

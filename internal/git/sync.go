@@ -1,14 +1,19 @@
 package git
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/avast/retry-go/v5"
@@ -30,41 +35,150 @@ func init() {
 	transport.UnsupportedCapabilities = []capability.Capability{
 		capability.ThinPack,
 	}
+
+	SetRetryConfig(DefaultRetryAttempts, DefaultRetryDelay)
 }
 
-// retrier is a shared retry configuration for git operations that may fail
-// due to transient issues like network errors or temporary repository states.
-var retrier = retry.New(
-	retry.Attempts(3),
-	retry.Delay(250*time.Millisecond),
-	retry.DelayType(retry.BackOffDelay),
-	retry.RetryIf(isTransientError),
+// Default Git retry settings. They apply until SetRetryConfig is called.
+const (
+	DefaultRetryAttempts uint = 3
+	DefaultRetryDelay         = 250 * time.Millisecond
+
+	// maxRetryDelay caps the exponential backoff, so a high attempt count does not wait for hours.
+	maxRetryDelay = time.Minute
 )
 
-// isTransientError reports whether a remote git failure is worth retrying:
-// network errors, timeouts and HTTP 5xx/429 from the server.
+// sharedRetrier holds the retry configuration for git operations that may fail
+// due to transient issues like network errors or temporary repository states.
+var sharedRetrier atomic.Pointer[retry.Retrier]
+
+// SetRetryConfig sets the number of tries and the base backoff delay for git
+// clone and fetch operations. Zero attempts would retry forever in retry-go,
+// so values below 1 are raised to 1. Negative delays are set to zero.
+func SetRetryConfig(attempts uint, delay time.Duration) {
+	sharedRetrier.Store(newRetrier(max(attempts, 1), max(delay, 0)))
+}
+
+func newRetrier(attempts uint, delay time.Duration) *retry.Retrier {
+	return retry.New(
+		retry.Attempts(attempts),
+		retry.Delay(delay),
+		retry.MaxDelay(maxRetryDelay),
+		retry.DelayType(retry.BackOffDelay),
+		retry.RetryIf(isTransientError),
+	)
+}
+
+// retrier returns the current shared retrier.
+func retrier() *retry.Retrier {
+	return sharedRetrier.Load()
+}
+
+// isTransientError reports whether a remote git failure is worth retrying.
+// It matches transient network errors, timeouts, and HTTP 429 or 5xx responses.
 func isTransientError(err error) bool {
-	// go-git wraps transport failures without Unwrap, so dig into the inner error by hand.
-	if unexpected, ok := errors.AsType[*plumbing.UnexpectedError](err); ok {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	// go-git wraps transport failures without Unwrap, so peel UnexpectedError layers first.
+	for {
+		unexpected, ok := errors.AsType[*plumbing.UnexpectedError](err)
+		if !ok {
+			break
+		}
+
+		if unexpected == nil || unexpected.Err == nil {
+			return false
+		}
+
 		err = unexpected.Err
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	if httpErr, ok := errors.AsType[*githttp.Err](err); ok {
+		if httpErr.Response == nil {
+			return false
+		}
+
+		code := httpErr.Response.StatusCode
+
+		return code >= http.StatusInternalServerError || code == http.StatusTooManyRequests
+	}
+
+	if isPermanentTransportError(err) {
+		return false
+	}
+
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary || !dnsErr.IsNotFound
+	}
+
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return true
+	}
+
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
 
 	if _, ok := errors.AsType[*url.Error](err); ok {
 		return true
 	}
 
-	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+	netErr, ok := errors.AsType[net.Error](err)
+
+	return ok && netErr.Timeout()
+}
+
+// isPermanentTransportError reports transport errors caused by invalid input,
+// certificate verification failures, or SSH host-key mismatches. Retrying them
+// with backoff cannot succeed without a config or server change.
+func isPermanentTransportError(err error) bool {
+	if ssh.IsHostKeyMismatchError(err) || isCertificateError(err) {
 		return true
 	}
 
-	httpErr, ok := errors.AsType[*githttp.Err](err)
-	if !ok || httpErr.Response == nil {
-		return false
+	if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Op == "parse" {
+		return true
 	}
 
-	code := httpErr.Response.StatusCode
+	if _, ok := errors.AsType[*net.AddrError](err); ok {
+		return true
+	}
 
-	return code >= http.StatusInternalServerError || code == http.StatusTooManyRequests
+	_, ok := errors.AsType[net.InvalidAddrError](err)
+
+	return ok
+}
+
+func isCertificateError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+
+	_, ok := errors.AsType[tls.RecordHeaderError](err)
+
+	return ok
 }
 
 // updateRemoteURL updates the remote URL of the repository.
@@ -214,23 +328,25 @@ func fetchRepositoryLocked(repo *git.Repository, url, ref string, skipTLSVerify 
 		return opts
 	}
 
-	// SSH auth when key is provided
+	// SSH auth when key is provided.
 	if IsSSH(url) {
-		err := ssh.AddToKnownHosts(url)
+		err := retrier().Do(func() error {
+			return ssh.AddToKnownHosts(url)
+		})
 		if err != nil {
 			return fmt.Errorf("failed to add host to known_hosts: %w", err)
 		}
 	}
 
 	withRetry := func(operation func() error) error {
-		err := retrier.Do(operation)
+		err := retrier().Do(operation)
 		if err != nil && IsSSH(url) && ssh.IsHostKeyMismatchError(err) {
 			if refreshErr := ssh.RefreshKnownHost(url); refreshErr != nil {
 				if !errors.Is(refreshErr, ssh.ErrKnownHostsUserManaged) {
 					return fmt.Errorf("failed to refresh host key after mismatch: %w", refreshErr)
 				}
 			} else {
-				err = retrier.Do(operation)
+				err = retrier().Do(operation)
 			}
 		}
 

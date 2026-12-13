@@ -29,16 +29,34 @@ Doco-CD accepts HTTP(S), SSH, [native Git](Advanced/Tips-and-Tricks.md#polling-v
 
 ## General
 
-| Key                     | Type    | Description                                                                                                                                                                                                                                    | Default |
-|-------------------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|
-| `GIT_CLONE_DEPTH`       | number  | Limits commits fetched for shallow clones and fetches. `0` means full clone; [`git_depth`](Deploy-Settings.md) can override it per deployment. Synchronization focuses on the requested ref and broadens or deepens automatically when needed. | `0`     |
-| `GIT_CLONE_SUBMODULES`  | boolean | Whether Git submodules are initialized and updated after the parent repository is checked out. When enabled, a commit that moves a submodule pointer redeploys the stacks that use files inside that submodule.                               | `true`  |
-| `SKIP_TLS_VERIFICATION` | boolean | Skip TLS verification when cloning repositories.                                                                                                                                                                                               | `false` |
+| Key                     | Type     | Description                                                                                                                                                                                                                                    | Default |
+|-------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|
+| `GIT_CLONE_DEPTH`       | number   | Limits commits fetched for shallow clones and fetches. `0` means full clone; [`git_depth`](Deploy-Settings.md) can override it per deployment. Synchronization focuses on the requested ref and broadens or deepens automatically when needed. | `0`     |
+| `GIT_CLONE_SUBMODULES`  | boolean  | Whether Git submodules are initialized and updated after the parent repository is checked out. When enabled, a commit that moves a submodule pointer redeploys the stacks that use files inside that submodule.                                | `true`  |
+| `GIT_RETRY_ATTEMPTS`    | number   | Total attempts for a Git clone or fetch that fails with a transient error (see [Retrying transient errors](#retrying-transient-errors)). `1` disables retries. Minimum: `1`.                                                                   | `3`     |
+| `GIT_RETRY_DELAY`       | duration | Wait time before the first retry of a failed Git clone or fetch. The delay doubles after each retry, up to 1 minute. Accepts a [Go duration](https://pkg.go.dev/time#ParseDuration).                                                           | `250ms` |
+| `SKIP_TLS_VERIFICATION` | boolean  | Skip TLS verification when cloning repositories.                                                                                                                                                                                               | `false` |
 
 !!! info "Submodule URL format"
     Relative submodule URLs (for example `../other-repo.git`) are resolved against the parent repository remote URL.
 
     If you use an older doco-cd version and see an error like `exec: "git": executable file not found in $PATH` during submodule updates, use absolute submodule URLs (`https://...` or `git@...`) as a workaround or update to a newer version.
+
+### Retrying transient errors
+
+A Git clone or fetch can fail because of a short network problem, for example a DNS timeout, a TLS handshake timeout, or a connection reset.
+Doco-CD retries such operations up to `GIT_RETRY_ATTEMPTS` times in total, so a short outage does not fail the deployment or the poll run.
+
+Doco-CD retries these errors:
+
+- Network and connection errors, including timeouts.
+- HTTP `429 Too Many Requests` and HTTP `5xx` server errors.
+
+Other errors, such as an authentication failure or a missing reference, fail at once.
+With the defaults, an operation makes 3 attempts and waits `250ms` and then `500ms` between them.
+For an unreliable connection, increase both values, for example `GIT_RETRY_ATTEMPTS=5` and `GIT_RETRY_DELAY=2s`.
+
+To also hide short outages from notifications, see [Poll failure threshold](Advanced/Notifications.md#poll-failure-threshold).
 
 ## Authentication
 

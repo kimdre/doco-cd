@@ -175,7 +175,10 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 	}
 
 	if IsSSH(url) {
-		if err := ssh.AddToKnownHosts(url); err != nil {
+		err := retrier().Do(func() error {
+			return ssh.AddToKnownHosts(url)
+		})
+		if err != nil {
 			return nil, fmt.Errorf("failed to add host to known_hosts: %w", err)
 		}
 
@@ -199,12 +202,16 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 		}
 	}
 
-	// A leftover partial clone (e.g. from a prior crashed run) can leave the
-	// remote already configured. The path lock rules out a concurrent clone
-	// in this process, so it is safe to discard it and retry once.
-	if err != nil && errors.Is(err, git.ErrRemoteExists) {
+	// A leftover partial clone from an earlier crashed run can leave files or
+	// a remote already configured. The path lock rules out another clone in
+	// this process, so remove the partial directory and try once more.
+	if err != nil && (errors.Is(err, git.ErrRemoteExists) || errors.Is(err, git.ErrRepositoryAlreadyExists)) {
 		if removeErr := os.RemoveAll(path); removeErr != nil {
 			return nil, fmt.Errorf("failed to clean up partial bare mirror: %w", removeErr)
+		}
+
+		if mkdirErr := os.MkdirAll(path, filesystem.PermDir); mkdirErr != nil {
+			return nil, fmt.Errorf("failed to recreate directory %s: %w", path, mkdirErr)
 		}
 
 		repo, err = cloneBareWithRetry(path, opts)
@@ -241,7 +248,7 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 func cloneBareWithRetry(path string, opts *git.CloneOptions) (*git.Repository, error) {
 	var repo *git.Repository
 
-	err := retrier.Do(func() error {
+	err := retrier().Do(func() error {
 		var err error
 
 		repo, err = git.PlainClone(path, true, opts)

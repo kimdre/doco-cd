@@ -19,7 +19,7 @@ func pollOutcomeLog(t *testing.T, deployErr error) string {
 	var logOutput bytes.Buffer
 
 	jobLog := slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	reportPollOutcome(jobLog, notification.Metadata{Stack: "doco-cd-updater"}, deployErr, nil, time.Second, "next")
+	reportPollOutcome(jobLog, notification.Metadata{Stack: "doco-cd-updater"}, deployErr, nil, nil, time.Second, "next")
 
 	return logOutput.String()
 }

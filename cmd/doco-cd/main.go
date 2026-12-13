@@ -21,6 +21,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/poll"
 
+	"github.com/kimdre/doco-cd/internal/git"
 	"github.com/kimdre/doco-cd/internal/git/ssh"
 	"github.com/kimdre/doco-cd/internal/graceful"
 
@@ -210,6 +211,7 @@ func run() error {
 	}
 
 	configureGitAuth(log.Logger, c)
+	git.SetRetryConfig(c.GitRetryAttempts, c.GitRetryDelay)
 
 	if err = ssh.ConfigureKnownHostsFile(c.SSHKnownHostsFile); err != nil {
 		return fmt.Errorf("failed to configure SSH known_hosts: %w", err)
