@@ -265,6 +265,8 @@ See more at [Polling Local Filesystem Repositories](Advanced/Local-Filesystem-Po
 
 Inline deployments reuse the same fields as `.doco-cd.yml` files (See [Deploy Settings](Deploy-Settings.md)), including support for external secrets and destroy workflows. The poll job `url` is always used as the deployment source URL.
 
+Omitted settings use the same defaults as `.doco-cd.yml` files. Set `remove_orphans`, `prune_images`, or `reconciliation` to `false` to disable those features for an inline deployment.
+
 If the poll config has an inline deployment config and the target repository also contains a `.doco-cd.yml` file, the file will be ignored in favor of the inline deployment config.
 
 Matching Git webhooks also reuse inline deployments. A poll entry matches a webhook when its repository, reference, and optional `target` match the webhook request. Short branch names such as `main` are equivalent to full branch references such as `refs/heads/main`.
