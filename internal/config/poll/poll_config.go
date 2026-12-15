@@ -130,11 +130,11 @@ func (c *Config) Validate() error {
 		return err
 	}
 
-	// If inline deployments are defined, validate them
+	// The deploy config decoders already apply defaults. A second pass would overwrite explicit false and 0 values.
 	if len(c.Deployments) > 0 {
-		for _, d := range c.Deployments {
-			if err := defaults.Set(d); err != nil {
-				return err
+		for i, d := range c.Deployments {
+			if d == nil {
+				return fmt.Errorf("%w: deployment at index %d is empty", deploy.ErrInvalidConfig, i)
 			}
 
 			if d.Reference == "" {

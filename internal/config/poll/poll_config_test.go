@@ -684,6 +684,13 @@ func TestConfig_String_Schedule(t *testing.T) {
 func TestConfig_Validate_InlineDependencies(t *testing.T) {
 	t.Parallel()
 
+	newDeployment := func(name string, dependsOn ...string) *deploy.Config {
+		d := deploy.New(name, "")
+		d.DependsOn = dependsOn
+
+		return d
+	}
+
 	tests := []struct {
 		name        string
 		deployments func() []*deploy.Config
@@ -693,15 +700,15 @@ func TestConfig_Validate_InlineDependencies(t *testing.T) {
 			name: "known dependency",
 			deployments: func() []*deploy.Config {
 				return []*deploy.Config{
-					{Name: "db"},
-					{Name: "web", DependsOn: []string{"db"}},
+					newDeployment("db"),
+					newDeployment("web", "db"),
 				}
 			},
 		},
 		{
 			name: "unknown dependency",
 			deployments: func() []*deploy.Config {
-				return []*deploy.Config{{Name: "web", DependsOn: []string{"db"}}}
+				return []*deploy.Config{newDeployment("web", "db")}
 			},
 			wantErr: deploy.ErrInvalidDependency,
 		},
@@ -709,7 +716,7 @@ func TestConfig_Validate_InlineDependencies(t *testing.T) {
 			// Auto-discovery adds the names later, so the check runs after expansion.
 			name: "unknown dependency with auto-discovery",
 			deployments: func() []*deploy.Config {
-				d := &deploy.Config{Name: "apps", DependsOn: []string{"db"}}
+				d := newDeployment("apps", "db")
 				d.AutoDiscovery.Enabled = true
 
 				return []*deploy.Config{d}
@@ -741,6 +748,156 @@ func TestConfig_Validate_InlineDependencies(t *testing.T) {
 				t.Fatalf("expected error %v, got %v", tt.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestConfig_Validate_InlineDeploymentsKeepExplicitValues(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		input     string
+		unmarshal func([]byte, any) error
+	}{
+		{
+			name: "json",
+			input: `{
+  "source": "git",
+  "url": "https://example.com/repo.git",
+  "reference": "main",
+  "deployments": [
+    {
+      "name": "explicit",
+      "remove_orphans": false,
+      "prune_images": false,
+      "wait_running_jobs": false,
+      "env_files": [],
+      "reconciliation": false,
+      "destroy": {"remove_volumes": false, "remove_images": false},
+      "auto_discovery": {"remove_images": false}
+    },
+    {
+      "name": "no-restart-limit",
+      "reconciliation": {"restart_limit": 0}
+    },
+    {"name": "omitted"}
+  ]
+}`,
+			unmarshal: json.Unmarshal,
+		},
+		{
+			name: "yaml",
+			input: `
+source: git
+url: https://example.com/repo.git
+reference: main
+deployments:
+  - name: explicit
+    remove_orphans: false
+    prune_images: false
+    wait_running_jobs: false
+    env_files: []
+    reconciliation: false
+    destroy:
+      remove_volumes: false
+      remove_images: false
+    auto_discovery:
+      remove_images: false
+  - name: no-restart-limit
+    reconciliation:
+      restart_limit: 0
+  - name: omitted
+`,
+			unmarshal: yaml.Unmarshal,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var cfg Config
+			if err := tc.unmarshal([]byte(tc.input), &cfg); err != nil {
+				t.Fatalf("failed to unmarshal: %v", err)
+			}
+
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+
+			if len(cfg.Deployments) != 3 {
+				t.Fatalf("expected 3 deployments, got %d", len(cfg.Deployments))
+			}
+
+			explicit := cfg.Deployments[0]
+
+			for _, setting := range []struct {
+				name    string
+				enabled bool
+			}{
+				{"remove_orphans", explicit.RemoveOrphans},
+				{"prune_images", explicit.PruneImages},
+				{"wait_running_jobs", explicit.WaitRunningJobs},
+				{"reconciliation", explicit.Reconciliation.Enabled},
+				{"destroy.remove_volumes", explicit.Destroy.RemoveVolumes},
+				{"destroy.remove_images", explicit.Destroy.RemoveImages},
+				{"auto_discovery.remove_images", explicit.AutoDiscovery.RemoveImages},
+			} {
+				if setting.enabled {
+					t.Errorf("%s = true, want false", setting.name)
+				}
+			}
+
+			if len(explicit.EnvFiles) != 0 {
+				t.Errorf("expected env_files=[] to be kept, got %v", explicit.EnvFiles)
+			}
+
+			reconciliation := cfg.Deployments[1].Reconciliation
+			if !reconciliation.Enabled || reconciliation.RestartLimit != 0 {
+				t.Errorf("reconciliation enabled = %t, restart_limit = %d; want true and 0", reconciliation.Enabled, reconciliation.RestartLimit)
+			}
+
+			omitted := cfg.Deployments[2]
+
+			if !omitted.RemoveOrphans || !omitted.PruneImages || !omitted.WaitRunningJobs {
+				t.Error("expected omitted bool fields to default to true")
+			}
+
+			if !omitted.Reconciliation.Enabled {
+				t.Error("expected omitted reconciliation to default to enabled")
+			}
+
+			if omitted.Reconciliation.RestartLimit != 5 {
+				t.Errorf("expected omitted reconciliation.restart_limit to default to 5, got %d", omitted.Reconciliation.RestartLimit)
+			}
+
+			if len(omitted.ComposeFiles) == 0 {
+				t.Error("expected omitted compose_files to get the default file names")
+			}
+
+			if len(omitted.EnvFiles) != 1 || omitted.EnvFiles[0] != ".env" {
+				t.Errorf("expected omitted env_files to default to [.env], got %v", omitted.EnvFiles)
+			}
+
+			if omitted.Reference != "main" {
+				t.Errorf("expected omitted reference to inherit the poll reference, got %q", omitted.Reference)
+			}
+		})
+	}
+}
+
+func TestConfig_Validate_InlineDeploymentNil(t *testing.T) {
+	t.Parallel()
+
+	cfg := Config{
+		Source:      config.SourceTypeGit,
+		SourceUrl:   "https://example.com/repo.git",
+		Reference:   "main",
+		Deployments: []*deploy.Config{nil},
+	}
+
+	if err := cfg.Validate(); !errors.Is(err, deploy.ErrInvalidConfig) {
+		t.Fatalf("expected error %v, got %v", deploy.ErrInvalidConfig, err)
 	}
 }
 

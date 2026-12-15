@@ -267,6 +267,7 @@ func TestHandler_TriggerPollHandlerRejectsInvalidRequestsBeforeTracking(t *testi
 		{name: "malformed wait", query: "?wait=eventually", body: `[{"url":"` + validPollSourceURL + `"}]`, maxPayload: 1024, wantStatus: http.StatusBadRequest},
 		{name: "invalid JSON", body: `[{`, maxPayload: 1024, wantStatus: http.StatusBadRequest},
 		{name: "invalid config", body: `[{}]`, maxPayload: 1024, wantStatus: http.StatusBadRequest, wantError: "invalid poll configuration at index 0", wantContent: "url"},
+		{name: "null inline deployment", body: `[{"url":"` + validPollSourceURL + `","deployments":[null]}]`, maxPayload: 1024, wantStatus: http.StatusBadRequest, wantError: "invalid poll configuration at index 0", wantContent: "deployment at index 0 is empty"},
 		{name: "empty config list", body: `[]`, maxPayload: 1024, wantStatus: http.StatusBadRequest, wantError: "no poll configuration provided in request body"},
 		{name: "second JSON value", body: `[{"url":"` + validPollSourceURL + `"}] {}`, maxPayload: 1024, wantStatus: http.StatusBadRequest},
 		{name: "trailing non-whitespace", body: `[{"url":"` + validPollSourceURL + `"}] trailing`, maxPayload: 1024, wantStatus: http.StatusBadRequest},
@@ -361,6 +362,60 @@ func TestHandler_TriggerPollHandlerAcceptsTrailingWhitespace(t *testing.T) {
 
 	if response.Code != http.StatusOK || runs != 1 {
 		t.Fatalf("status = %d, runs = %d, body = %s", response.Code, runs, response.Body.String())
+	}
+}
+
+func TestHandler_TriggerPollHandlerPreservesInlineDeploymentSettings(t *testing.T) {
+	t.Parallel()
+
+	received := make(chan poll.Config, 1)
+	log := logger.New(logger.LevelCritical)
+	h := &Handler{
+		appConfig: &app.Config{APIKeys: testAPIKeys("poll-secret"), MaxPayloadSize: 1024}, // #nosec G101 -- test fixture.
+		log:       log,
+	}
+	h.controlPlaneRuns = newTestControlPlaneRuns(t, testControlPlaneRunsOptions{
+		appConfig: h.appConfig,
+		log:       log,
+		pollRunner: func(_ context.Context, cfg poll.Config, _ *app.Config, _ container.MountPoint,
+			_ command.Cli, _ *docker.ContextRegistry, _ *slog.Logger, _ notification.Metadata, _ secretprovider.SecretProvider, _ string,
+		) error {
+			received <- cfg
+
+			return nil
+		},
+	})
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, APIPath+"/poll/run?wait=true", strings.NewReader(`[{
+		"url": "`+validPollSourceURL+`",
+		"deployments": [{
+			"name": "web",
+			"remove_orphans": false,
+			"prune_images": false,
+			"reconciliation": {"enabled": false}
+		}]
+	}]`))
+	request.Header.Set(restAPI.KeyHeader, h.appConfig.APIKeys[0].Key)
+
+	h.TriggerPollHandler(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
+	}
+
+	select {
+	case cfg := <-received:
+		if len(cfg.Deployments) != 1 {
+			t.Fatalf("got %d deployments, want 1", len(cfg.Deployments))
+		}
+
+		d := cfg.Deployments[0]
+		if d.RemoveOrphans || d.PruneImages || d.Reconciliation.Enabled {
+			t.Errorf("remove_orphans = %t, prune_images = %t, reconciliation.enabled = %t; want all false",
+				d.RemoveOrphans, d.PruneImages, d.Reconciliation.Enabled)
+		}
+	default:
+		t.Fatal("poll runner was not called")
 	}
 }
 
