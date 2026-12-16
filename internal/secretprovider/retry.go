@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	connectonepassword "github.com/1Password/connect-sdk-go/onepassword"
+	opsdk "github.com/1password/onepassword-sdk-go"
 	"github.com/avast/retry-go/v5"
 	openbao "github.com/openbao/openbao/api/v2"
 
@@ -51,6 +53,14 @@ func isRetryable(err error) bool {
 
 	if respErr, ok := errors.AsType[*openbao.ResponseError](err); ok {
 		return isRetryableStatus(respErr.StatusCode)
+	}
+
+	if connectErr, ok := errors.AsType[*connectonepassword.Error](err); ok {
+		return isRetryableStatus(connectErr.StatusCode)
+	}
+
+	if _, ok := errors.AsType[*opsdk.RateLimitExceededError](err); ok {
+		return true
 	}
 
 	if _, ok := errors.AsType[*url.Error](err); ok {

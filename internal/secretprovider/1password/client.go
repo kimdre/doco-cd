@@ -3,6 +3,7 @@ package onepassword
 import (
 	"context"
 	"errors"
+	"sync"
 
 	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
 )
@@ -23,8 +24,10 @@ const (
 type Provider struct {
 	mode authMode
 
-	serviceClient *serviceAccountClient
-	connectClient connectClient
+	serviceClientMu  sync.RWMutex
+	serviceClient    *serviceAccountClient
+	newServiceClient func(ctx context.Context) (*serviceAccountClient, error)
+	connectClient    connectClient
 
 	accessToken  string
 	connectHost  string

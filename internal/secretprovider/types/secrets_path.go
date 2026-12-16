@@ -19,6 +19,7 @@ var ErrBulkNotSupported = errors.New("fetching secrets by path is not supported 
 type ExternalSecretsPath struct {
 	// Path is the provider specific location to read from. The format is the same as
 	// a secret reference of the provider, but without the final key or secret part.
+	// For 1Password, the path can also be the name or ID of an Environment.
 	Path string `yaml:"path" json:"path"`
 	// Prefix is added to every variable name created from this path.
 	Prefix string `yaml:"prefix,omitempty" json:"prefix,omitempty"`

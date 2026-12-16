@@ -45,6 +45,15 @@ To get a one-time password, append the `?attribute=otp` query parameter to a sec
 !!! warning
     Connect tokens can only access vaults for which you have granted read permissions during token creation.
 
+### Fetching all secrets of a path
+
+[`external_secrets_paths`](index.md#fetching-secrets-in-bulk) works with item paths in the format `op://<vault>/<item>` or `op://<vault>/<item>/<section>`.
+See [Fetching all secrets of a path](1Password.md#fetching-all-secrets-of-a-path) for the details.
+
+!!! note "No Environments"
+    1Password Connect cannot read [1Password Environments](https://developer.1password.com/docs/environments/).
+    The deployment fails if a path is an Environment name or ID. Use service account authentication for Environments.
+
 ## Setup Steps
 
 ### Example Compose Setup

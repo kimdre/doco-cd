@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	connectonepassword "github.com/1Password/connect-sdk-go/onepassword"
+	opsdk "github.com/1password/onepassword-sdk-go"
 	openbao "github.com/openbao/openbao/api/v2"
 
 	openbaoprovider "github.com/kimdre/doco-cd/internal/secretprovider/openbao"
@@ -521,6 +523,22 @@ func TestIsRetryable(t *testing.T) {
 		},
 		"openbao 429": {
 			err:  &openbao.ResponseError{StatusCode: http.StatusTooManyRequests},
+			want: true,
+		},
+		"1password connect 404 mentioning gateway_timeout": {
+			err:  fmt.Errorf("load item: %w", &connectonepassword.Error{StatusCode: http.StatusNotFound, Message: "item gateway_timeout not found"}),
+			want: false,
+		},
+		"1password connect 503": {
+			err:  &connectonepassword.Error{StatusCode: http.StatusServiceUnavailable, Message: "unavailable"},
+			want: true,
+		},
+		"1password connect 429": {
+			err:  &connectonepassword.Error{StatusCode: http.StatusTooManyRequests, Message: "slow down"},
+			want: true,
+		},
+		"1password sdk rate limit": {
+			err:  &opsdk.RateLimitExceededError{},
 			want: true,
 		},
 		"not retryable marker": {
