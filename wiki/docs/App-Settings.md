@@ -70,7 +70,9 @@ The settings can be set via environment variables, a `.env` file, or Docker secr
 | `METRICS_PORT`        | number  | Port on which the application will expose [Prometheus metrics](Endpoints/Metrics.md)                                                                                  | `9120`                                          |
 | `MCP_ENABLED`         | boolean | Enables the [MCP server](Endpoints/MCP-Server.md) at `/mcp`. Requires at least one API key; requests use the same `x-api-key` authentication as the REST API.         | `false`                                         |
 | `OPENAPI_ENABLED`     | boolean | Exposes public REST and webhook [OpenAPI specifications and Swagger UIs](Endpoints/REST-API.md#openapi-documentation) under `/openapi/` and `/docs/`.                 | `false`                                         |
-| `WEBHOOK_SECRET`      | string  | Secret that is used by webhooks for authentication to the application                                                                                                 | Webhook endpoint is disabled when not specified |
+| `WEBHOOK_SECRET`      | string  | Shared secret for other providers and for GitLab when no signing token is configured. | Webhooks are disabled if neither credential is configured. |
+| `GITLAB_WEBHOOK_SIGNING_TOKEN` | string | GitLab signing token (`whsec_<base64>`). Enables the webhook endpoint and requires signatures for all [GitLab webhooks](Setup-Webhook.md). | |
+| `GITLAB_WEBHOOK_SIGNING_TOKEN_FILE` | string | File containing the signing token. Mutually exclusive with `GITLAB_WEBHOOK_SIGNING_TOKEN`. | |
 | `WEBHOOK_SECRET_FILE` | string  | Path to the file containing the webhook secret (mutually exclusive with `WEBHOOK_SECRET`).                                                                            |
 
 ## HTTP and Network Settings

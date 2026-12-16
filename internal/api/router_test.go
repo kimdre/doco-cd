@@ -34,12 +34,18 @@ func TestRegisterRoutesPreservesEnabledEndpointOrderAndGating(t *testing.T) {
 			wantEndpoints: []string{HealthPath, APIPath},
 		},
 		{
+			name:          "GitLab signing only",
+			config:        app.Config{GitLabWebhookSigningKey: []byte("test")},
+			wantEndpoints: []string{HealthPath, WebhookPath},
+		},
+		{
 			name: "all mounts",
 			config: app.Config{
-				APIKeys:        testAPIKeys("api-secret"), // #nosec G101 -- test fixture.
-				McpEnabled:     true,
-				OpenAPIEnabled: true,
-				WebhookSecret:  "webhook-secret", // #nosec G101 -- test fixture.
+				GitLabWebhookSigningKey: []byte("test"),
+				APIKeys:                 testAPIKeys("api-secret"), // #nosec G101 -- test fixture.
+				McpEnabled:              true,
+				OpenAPIEnabled:          true,
+				WebhookSecret:           "webhook-secret", // #nosec G101 -- test fixture.
 			},
 			wantEndpoints: []string{HealthPath, APIPath, MCPPath, WebhookPath, OpenAPIRestPath, OpenAPIWebhookPath, DocsPath, DocsWebhookPath},
 		},

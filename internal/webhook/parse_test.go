@@ -76,7 +76,7 @@ func TestParse(t *testing.T) {
 				}
 			}
 
-			_, p, err := Parse(r, testSecret)
+			_, p, err := Parse(r, testSecret, nil)
 			if tc.expectedError == nil {
 				if err != nil {
 					t.Fatalf("expected no error, got %v", err)
@@ -109,7 +109,7 @@ func TestParseOCIRequiresSourceField(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, webhookPath, bytes.NewReader(payload))
 	r.Header.Set(ScmProviderSecurityHeaders[OCIRegistry], "sha256="+GenerateHMAC(payload, testSecret))
 
-	_, _, err := Parse(r, testSecret)
+	_, _, err := Parse(r, testSecret, nil)
 	if !errors.Is(err, ErrParsingPayload) {
 		t.Fatalf("expected %v, got %v", ErrParsingPayload, err)
 	}
@@ -122,7 +122,7 @@ func TestParseOCIDerivesRepositoryAndRefFromArtifact(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, webhookPath, bytes.NewReader(payload))
 	r.Header.Set(ScmProviderSecurityHeaders[OCIRegistry], "sha256="+GenerateHMAC(payload, testSecret))
 
-	_, p, err := Parse(r, testSecret)
+	_, p, err := Parse(r, testSecret, nil)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}

@@ -15,7 +15,7 @@ This page shows how to set up a webhook for your deployments.
 
 ## Webhook Endpoint
 
-To enable the webhook endpoint, set the `WEBHOOK_SECRET` [environment variable](App-Settings.md#api-and-webhook-settings) to a secure secret value and publish the webhook port in the doco-cd `docker-compose.yml` file.
+To enable the webhook endpoint, set `WEBHOOK_SECRET` or `GITLAB_WEBHOOK_SIGNING_TOKEN` (or the corresponding `_FILE` setting) in the [app settings](App-Settings.md#api-and-webhook-settings) and publish the webhook port in the doco-cd `docker-compose.yml` file.
 The default port is `80`; see the `HTTP_PORT` [environment variable](App-Settings.md#http-and-network-settings).
 If you want doco-cd to terminate TLS itself, also set both `HTTP_TLS_CERT_FILE` and `HTTP_TLS_KEY_FILE`.
 
@@ -173,20 +173,25 @@ To find more information about the webhook endpoint, see the [Webhook Listener E
       Replace `doco-cd.example.com` with the domain or ip address of the app endpoint. You can also use wildcards like `*.example.com`
     - Restart Gitea to apply the changes to the configuration.
 
-=== "Gitlab"
+=== "GitLab"
     
     1. Go to your repository settings.
     2. Click on `Webhooks`.
     3. Click on the `Add new webhook` button.
     4. Fill in the following fields:
          - **URL**: The URL to the app endpoint, e.g. `https://example.com/v1/webhook`.
-         - **Secret Token**: The `WEBHOOK_SECRET` you have set in your app configuration (See [App Settings](App-Settings.md#api-and-webhook-settings)).
+         - **Signing token** (recommended): Set the same `whsec_<base64>` token in GitLab and `GITLAB_WEBHOOK_SIGNING_TOKEN` in doco-cd. For signed GitLab webhooks alone, leave **Secret token** and `WEBHOOK_SECRET` unset.
+         - **Secret token** (legacy): If no signing token is configured in doco-cd, use `WEBHOOK_SECRET` instead.
          - **Trigger**: Set this to `Push events` and/or `Tag push events`.
          - **SSL verification**: Enable this if you have a valid SSL certificate for the app endpoint.
     5. Click on the `Test` button and then `Push events` to test the webhook.
     
     !!! note
-        If you use the [`wait=true`](Endpoints/Webhook-Listener.md#wait) query parameter, you may need to extend the webhook delivery timeout in the Gitlab config file `gitlab.rb` to allow for longer running deployments (e.g., when pulling big images)
+        To migrate, enable [signing](https://docs.gitlab.com/user/project/integrations/webhooks/) on all GitLab webhooks first, keeping their secret tokens. Then configure the shared GitLab signing token in doco-cd and restart it. Test delivery before removing the legacy tokens from GitLab. Keep `WEBHOOK_SECRET` for other providers.
+
+        Once configured, doco-cd requires a valid HMAC-SHA256 signature for every GitLab webhook, even if the secret token matches. Keep clocks synchronized. Timestamps more than five minutes in the past or future are rejected. Duplicate deliveries within that window are not filtered.
+
+        If you use the [`wait=true`](Endpoints/Webhook-Listener.md#wait) query parameter, you may need to extend the webhook delivery timeout in the GitLab config file `gitlab.rb` to allow for longer running deployments (e.g., when pulling big images)
         This can be done by setting the `webhook_timeout` variable in the `gitlab.rb` file. You may want to increase this to 30 seconds or more depending on your deployment time.
 
 
