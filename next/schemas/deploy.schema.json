@@ -413,7 +413,7 @@
               "boolean",
               "null"
             ],
-            "description": "Path is the provider specific location to read from. The format is the same as\na secret reference of the provider, but without the final key or secret part."
+            "description": "Path is the provider specific location to read from. The format is the same as\na secret reference of the provider, but without the final key or secret part.\nFor 1Password, the path can also be the name or ID of an Environment."
           },
           "prefix": {
             "type": [
@@ -434,7 +434,7 @@
         },
         "additionalProperties": false
       },
-      "description": "ExternalSecretsPaths lists secret provider paths. All secrets below each path are fetched and made available as variables named after the secrets (upper case, other characters replaced by underscore). Explicit ExternalSecrets entries win on name collision. Supported by Infisical, OpenBao, AWS Secrets Manager, Azure Key Vault and Bitwarden Secrets Manager.",
+      "description": "ExternalSecretsPaths lists secret provider paths. All secrets below each path are fetched and made available as variables named after the secrets (upper case, other characters replaced by underscore). Explicit ExternalSecrets entries win on name collision. Supported by Infisical, OpenBao, AWS Secrets Manager, Azure Key Vault, Bitwarden Secrets Manager and 1Password.",
       "default": []
     },
     "auto_discovery": {
@@ -716,5 +716,5 @@
   },
   "title": "Doco-CD deployment configuration",
   "type": "object",
-  "x-doco-cd-version": "v0.141.1"
+  "x-doco-cd-version": "e522b1a2ae7e0ead2892f0b0a8956f4f81bb295b"
 }
