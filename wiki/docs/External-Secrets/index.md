@@ -205,9 +205,10 @@ A name that starts with a digit gets an underscore in front. With the example ab
 
 !!! note "Supported providers"
     Bulk fetching is available for [Infisical](Infisical.md#fetching-all-secrets-of-a-path), [OpenBao](Openbao.md#fetching-all-secrets-of-a-path) (KV v2),
-    [AWS Secrets Manager](AWS-Secrets-Manager.md#fetching-all-secrets-of-a-path), [Azure Key Vault](Azure-Key-Vault.md#fetching-all-secrets-of-a-path)
-    and [Bitwarden Secrets Manager](Bitwarden-Secrets-Manager.md#fetching-all-secrets-of-a-path).
-    The [1Password](1Password.md) and [Webhook](Webhook.md) providers do not support it. The deployment fails with an error if you use `external_secrets_paths` with them.
+    [AWS Secrets Manager](AWS-Secrets-Manager.md#fetching-all-secrets-of-a-path), [Azure Key Vault](Azure-Key-Vault.md#fetching-all-secrets-of-a-path),
+    [Bitwarden Secrets Manager](Bitwarden-Secrets-Manager.md#fetching-all-secrets-of-a-path)
+    and [1Password](1Password.md#fetching-all-secrets-of-a-path) (Environments and vault items. [1Password Connect](1Password-Connect.md) supports vault items only).
+    The [Webhook](Webhook.md) provider does not support it. The deployment fails with an error if you use `external_secrets_paths` with it.
 
 !!! note "Precedence"
     Secrets from `external_secrets_paths` have the lowest priority. The order is:

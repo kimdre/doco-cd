@@ -51,9 +51,40 @@ external_secrets:
   DB_PASSWORD: "op://vault/item/field"
 ```
 
-!!! note "No bulk fetching"
-    1Password does not support [`external_secrets_paths`](index.md#fetching-secrets-in-bulk). Each secret must be listed in `external_secrets`.
-    The deployment fails if `external_secrets_paths` is set.
+## Fetching all secrets of a path
+
+Use [`external_secrets_paths`](index.md#fetching-secrets-in-bulk) to fetch every secret of a [1Password Environment](https://developer.1password.com/docs/environments/) or every field of a vault item at once.
+The `path` uses one of these formats:
+
+| Format                          | Fetches                                                  |
+|---------------------------------|----------------------------------------------------------|
+| `<environment>`                 | All secrets of the Environment with this name or ID      |
+| `op://<vault>/<item>`           | All fields of the item                                   |
+| `op://<vault>/<item>/<section>` | All fields in one section of the item                    |
+
+```yaml title=".doco-cd.yml"
+name: myapp
+external_secrets_paths:
+  - path: myapp-production            # 1Password Environment
+  - path: op://Doco-CD/Database       # All fields of a vault item
+    prefix: DB_
+```
+
+- A path that starts with `op://` is an item path. Every other path is the name or ID of an Environment.
+- For an Environment, the variable name is built from the secret name. Hidden values are fetched too.
+- For an item, the variable name is built from the field label. For example, the field `password` with the prefix `DB_` becomes `DB_PASSWORD`.
+  Fields without a label and the notes of the item are skipped.
+- Vault, item, and section can be names or IDs. If more than one vault, item, or section has the same name, the deployment fails. Use the ID instead.
+  With service account authentication, archived items are ignored.
+- The third segment of an item path selects a section, not a field. To fetch one field, add it to `external_secrets`.
+- You can URL-encode the segments of an item path, for example `%2F` for a `/` in a name.
+- Secret names and field labels must be unique inside one path. The deployment fails if two secrets have the same name.
+- `recursive` has no effect.
+- With [client-side caching](#client-side-caching), each path counts as one cache entry.
+
+!!! warning "Environments need service account authentication"
+    Grant the service account read access to each Environment that you use.
+    [1Password Connect](1Password-Connect.md) cannot read Environments. With Connect, only item paths work.
 
 ## Client-Side Caching
 

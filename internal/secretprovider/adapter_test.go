@@ -4,7 +4,13 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	onepassword "github.com/kimdre/doco-cd/internal/secretprovider/1password"
 )
+
+// The adapter finds bulk support through a type assertion. This check fails the build if the
+// 1Password provider loses the method.
+var _ BulkSecretProvider = (*onepassword.Provider)(nil)
 
 type secretProviderCloseAssertion interface {
 	SecretValueProvider
