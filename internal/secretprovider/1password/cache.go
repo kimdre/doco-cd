@@ -36,7 +36,7 @@ func NewCache(enabled bool, ttl time.Duration, maxSize int) *Cache {
 // Get retrieves a cached value by key if it exists and hasn't expired.
 // Returns the value and true if found and valid, empty string and false otherwise.
 func (c *Cache) Get(key string) (string, bool) {
-	if !c.enabled {
+	if c == nil || !c.enabled {
 		return "", false
 	}
 
@@ -66,7 +66,7 @@ func (c *Cache) Get(key string) (string, bool) {
 
 // Set stores a value in the cache with an expiration time based on the configured TTL.
 func (c *Cache) Set(key, value string) {
-	if !c.enabled {
+	if c == nil || !c.enabled {
 		return
 	}
 
