@@ -105,8 +105,8 @@ func RegisterRoutes(mux *http.ServeMux, h *Handler, mounts Mounts) ([]string, er
 		h.log.Info("api endpoints disabled, no api keys configured")
 	}
 
-	if h.appConfig.WebhookSecret == "" {
-		h.log.Info("webhook endpoints disabled, no webhook secret configured")
+	if !webhookEnabled(h.appConfig) {
+		h.log.Info("webhook endpoints disabled, no webhook credentials configured")
 	}
 
 	if h.appConfig.OpenAPIEnabled {

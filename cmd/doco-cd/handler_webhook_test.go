@@ -326,6 +326,25 @@ func newConcurrencyTestWebhookRequest(t *testing.T, appConfig *app.Config, targe
 	return req
 }
 
+func TestGitLabWebhookRequiresSignature(t *testing.T) {
+	h := newConcurrencyTestHandler(t, func(context.Context, reconciliation.DeployRequest) error {
+		t.Error("unexpected deployment")
+		return nil
+	})
+	h.appConfig.WebhookSecret = "legacy"
+	h.appConfig.GitLabWebhookSigningKey = []byte("test")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/webhook", bytes.NewReader([]byte("{}")))
+	req.Header.Set("X-Gitlab-Token", h.appConfig.WebhookSecret)
+
+	rr := httptest.NewRecorder()
+	h.WebhookHandler(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rr.Code)
+	}
+}
+
 func TestWebhookHandlerSkippedCommitStatusIncludesTarget(t *testing.T) {
 	h := newConcurrencyTestHandler(t, func(context.Context, reconciliation.DeployRequest) error {
 		return stages.NewSkippedRunError([]stages.SkippedStack{{

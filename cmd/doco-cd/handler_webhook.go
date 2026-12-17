@@ -660,7 +660,7 @@ func (h *orchestrationHandler) WebhookHandler(w http.ResponseWriter, r *http.Req
 	// Limit the request body size
 	r.Body = http.MaxBytesReader(w, r.Body, h.appConfig.MaxPayloadSize)
 
-	provider, payload, err := webhook.Parse(r, h.appConfig.WebhookSecret)
+	provider, payload, err := webhook.Parse(r, h.appConfig.WebhookSecret, h.appConfig.GitLabWebhookSigningKey)
 	if err != nil {
 		var (
 			statusCode int

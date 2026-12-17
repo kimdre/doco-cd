@@ -13,7 +13,7 @@ var (
 )
 
 // Parse parses the payload and returns the parsed payload data.
-func Parse(r *http.Request, secretKey string) (ScmProvider, ParsedPayload, error) {
+func Parse(r *http.Request, secretKey string, gitLabKey []byte) (ScmProvider, ParsedPayload, error) {
 	if r.Body == nil {
 		return Unknown, ParsedPayload{}, fmt.Errorf("%w: request body is empty", ErrParsingPayload)
 	}
@@ -36,7 +36,7 @@ func Parse(r *http.Request, secretKey string) (ScmProvider, ParsedPayload, error
 		return Unknown, ParsedPayload{}, fmt.Errorf("%w: request body is empty", ErrParsingPayload)
 	}
 
-	provider, err := verifyProviderSecret(r, payload, secretKey)
+	provider, err := verifyProviderSecret(r, payload, secretKey, gitLabKey)
 	if err != nil {
 		return Unknown, ParsedPayload{}, err
 	}

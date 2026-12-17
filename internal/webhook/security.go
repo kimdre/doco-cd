@@ -4,11 +4,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -76,8 +79,45 @@ func verifySignature(payload []byte, signature, secretKey string) error {
 	return nil
 }
 
-// VerifyProviderSecret checks and verifies the security header and returns the provider if verification is successful.
-func verifyProviderSecret(r *http.Request, payload []byte, secretKey string) (ScmProvider, error) {
+const GitLabSignatureHeader = "webhook-signature"
+
+func verifyGitLabSignature(headers http.Header, payload, key []byte, now time.Time) error {
+	const tolerance = int64(5 * time.Minute / time.Second)
+
+	id := headers.Get("webhook-id")
+	timestamp := headers.Get("webhook-timestamp")
+
+	seconds, err := strconv.ParseInt(timestamp, 10, 64)
+	if id == "" || err != nil || seconds < now.Unix()-tolerance || seconds > now.Unix()+tolerance {
+		return ErrHMACVerificationFailed
+	}
+
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(id + "." + timestamp + "."))
+	mac.Write(payload)
+	expected := []byte("v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+
+	for _, value := range headers.Values(GitLabSignatureHeader) {
+		for signature := range strings.SplitSeq(value, " ") {
+			if hmac.Equal([]byte(signature), expected) {
+				return nil
+			}
+		}
+	}
+
+	return ErrHMACVerificationFailed
+}
+
+func verifyProviderSecret(r *http.Request, payload []byte, secretKey string, gitLabKey []byte) (ScmProvider, error) {
+	if len(gitLabKey) > 0 && (r.Header.Values(GitLabSignatureHeader) != nil ||
+		r.Header.Get(ScmProviderSecurityHeaders[Gitlab]) != "" || r.Header.Get(ScmProviderEventHeaders[Gitlab]) != "") {
+		return Gitlab, verifyGitLabSignature(r.Header, payload, gitLabKey, time.Now())
+	}
+
+	if secretKey == "" {
+		return Unknown, ErrHMACVerificationFailed
+	}
+
 	switch {
 	case r.Header.Get(ScmProviderSecurityHeaders[Github]) != "":
 		signature := strings.TrimPrefix(r.Header.Get(ScmProviderSecurityHeaders[Github]), "sha256=")

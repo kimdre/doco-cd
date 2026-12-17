@@ -287,7 +287,8 @@ All supported routes are documented even when currently disabled.`
 		return `
 ## Webhook API
 
-Authenticated routes require ` + "`WEBHOOK_SECRET` or `WEBHOOK_SECRET_FILE`" + ` being set in the doco-cd environment.
+Configure WEBHOOK_SECRET or GITLAB_WEBHOOK_SIGNING_TOKEN (or their _FILE variants).
+When the signing token is set, GitLab requests require webhook-id, webhook-timestamp and webhook-signature instead of X-Gitlab-Token.
 
 All supported routes are documented even when currently disabled.`
 	default:
@@ -296,7 +297,7 @@ All supported routes are documented even when currently disabled.`
 
 Authenticated REST routes require a key configured through ` + "`API_KEYS` or `API_KEYS_FILE`" + `.
 
-Webhook routes require ` + "`WEBHOOK_SECRET` or `WEBHOOK_SECRET_FILE`" + ` being set in the doco-cd environment.
+Webhook routes require WEBHOOK_SECRET or GITLAB_WEBHOOK_SIGNING_TOKEN (or their _FILE variants).
 
 All supported routes are documented even when disabled in the current process.`
 	}
@@ -389,6 +390,7 @@ func addReferencedSecuritySchemes(components *openapi3.Components, routes []Rout
 	for name, header := range map[string]string{ // #nosec G101 -- these are HTTP header names, not credentials.
 		"GitHubSignature":  webhook.ScmProviderSecurityHeaders[webhook.Github],
 		"GitLabToken":      webhook.ScmProviderSecurityHeaders[webhook.Gitlab],
+		"GitLabSignature":  webhook.GitLabSignatureHeader,
 		"GiteaSignature":   webhook.ScmProviderSecurityHeaders[webhook.Gitea],
 		"GogsSignature":    webhook.ScmProviderSecurityHeaders[webhook.Gogs],
 		"ForgejoSignature": webhook.ScmProviderSecurityHeaders[webhook.Forgejo],
@@ -457,10 +459,15 @@ func apiSecurity() *openapi3.SecurityRequirements {
 	return &security
 }
 
+func webhookEnabled(config *app.Config) bool {
+	return config.WebhookSecret != "" || len(config.GitLabWebhookSigningKey) > 0
+}
+
 func webhookSecurity() *openapi3.SecurityRequirements {
 	security := openapi3.SecurityRequirements{
 		{"GitHubSignature": {}},
 		{"GitLabToken": {}},
+		{"GitLabSignature": {}},
 		{"GiteaSignature": {}},
 		{"GogsSignature": {}},
 		{"ForgejoSignature": {}},
@@ -534,6 +541,14 @@ func webhookParameters(includeTarget bool) openapi3.Parameters {
 	}
 	if includeTarget {
 		parameters = append(parameters, pathParameter("customTarget", "Custom deployment configuration target."))
+	}
+
+	for _, header := range []string{"webhook-id", "webhook-timestamp"} {
+		parameters = append(parameters, &openapi3.ParameterRef{
+			Value: openapi3.NewHeaderParameter(header).
+				WithDescription("Required for signed GitLab webhooks.").
+				WithSchema(openapi3.NewStringSchema()),
+		})
 	}
 
 	for _, header := range []string{
@@ -677,7 +692,6 @@ func createRouteCatalog(h *Handler, mounts Mounts, builder *schemaBuilder) ([]Ro
 	}
 
 	restEnabled := func(config *app.Config) bool { return len(config.APIKeys) > 0 }
-	webhookEnabled := func(config *app.Config) bool { return config.WebhookSecret != "" }
 	mcpEnabled := func(config *app.Config) bool { return config.McpEnabled && len(config.APIKeys) > 0 }
 	alwaysEnabled := func(*app.Config) bool { return true }
 

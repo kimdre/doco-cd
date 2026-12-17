@@ -16,6 +16,53 @@ import (
 	"github.com/kimdre/doco-cd/internal/syncwindow"
 )
 
+func TestGitLabWebhookSigningToken(t *testing.T) {
+	const (
+		name  = "GITLAB_WEBHOOK_SIGNING_TOKEN"
+		token = "whsec_dGVzdA==" // #nosec G101 -- test fixture.
+	)
+
+	file := path.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, value, file string
+		valid             bool
+	}{
+		{"environment", token, "", true},
+		{"file", "", file, true},
+		{"both", token, file, false},
+		{"missing prefix", "dGVzdA==", "", false},
+		{"empty key", "whsec_", "", false},
+		{"invalid base64", "whsec_!", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(name, tc.value)
+			t.Setenv(name+"_FILE", tc.file)
+			t.Setenv("WEBHOOK_SECRET", "")
+
+			cfg, err := GetConfig()
+			if !tc.valid {
+				if err == nil || (tc.value != "whsec_" && strings.Contains(err.Error(), tc.value)) {
+					t.Fatal("expected a configuration error without the token")
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if string(cfg.GitLabWebhookSigningKey) != "test" {
+				t.Fatal("unexpected signing key")
+			}
+		})
+	}
+}
+
 func TestGetConfig(t *testing.T) {
 	// Set up test cases
 	tests := []struct {
