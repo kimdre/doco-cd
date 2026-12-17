@@ -334,7 +334,7 @@ func TestOpenAPIDocumentDescribesSecurityParametersAndSchemas(t *testing.T) {
 		t.Fatal("targeted webhook is missing its request body or path parameter")
 	}
 
-	if targetedWebhook.Security == nil || len(*targetedWebhook.Security) != 6 {
+	if targetedWebhook.Security == nil || len(*targetedWebhook.Security) != 7 {
 		t.Fatal("webhook security alternatives are missing")
 	}
 
@@ -344,9 +344,15 @@ func TestOpenAPIDocumentDescribesSecurityParametersAndSchemas(t *testing.T) {
 		}
 	}
 
+	signature := document.Components.SecuritySchemes["GitLabSignature"]
+	if signature == nil || signature.Value == nil || signature.Value.In != "header" || signature.Value.Name != "webhook-signature" {
+		t.Fatal("GitLabSignature must use the webhook-signature header")
+	}
+
 	for _, header := range []string{
 		"X-Hub-Signature-256",
 		"X-Gitlab-Token",
+		"webhook-signature",
 		"X-Gitea-Signature",
 		"X-Gogs-Signature",
 		"X-Forgejo-Signature",
@@ -357,8 +363,10 @@ func TestOpenAPIDocumentDescribesSecurityParametersAndSchemas(t *testing.T) {
 		}
 	}
 
-	if parameterByName(targetedWebhook.Parameters, "X-GitHub-Event") == nil {
-		t.Fatal("webhook operation is missing provider event headers")
+	for _, header := range []string{"X-GitHub-Event", "webhook-id", "webhook-timestamp"} {
+		if parameterByName(targetedWebhook.Parameters, header) == nil {
+			t.Errorf("webhook operation is missing header %q", header)
+		}
 	}
 
 	webhookPayload := document.Components.Schemas["WebhookPayload"]
@@ -474,7 +482,7 @@ func TestRegisterRoutesServesPublicOpenAPIAndSwaggerUI(t *testing.T) {
 			path:                    OpenAPIWebhookPath,
 			includedPath:            WebhookPath,
 			excludedPath:            APIPath + "/projects",
-			wantSecuritySchemeCount: 6,
+			wantSecuritySchemeCount: 7,
 			excludedSecurityScheme:  apiKeySecurityScheme,
 			includedTag:             "Webhooks",
 			excludedTag:             "Projects",
