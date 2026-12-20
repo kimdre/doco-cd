@@ -466,9 +466,9 @@ func TestShouldSkipOCIDeployment(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := shouldSkipOCIDeployment(tt.forceRecreate, tt.deployed, tt.resolved, tt.deployedHash, tt.resolvedHash)
+			got := compareOCI(tt.deployed, tt.resolved, tt.deployedHash, tt.resolvedHash).canSkip(tt.forceRecreate)
 			if got != tt.want {
-				t.Errorf("shouldSkipOCIDeployment() = %v, want %v", got, tt.want)
+				t.Errorf("canSkip() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -501,7 +501,7 @@ func TestShouldSkipOCIDeployment_InterpolationEnvironmentChanged(t *testing.T) {
 		t.Fatalf("hash resolved project: %v", err)
 	}
 
-	if shouldSkipOCIDeployment(false, "sha256:abc", "sha256:abc", deployedHash, resolvedHash) {
+	if compareOCI("sha256:abc", "sha256:abc", deployedHash, resolvedHash).canSkip(false) {
 		t.Fatal("expected environment-only project change to prevent OCI deployment skip")
 	}
 }

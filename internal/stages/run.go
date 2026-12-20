@@ -217,6 +217,8 @@ func (s *StageManager) runStageOrder(ctx context.Context, admitMutation Mutation
 		// The handover's own run posts the commit status. A second run must
 		// not open another check for the same stack.
 		if stageName == StagePreDeploy && s.handoverAlreadyActive() {
+			s.DeployState.Decision = DeploymentDecision{}
+
 			stageLog.Debug("self-update handover in progress")
 
 			if s.retryAttempt != nil {
@@ -235,6 +237,7 @@ func (s *StageManager) runStageOrder(ctx context.Context, admitMutation Mutation
 
 			releaseMutation, admissionErr = admitMutation(ctx)
 			if admissionErr != nil {
+				s.DeployState.Decision = SkipDecision(admissionErr)
 				if !errors.Is(admissionErr, ErrSkipDeployment) && !lifecycle.IsCanceled(admissionErr) &&
 					shouldPostFailureCommitStatus(s.DeployConfig.Destroy.Enabled) {
 					s.postStatus(ctx, commitstatus.FailureStatus(failureCommitStatusState(stageName), admissionErr))

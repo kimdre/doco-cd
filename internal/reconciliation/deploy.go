@@ -328,13 +328,13 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 			m.deployments.start(req.Repository.Name, dc.Context, dc.Name)
 			defer m.deployments.finish(req.Repository.Name, dc.Context, dc.Name)
 
-			var revision string
-
-			revision, deployErr = m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, dc, gitChanges, gitAncestry, gate)
+			result := stackResult{config: dc, name: dc.Name, context: dc.Context}
+			result.appliedRevision, deployErr = m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, &result, gitChanges, gitAncestry, gate)
+			result.err = deployErr
 
 			gate.record(dc, deployErr)
 
-			resultCh <- stackResult{config: dc, name: dc.Name, context: dc.Context, err: deployErr, appliedRevision: revision}
+			resultCh <- result
 		}(i, deployCfg)
 	}
 
@@ -343,7 +343,13 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 	close(resultCh)
 
 	results := make([]stackResult, 0, len(req.DeployConfigs))
+
 	for e := range resultCh {
+		// Pauses, webhook filters and busy stacks can skip before pre-deploy.
+		if e.decision.Action == "" && errors.Is(e.err, stages.ErrSkipDeployment) {
+			e.decision = stages.SkipDecision(e.err)
+		}
+
 		results = append(results, e)
 	}
 
@@ -364,6 +370,7 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 
 // stackResult is the result of deploying one stack of a request.
 type stackResult struct {
+	decision          stages.DeploymentDecision
 	config            *deployConfig.Config
 	name              string
 	context           string
@@ -581,9 +588,10 @@ func resolveDeployContext(ctx context.Context, contexts *docker.ContextRegistry,
 }
 
 func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deployLog *slog.Logger,
-	deploymentDockerCli command.Cli, swarmAvailable bool, dc *deployConfig.Config, gitChanges *stages.GitChangeCache,
+	deploymentDockerCli command.Cli, swarmAvailable bool, result *stackResult, gitChanges *stages.GitChangeCache,
 	gitAncestry *stages.GitAncestryCache, gate *syncWindowGate,
 ) (string, error) {
+	dc := result.config
 	if err := m.admitPause(req, dc, nil); err != nil {
 		return "", err
 	}
@@ -718,6 +726,8 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 
 		return release, nil
 	})
+	result.decision = stageMgr.DeployState.Decision
+
 	if err == nil {
 		m.recordStackCompletion(req, dc)
 
