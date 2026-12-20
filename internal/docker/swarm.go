@@ -254,6 +254,12 @@ func SwarmServiceReplicas(ctx context.Context, dockerCLI command.Cli, serviceNam
 func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 	deployConfig *deploy.Config, externalWorkingDir string,
 ) (*composetypes.Config, *options.Deploy, error) {
+	return loadSwarmStack(dockerCli, project, deployConfig, externalWorkingDir, slog.Default().With("stack", deployConfig.Name))
+}
+
+func loadSwarmStack(dockerCli command.Cli, project *types.Project,
+	deployConfig *deploy.Config, externalWorkingDir string, log *slog.Logger,
+) (*composetypes.Config, *options.Deploy, error) {
 	secretValues, configValues, err := swarmObjectValues(project)
 	if err != nil {
 		return nil, nil, err
@@ -296,7 +302,7 @@ func LoadSwarmStack(dockerCli command.Cli, project *types.Project,
 		Timeout:           deployConfig.Timeout.Duration(),
 	}
 
-	cfg, err := swarmInternal.LoadComposefile(dockerCli, project, deployConfig.Internal.Environment, externalWorkingDir, resolved)
+	cfg, err := swarmInternal.LoadComposefile(dockerCli, project, deployConfig.Internal.Environment, externalWorkingDir, resolved, log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load compose file: %w", err)
 	}

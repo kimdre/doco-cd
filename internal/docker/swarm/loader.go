@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -23,7 +24,7 @@ import (
 
 // LoadComposefile loads either the original files or the resolved YAML for a
 // project with includes. The resolved YAML stays in memory.
-func LoadComposefile(dockerCli command.Cli, project *compose.Project, environment map[string]string, workingDir string, resolved []byte) (*types.Config, error) {
+func LoadComposefile(dockerCli command.Cli, project *compose.Project, environment map[string]string, workingDir string, resolved []byte, log *slog.Logger) (*types.Config, error) {
 	files, input := project.ComposeFiles, io.Reader(dockerCli.In())
 	if resolved != nil {
 		files, input = []string{"-"}, bytes.NewReader(resolved)
@@ -73,8 +74,7 @@ func LoadComposefile(dockerCli command.Cli, project *compose.Project, environmen
 		return p == "security_opt"
 	})
 	if len(unsupportedProperties) > 0 {
-		_, _ = fmt.Fprintf(dockerCli.Err(), "Ignoring unsupported options: %s\n\n",
-			strings.Join(unsupportedProperties, ", "))
+		log.Warn("ignoring unsupported Swarm options", slog.Any("options", unsupportedProperties))
 	}
 
 	deprecatedProperties := loader.GetDeprecatedProperties(dicts...)

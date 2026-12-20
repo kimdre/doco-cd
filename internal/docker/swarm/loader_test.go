@@ -1,15 +1,41 @@
 package swarm
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
+	compose "github.com/compose-spec/compose-go/v2/types"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
 	"gotest.tools/v3/fs"
 )
+
+func TestLoadComposefileIgnoredOptions(t *testing.T) {
+	t.Parallel()
+
+	var logs, stderr bytes.Buffer
+
+	log := slog.New(slog.NewJSONHandler(&logs, nil)).With("stack", "example")
+	load := func(option string) error {
+		data := []byte("services:\n  app:\n    image: alpine\n    " + option + "\n")
+		_, err := LoadComposefile(newLoaderTestCLI(&stderr), &compose.Project{}, nil, t.TempDir(), data, log)
+
+		return err
+	}
+
+	assert.NilError(t, load("security_opt: [no-new-privileges:true]"))
+	assert.Equal(t, logs.Len(), 0)
+	assert.NilError(t, load("build: private-path"))
+	assert.Assert(t, is.Contains(logs.String(), `"options":["build"]`))
+	assert.Assert(t, is.Contains(logs.String(), `"stack":"example"`))
+	assert.Check(t, !bytes.Contains(logs.Bytes(), []byte("private-path")))
+	assert.Equal(t, stderr.Len(), 0)
+	assert.Assert(t, load("unknown_field: true") != nil)
+}
 
 func TestGetConfigDetails(t *testing.T) {
 	content := `

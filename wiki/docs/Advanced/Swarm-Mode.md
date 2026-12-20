@@ -17,6 +17,11 @@ You can overwrite this globally to always deploy as Compose projects while runni
 
 The deployment happens the same way as with Docker Compose projects, see the [Deploy Settings](../Deploy-Settings.md)
 
+## Ignored Compose options
+
+If Swarm ignores a Compose option such as `build`, the deployment log lists the option name without its value.
+Invalid fields still fail validation. Use `image` to specify an image that the nodes can pull.
+
 ## Replica count
 
 Each deployment sets the replica count of a service to its `deploy.replicas` value.
