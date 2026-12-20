@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/selfupdate"
+	"github.com/kimdre/doco-cd/internal/test"
 )
 
 func TestResolveSelfUpdateRole(t *testing.T) {
@@ -182,15 +185,172 @@ func TestSuccessorWaitsForRecordedStart(t *testing.T) {
 
 type finalizerDockerClient struct {
 	client.APIClient
-	stopErr    error
-	removeErr  error
-	inspectErr error
-	unhealthy  bool
-	stops      int
-	removes    int
-	removedIDs []string
-	list       []container.Summary
-	listErr    error
+	stopErr     error
+	removeErr   error
+	inspectErr  error
+	unhealthy   bool
+	stops       int
+	removes     int
+	removedIDs  []string
+	list        []container.Summary
+	listErr     error
+	pruned      string
+	pruneErr    error
+	pruneOpts   client.ImageRemoveOptions
+	beforePrune []string
+}
+
+func (c *finalizerDockerClient) ImageRemove(_ context.Context, id string, opts client.ImageRemoveOptions) (client.ImageRemoveResult, error) {
+	c.pruned = id
+	c.pruneOpts = opts
+	c.beforePrune = slices.Clone(c.removedIDs)
+
+	return client.ImageRemoveResult{}, c.pruneErr
+}
+
+func TestSuccessorPrunesPredecessorImage(t *testing.T) {
+	const imageID = "sha256:old"
+
+	for _, tc := range []struct {
+		name      string
+		state     selfupdate.State
+		image     string
+		listErr   error
+		pruneErr  error
+		wantPrune bool
+	}{
+		{name: "scale-out", state: selfupdate.StateDrained, image: imageID, wantPrune: true},
+		{name: "applier", state: selfupdate.StateApplied, image: imageID, wantPrune: true},
+		{name: "disabled or legacy", state: selfupdate.StateApplied},
+		{name: "rollback", state: selfupdate.StateRolledBack, image: imageID},
+		{name: "cleanup incomplete", state: selfupdate.StateApplied, image: imageID, listErr: errors.New("list failed")},
+		{name: "replay", state: selfupdate.StateFinalising, image: imageID, pruneErr: errdefs.ErrNotFound, wantPrune: true},
+		{name: "in use", state: selfupdate.StateApplied, image: imageID, pruneErr: errdefs.ErrConflict, wantPrune: true},
+		{name: "nonfatal error", state: selfupdate.StateApplied, image: imageID, pruneErr: errors.New("denied"), wantPrune: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := selfupdate.NewStore(t.TempDir())
+
+			record := selfupdate.Record{
+				ID: "handover", State: tc.state, Stack: "self",
+				Predecessor: selfupdate.ContainerRef{ID: "old"},
+				Deploy:      selfupdate.DeployInfo{PruneImageID: tc.image},
+			}
+			if err := store.Create(&record); err != nil {
+				t.Fatal(err)
+			}
+
+			current, err := store.Load(record.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			apiClient := &finalizerDockerClient{
+				list: []container.Summary{{ID: "applier"}}, listErr: tc.listErr, pruneErr: tc.pruneErr,
+			}
+
+			err = finalizeAsSuccessor(t.Context(), logger.New(slog.LevelError), apiClient, nil, store, current, "new")
+			if !errors.Is(err, tc.listErr) {
+				t.Fatal(err)
+			}
+
+			if !tc.wantPrune {
+				if apiClient.pruned != "" {
+					t.Fatalf("unexpected removal of %s", apiClient.pruned)
+				}
+
+				return
+			}
+
+			if apiClient.pruned != imageID || apiClient.pruneOpts.Force || apiClient.pruneOpts.PruneChildren ||
+				!slices.Equal(apiClient.beforePrune, []string{"old", "applier"}) {
+				t.Fatalf("removed %q with %+v after %v", apiClient.pruned, apiClient.pruneOpts, apiClient.beforePrune)
+			}
+		})
+	}
+}
+
+func TestSuccessorPrunesPredecessorImageDockerIntegration(t *testing.T) {
+	if os.Getenv("DOCO_CD_RUN_DOCKER_INTEGRATION_TESTS") != "1" {
+		t.Skip("Docker integration tests are not enabled")
+	}
+
+	ctx := t.Context()
+	stack := test.ComposeUp(ctx, t, test.WithName(test.ConvertTestName(t.Name())), test.WithYAML(`
+services:
+  successor:
+    image: alpine:3.22
+    command: sleep 300
+`))
+	cli := stack.Client
+	successor := stack.ServiceContainerID(ctx, t, "successor")
+
+	// Give the test its own image ID. Never prune a shared fixture image.
+	image, err := cli.ContainerCommit(ctx, successor, client.ContainerCommitOptions{Comment: successor})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if _, err := cli.ImageRemove(context.Background(), image.ID, client.ImageRemoveOptions{}); err != nil && !errdefs.IsNotFound(err) {
+			t.Error(err)
+		}
+	})
+
+	consumer, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{Image: image.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if _, err := cli.ContainerRemove(context.Background(), consumer.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !errdefs.IsNotFound(err) {
+			t.Error(err)
+		}
+	})
+
+	if _, err = cli.ContainerStart(ctx, consumer.ID, client.ContainerStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	finalize := func(wantRemoved bool) {
+		t.Helper()
+
+		store := selfupdate.NewStore(t.TempDir())
+
+		record := selfupdate.Record{
+			ID: "handover", State: selfupdate.StateFinalising, Stack: stack.Name,
+			Deploy: selfupdate.DeployInfo{PruneImageID: image.ID},
+		}
+		if err := store.Create(&record); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := finalizeAsSuccessor(ctx, logger.New(slog.LevelWarn), cli, nil, store, record, successor); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := cli.ImageInspect(ctx, image.ID); (wantRemoved && !errdefs.IsNotFound(err)) || (!wantRemoved && err != nil) {
+			t.Fatalf("inspect predecessor image: %v, want removed=%t", err, wantRemoved)
+		}
+	}
+
+	finalize(false)
+
+	if _, err = cli.ContainerStop(ctx, consumer.ID, client.ContainerStopOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	finalize(false)
+
+	if _, err = cli.ContainerRemove(ctx, consumer.ID, client.ContainerRemoveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	finalize(true)
+
+	if _, err = cli.ContainerInspect(ctx, successor, client.ContainerInspectOptions{}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // ContainerStop records stop attempts for the finalizer tests.

@@ -289,6 +289,14 @@ func finalizeAsSuccessor(
 		return err
 	}
 
+	// Never force removal. Other containers, including the successor, may use this image.
+	if id := record.Deploy.PruneImageID; id != "" {
+		_, err := apiClient.ImageRemove(ctx, id, client.ImageRemoveOptions{})
+		if err != nil && !errdefs.IsNotFound(err) && !errdefs.IsConflict(err) {
+			log.Warn("self-update: failed to prune predecessor image", slog.String("image_id", id), logger.ErrAttr(err))
+		}
+	}
+
 	selfupdate.MaybeCrash(docker.SelfUpdateConfig().DataMountPath, string(selfupdate.StateFinalising), log.Logger)
 
 	if err := reporter.reportSuccess(ctx, log, record); err != nil {

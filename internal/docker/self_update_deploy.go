@@ -345,6 +345,10 @@ func runSelfUpdate(
 		Labels: successorLabels(project, target.Service, opts.Identity.Labels),
 	}
 
+	if deployConfig.PruneImages {
+		record.Deploy.PruneImageID = predecessor.Container.Image
+	}
+
 	if err = opts.Store.Create(record); err != nil {
 		return fmt.Errorf("create self-update record: %w", err)
 	}

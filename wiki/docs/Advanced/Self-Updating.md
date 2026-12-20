@@ -150,6 +150,14 @@ Expect a brief interruption while the replacement starts and becomes healthy.
 Webhook requests during the interruption may receive an 503 error. 
 The next poll catches up with missed changes.
 
+## Image pruning during Compose self-updates
+
+With [`prune_images`](../Deploy-Settings.md#available-settings) enabled, the successor tries to remove the previous image only after a successful
+handover and removal of the predecessor and applier containers. This keeps the image available for rollback.
+Docker can retain the image if another container (even a stopped one) uses it or if it has multiple tags.
+Pruning errors do not fail the update. Updates started by older versions that did not record the image ID
+skip this step.
+
 ## Failure handling
 
 Every Compose handover is journaled on the data volume, so a crash at any point is resolved on the next boot:
