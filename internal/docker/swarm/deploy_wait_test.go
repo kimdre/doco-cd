@@ -9,9 +9,69 @@ import (
 	"time"
 
 	swarmTypes "github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
+	"gotest.tools/v3/assert"
 
 	"github.com/kimdre/doco-cd/internal/selfupdate"
+	"github.com/kimdre/doco-cd/internal/test"
 )
+
+func TestSwarmPlacementTimeoutIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a Swarm manager")
+	}
+
+	cli := getDockerCli(t)
+
+	api := cli.Client()
+	if !resolveTestSwarmMode(t, api) {
+		t.Skip("requires a Swarm manager")
+	}
+
+	name := test.ConvertTestName(t.Name())
+	spec := swarmTypes.ServiceSpec{
+		Name: name,
+		TaskTemplate: swarmTypes.TaskSpec{
+			ContainerSpec: &swarmTypes.ContainerSpec{Image: "busybox:latest"},
+			Placement:     &swarmTypes.Placement{Constraints: []string{"node.id == " + name}},
+		},
+		Mode: swarmTypes.ServiceMode{Replicated: &swarmTypes.ReplicatedService{Replicas: new(uint64(1))}},
+	}
+	service, err := api.ServiceCreate(t.Context(), client.ServiceCreateOptions{Spec: spec})
+	assert.NilError(t, err)
+
+	t.Cleanup(func() {
+		_, _ = api.ServiceRemove(context.Background(), service.ID, client.ServiceRemoveOptions{})
+	})
+
+	err = WaitOnServicesWithTimeout(t.Context(), cli, []string{service.ID}, 5*time.Second)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, "0/1 tasks running: no suitable node")
+}
+
+func TestProgressClientCurrentTasks(t *testing.T) {
+	t.Parallel()
+
+	pending := swarmTypes.TaskStatus{State: swarmTypes.TaskStatePending, Err: "no suitable node (private detail)"}
+	api := &removeTaskClient{snapshots: [][]swarmTypes.Task{
+		{
+			{DesiredState: swarmTypes.TaskStateRunning, Status: pending},
+			{DesiredState: swarmTypes.TaskStateRunning, Status: swarmTypes.TaskStatus{State: swarmTypes.TaskStateRunning}},
+		},
+		{{DesiredState: swarmTypes.TaskStateShutdown, Status: pending}},
+	}}
+	c := &progressClient{APIClient: api, replicas: new(uint64(3))}
+
+	for _, want := range []taskProgress{{1, 3, ": no suitable node"}, {0, 3, ""}} {
+		if _, err := c.TaskList(t.Context(), client.TaskListOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := *c.latest.Load(); got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+}
 
 func TestSelfUpdateHandoverError(t *testing.T) {
 	t.Parallel()

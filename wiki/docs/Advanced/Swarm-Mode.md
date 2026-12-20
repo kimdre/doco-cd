@@ -24,6 +24,12 @@ To let an external tool, for example an autoscaler, control the replica count of
 set the `cd.doco.deployment.preserve_replicas` service label to `true`.
 See [Let an external tool control Swarm replicas](../Deploy-Settings.md#let-an-external-tool-control-swarm-replicas).
 
+## Rollout timeouts
+
+If a rollout times out, the error includes the last available task counts for the service being checked.
+For example, `0/1 tasks running: no suitable node` means Swarm could not place the task.
+Check node availability, placement constraints and resource reservations with `docker node ls` and `docker service ps --no-trunc <service>`.
+
 ## Configs and Secrets
 
 When deploying configs or secrets in Swarm mode, doco-cd will add a suffix to the name of configs and secrets. 
