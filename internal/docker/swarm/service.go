@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/cli/cli/command"
@@ -44,16 +45,79 @@ type Service struct {
 	JobStatus *swarm.JobStatus `json:",omitempty"`
 }
 
-// waitOnService waits for the service to converge. It outputs a progress bar,
-// if appropriate based on the CLI flags.
+// Reuse the CLI's progress polls. The deadline leaves no time for another API call.
+type progressClient struct {
+	client.APIClient
+	replicas *uint64
+	job      bool
+	latest   atomic.Pointer[taskProgress]
+}
+
+type taskProgress struct {
+	running, desired uint64
+	reason           string
+}
+
+func (c *progressClient) ServiceInspect(ctx context.Context, id string, opts client.ServiceInspectOptions) (client.ServiceInspectResult, error) {
+	result, err := c.APIClient.ServiceInspect(ctx, id, opts)
+	if err == nil {
+		mode := result.Service.Spec.Mode
+		c.job = mode.ReplicatedJob != nil || mode.GlobalJob != nil
+
+		c.replicas = nil
+		if mode.Replicated != nil {
+			c.replicas = mode.Replicated.Replicas
+		}
+	}
+
+	return result, err
+}
+
+func (c *progressClient) TaskList(ctx context.Context, opts client.TaskListOptions) (client.TaskListResult, error) {
+	result, err := c.APIClient.TaskList(ctx, opts)
+	if err != nil || c.job {
+		return result, err
+	}
+
+	snapshot := &taskProgress{}
+
+	for _, task := range result.Items {
+		if task.DesiredState != swarm.TaskStateRunning {
+			continue
+		}
+
+		snapshot.desired++
+
+		switch task.Status.State {
+		case swarm.TaskStateRunning:
+			snapshot.running++
+		case swarm.TaskStatePending:
+			// Never include raw daemon messages. They can contain deployment values.
+			if strings.Contains(task.Status.Err, "no suitable node") {
+				snapshot.reason = ": no suitable node"
+			}
+		}
+	}
+
+	if c.replicas != nil {
+		snapshot.desired = *c.replicas
+	}
+
+	c.latest.Store(snapshot)
+
+	return result, nil
+}
+
+// waitOnService waits for the service to converge.
 func waitOnService(ctx context.Context, dockerCli command.Cli, serviceID string) error {
 	errChan := make(chan error, 1)
+	api := &progressClient{APIClient: dockerCli.Client()}
 
 	pipeReader, pipeWriter := io.Pipe()
 	defer pipeReader.Close() // nolint:errcheck
 
 	go func() {
-		errChan <- progress.ServiceProgress(ctx, dockerCli.Client(), serviceID, pipeWriter)
+		errChan <- progress.ServiceProgress(ctx, api, serviceID, pipeWriter)
 
 		defer pipeWriter.Close() //nolint:errcheck
 	}()
@@ -62,6 +126,10 @@ func waitOnService(ctx context.Context, dockerCli command.Cli, serviceID string)
 	progressErr := jsonstream.ErrorReader(ctx, pipeReader)
 	if progressErr == nil {
 		progressErr = <-errChan
+	}
+
+	if snapshot := api.latest.Load(); snapshot != nil && errors.Is(progressErr, context.DeadlineExceeded) {
+		progressErr = fmt.Errorf("%d/%d tasks running%s: %w", snapshot.running, snapshot.desired, snapshot.reason, progressErr)
 	}
 
 	serviceResult, err := dockerCli.Client().ServiceInspect(ctx, serviceID, client.ServiceInspectOptions{})
