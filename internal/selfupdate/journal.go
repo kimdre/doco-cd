@@ -121,6 +121,7 @@ type DeployInfo struct {
 	Services       []string `json:"services,omitempty"`
 	NetworkDrift   bool     `json:"network_drift,omitempty"`
 	RemoveOrphans  bool     `json:"remove_orphans,omitempty"`
+	PruneImageID   string   `json:"prune_image_id,omitempty"`
 }
 
 // HealthTimeout is how long the successor may take to become healthy.
