@@ -21,7 +21,7 @@ func deploySwarmRuntime(ctx context.Context, req runtimeDeployRequest) (retErr e
 	req.phase.Set("deploying swarm stack")
 	req.stackLog.Info("deploying swarm stack")
 
-	cfg, opts, err := LoadSwarmStack(req.request.DockerCLI, req.project, deployConfig, req.externalWorkingDir)
+	cfg, opts, err := loadSwarmStack(req.request.DockerCLI, req.project, deployConfig, req.externalWorkingDir, req.stackLog)
 	if err != nil {
 		return fmt.Errorf("failed to load swarm stack: %w", err)
 	}

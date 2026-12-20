@@ -3,6 +3,7 @@ package swarm
 import (
 	"bytes"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,7 +151,7 @@ configs:
 
 	var stderr bytes.Buffer
 
-	config, err := LoadComposefile(newLoaderTestCLI(&stderr), project, nil, dir, nil)
+	config, err := LoadComposefile(newLoaderTestCLI(&stderr), project, nil, dir, nil, slog.Default())
 	assert.NilError(t, err)
 
 	assert.Check(t, is.Equal(config.Secrets["db_password"].File, ""))
