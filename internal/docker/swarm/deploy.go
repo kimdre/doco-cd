@@ -4,19 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/avast/retry-go/v5"
 	"github.com/docker/cli/cli/command"
-	"github.com/docker/cli/cli/compose/convert"
 	composetypes "github.com/docker/cli/cli/compose/types"
-	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 	"github.com/moby/moby/client/pkg/versions"
-
-	"github.com/kimdre/doco-cd/internal/common/types/set"
 
 	"github.com/kimdre/doco-cd/internal/docker/options"
 )
@@ -80,26 +75,6 @@ func checkDaemonIsSwarmManager(ctx context.Context, dockerClient client.APIClien
 	}
 
 	return true, nil
-}
-
-// pruneServices removes services that are no longer referenced in the source.
-func pruneServices(ctx context.Context, dockerCCLI command.Cli, namespace convert.Namespace, services set.Set[string], log *slog.Logger) {
-	apiClient := dockerCCLI.Client()
-
-	oldServices, err := GetStackServices(ctx, apiClient, namespace.Name())
-	if err != nil {
-		_, _ = fmt.Fprintln(dockerCCLI.Err(), "Failed to list services:", err)
-	}
-
-	var pruneSvcSlice []swarmTypes.Service
-
-	for _, service := range oldServices {
-		if _, exists := services[namespace.Descope(service.Spec.Name)]; !exists {
-			pruneSvcSlice = append(pruneSvcSlice, service)
-		}
-	}
-
-	removeServices(ctx, dockerCCLI, pruneSvcSlice, log)
 }
 
 func ScaleService(ctx context.Context, dockerCLI command.Cli, serviceName string, replicas uint64, wait, force bool) error {

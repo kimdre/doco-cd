@@ -211,6 +211,12 @@ Swarm services support privileges since Docker Engine 25.0 (API version 1.44).
 doco-cd fails the deployment if a service uses `security_opt` and the Swarm manager uses an older API version.
 Use Docker Engine 25.0 or later on every node that can run these tasks.
 
+## Removing orphan services
+
+With `remove_orphans: true`, doco-cd checks external networks, prepares resources and converts the service definitions before removing old services.
+It removes orphans before submitting replacements so a renamed service can reuse a published port.
+If listing or removing services fails, the deployment stops. Swarm does not undo earlier removals or resource creation.
+
 ## Image pruning
 
 With `prune_images` enabled, doco-cd runs a global job on every node after a deployment.

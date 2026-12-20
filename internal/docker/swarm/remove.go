@@ -74,7 +74,7 @@ func RunRemove(ctx context.Context, dockerCli command.Cli, opts options.Remove) 
 			continue
 		}
 
-		hasError := removeServices(ctx, dockerCli, services, opts.Logger)
+		hasError := removeServices(ctx, dockerCli, services, opts.Logger) != nil
 		// Keep the owner labels if a service could not be removed.
 		if !hasError {
 			hasError = releaseSharedObjects(ctx, secretStore(apiClient), dockerCli.Out(), dockerCli.Err(), namespace, sharedSecrets)
@@ -107,8 +107,8 @@ func sortServiceByName(services []swarm.Service) func(i, j int) bool {
 	}
 }
 
-func removeServices(ctx context.Context, dockerCLI command.Cli, services []swarm.Service, log *slog.Logger) bool {
-	var hasError bool
+func removeServices(ctx context.Context, dockerCLI command.Cli, services []swarm.Service, log *slog.Logger) error {
+	var errs []error
 
 	sort.Slice(services, sortServiceByName(services))
 
@@ -118,14 +118,14 @@ func removeServices(ctx context.Context, dockerCLI command.Cli, services []swarm
 		logService(log, "removing service", identity)
 
 		if _, err := dockerCLI.Client().ServiceRemove(ctx, service.ID, client.ServiceRemoveOptions{}); err != nil {
-			hasError = true
+			errs = append(errs, fmt.Errorf("remove service %s: %w", ServiceIdentity(identity.name, identity.id), err))
 
 			logServiceError(log, "failed to remove service", identity, err)
 			_, _ = fmt.Fprintf(dockerCLI.Err(), "Failed to remove service %s: %s\n", ServiceIdentity(identity.name, identity.id), err)
 		}
 	}
 
-	return hasError
+	return errors.Join(errs...)
 }
 
 func removeNetworks(ctx context.Context, dockerCLI command.Cli, networks []network.Summary) bool {

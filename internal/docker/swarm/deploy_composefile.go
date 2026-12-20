@@ -45,31 +45,12 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		return err
 	}
 
-	if opts.PrepareVolumes != nil {
-		if err = opts.PrepareVolumes(ctx); err != nil {
-			return err
-		}
-	}
-
 	namespace := convert.NewNamespace(opts.Namespace)
-
-	if opts.Prune {
-		services := set.New[string]()
-		for _, service := range config.Services {
-			services.Add(service.Name)
-		}
-
-		pruneServices(ctx, dockerCli, namespace, services, opts.Logger)
-	}
 
 	serviceNetworks := getServicesDeclaredNetworks(config.Services)
 
 	networks, externalNetworks := convert.Networks(namespace, config.Networks, serviceNetworks)
 	if err = validateExternalNetworks(ctx, dockerCli.Client(), externalNetworks); err != nil {
-		return err
-	}
-
-	if err = createNetworks(ctx, dockerCli, namespace, networks); err != nil {
 		return err
 	}
 
@@ -82,10 +63,6 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 
 	secrets = append(secrets, memorySecrets...)
 
-	if err = createSecrets(ctx, dockerCli, namespace, secrets); err != nil {
-		return err
-	}
-
 	fileConfigs, memoryConfigs := splitMemoryConfigs(namespace, config.Configs, opts.ConfigValues)
 
 	configs, err := convert.Configs(namespace, fileConfigs)
@@ -94,6 +71,20 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 	}
 
 	configs = append(configs, memoryConfigs...)
+
+	if opts.PrepareVolumes != nil {
+		if err = opts.PrepareVolumes(ctx); err != nil {
+			return err
+		}
+	}
+
+	if err = createNetworks(ctx, dockerCli, namespace, networks); err != nil {
+		return err
+	}
+
+	if err = createSecrets(ctx, dockerCli, namespace, secrets); err != nil {
+		return err
+	}
 
 	if err = createConfigs(ctx, dockerCli, namespace, configs); err != nil {
 		return err
@@ -571,7 +562,7 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 
 	existingServices, err := GetStackServices(ctx, apiClient, namespace.Name())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list services for stack %s: %w", namespace.Name(), err)
 	}
 
 	existingServiceMap := make(map[string]swarmTypes.Service)
@@ -600,6 +591,21 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 
 		if enabled {
 			preserveReplicas.Add(internalName)
+		}
+	}
+
+	// Remove orphans after validation but before replacements need their ports.
+	if opts.Prune {
+		var orphans []swarmTypes.Service
+
+		for _, service := range existingServices {
+			if _, ok := services[namespace.Descope(service.Spec.Name)]; !ok {
+				orphans = append(orphans, service)
+			}
+		}
+
+		if err := removeServices(ctx, dockerCLI, orphans, log); err != nil {
+			return nil, fmt.Errorf("prune stack %s: %w", namespace.Name(), err)
 		}
 	}
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/docker/cli/cli/command"
+	composetypes "github.com/docker/cli/cli/compose/types"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 	"gotest.tools/v3/assert"
@@ -53,7 +54,7 @@ func TestDeployComposeChecksPrivilegesBeforePreparingVolumes(t *testing.T) {
 	assert.ErrorContains(t, err, "security_opt requires Docker API version 1.44")
 	assert.Check(t, !called, "must not prepare volumes on an unsupported API version")
 
-	err = deployCompose(t.Context(), privilegesTestCLI{api: privilegesTestClient{version: "1.44"}}, opts, nil)
+	err = deployCompose(t.Context(), privilegesTestCLI{api: privilegesTestClient{version: "1.44"}}, opts, &composetypes.Config{})
 	assert.ErrorIs(t, err, prepareErr)
 	assert.Check(t, called, "must prepare volumes on a supported API version")
 }

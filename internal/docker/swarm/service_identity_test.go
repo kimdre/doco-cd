@@ -25,6 +25,7 @@ import (
 type serviceIdentityClient struct {
 	client.APIClient
 	services   []swarmTypes.Service
+	listErr    error
 	updateErr  error
 	createErr  error
 	removeErr  error
@@ -32,7 +33,7 @@ type serviceIdentityClient struct {
 }
 
 func (c *serviceIdentityClient) ServiceList(context.Context, client.ServiceListOptions) (client.ServiceListResult, error) {
-	return client.ServiceListResult{Items: c.services}, nil
+	return client.ServiceListResult{Items: c.services}, c.listErr
 }
 
 func (c *serviceIdentityClient) ServiceUpdate(ctx context.Context, id string, opts client.ServiceUpdateOptions) (client.ServiceUpdateResult, error) {
@@ -181,6 +182,45 @@ func TestDeployServicesIdentity(t *testing.T) {
 	}
 }
 
+func TestDeployServicesPrune(t *testing.T) {
+	t.Parallel()
+
+	failure := errors.New("daemon unavailable")
+	for _, tc := range []struct {
+		name               string
+		prune              bool
+		listErr, removeErr error
+		want               string
+	}{
+		{"list failed", true, failure, nil, "stack"},
+		{"remove failed", true, nil, failure, "stack_old (id=old-id)"},
+		{"disabled", false, nil, failure, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &serviceIdentityClient{
+				services: []swarmTypes.Service{{ID: "old-id", Spec: swarmTypes.ServiceSpec{Name: "stack_old"}}},
+				listErr:  tc.listErr, removeErr: tc.removeErr,
+			}
+
+			var out bytes.Buffer
+
+			cli := testServiceIdentityCLI(api, &out, io.Discard)
+			services := map[string]swarmTypes.ServiceSpec{
+				"new": {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{Image: "example:latest"}}},
+			}
+
+			_, err := deployServices(t.Context(), cli, services, convert.NewNamespace("stack"), &options.Deploy{Prune: tc.prune})
+			if tc.want == "" {
+				if err != nil || strings.Contains(out.String(), "Removing") || !strings.Contains(out.String(), "Created service") {
+					t.Fatalf("disabled pruning: %v, %s", err, out.String())
+				}
+			} else if !errors.Is(err, failure) || !strings.Contains(err.Error(), tc.want) || strings.Contains(out.String(), "Creating service") {
+				t.Fatalf("expected prune failure before creation, got %v, %s", err, out.String())
+			}
+		})
+	}
+}
+
 func TestRemoveServicesIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -191,7 +231,7 @@ func TestRemoveServicesIdentity(t *testing.T) {
 	cli := testServiceIdentityCLI(apiClient, &stdout, &stderr)
 	log := slog.New(slog.NewJSONHandler(&logs, nil))
 
-	if !removeServices(t.Context(), cli, []swarmTypes.Service{{ID: "full-service-id", Spec: swarmTypes.ServiceSpec{Name: "stack_api"}}}, log) {
+	if err := removeServices(t.Context(), cli, []swarmTypes.Service{{ID: "full-service-id", Spec: swarmTypes.ServiceSpec{Name: "stack_api"}}}, log); !errors.Is(err, apiClient.removeErr) {
 		t.Fatal("removeServices() should report failure")
 	}
 
