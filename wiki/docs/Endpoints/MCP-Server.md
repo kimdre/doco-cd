@@ -159,6 +159,9 @@ To poll progress with `#!yaml wait: false`:
 1. Call the tool with `#!yaml wait: false` to receive a `job_id`.
 2. Call `get_deployment_run` with that `job_id` until `status` is terminal. This requires `runs:read`.
 
+For failed Compose post-start checks, `get_deployment_run` and `list_deployment_runs` include the same optional
+`deployments[].container_diagnostics` as the [deployment runs API](REST-API.md#deployment-runs).
+
 | Status      | Terminal | Meaning                                                                                                                                                                   |
 |-------------|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `accepted`  | No       | Job queued, not yet started.                                                                                                                                              |

@@ -65,6 +65,13 @@ services:
       start_period: 20s
 ```
 
+## Compose startup failures
+
+When a Compose post-start check fails, the failure message lists up to three affected containers.
+Each entry shows the service, container and state, followed by available health, exit, restart and memory details.
+An out-of-memory message means Docker reported an OOM kill, not just exit code `137`.
+Custom templates can include these details with `{{.Message}}`.
+
 ## Repeated failures
 
 A failure repeats as often as its trigger. A poll job runs on its interval and a

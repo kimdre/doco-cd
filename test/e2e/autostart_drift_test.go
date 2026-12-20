@@ -93,7 +93,9 @@ func TestAutostartDrift(t *testing.T) {
 							t.Fatalf("poll did not complete successfully: %#v", run)
 						}
 
-						if !slices.Contains(run.Deployments, controlplane.RunTarget{Stack: stack, Context: "remote"}) {
+						if !slices.ContainsFunc(run.Deployments, func(target controlplane.RunTarget) bool {
+							return target.Stack == stack && target.Context == "remote"
+						}) {
 							t.Fatalf("poll did not process the isolated stack: %#v", run)
 						}
 

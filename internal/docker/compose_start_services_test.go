@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -17,6 +18,70 @@ import (
 	"github.com/kimdre/doco-cd/internal/common/types/set"
 )
 
+type startDiagnosticClient struct {
+	client.ContainerAPIClient
+	ids     []string
+	inspect container.InspectResponse
+	err     error
+}
+
+func (c *startDiagnosticClient) ContainerInspect(_ context.Context, id string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	c.ids = append(c.ids, id)
+
+	return client.ContainerInspectResult{Container: c.inspect}, c.err
+}
+
+func TestWaitForStartedServicesDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	cli := &startDiagnosticClient{inspect: container.InspectResponse{
+		State:        &container.State{Status: "exited", ExitCode: 137, OOMKilled: true, Error: "private daemon message"},
+		RestartCount: 4,
+		HostConfig:   &container.HostConfig{Memory: 512 << 20},
+	}}
+	lister := func(context.Context) ([]api.ContainerSummary, error) {
+		return []api.ContainerSummary{
+			{ID: "job", State: "exited", Labels: map[string]string{api.ServiceLabel: "job"}},
+			{ID: "hook", State: "exited", Labels: map[string]string{api.ServiceLabel: "db", api.HookLabel: "post_start"}},
+			{ID: "db-id", Name: "/stack-db-1", State: "exited", ExitCode: 137, Labels: map[string]string{api.ServiceLabel: "db"}},
+		}, nil
+	}
+
+	err := waitForStartedServicesWith(t.Context(), cli, lister, []string{"db", "job"}, set.New[string]("job"), set.New[string](), time.Second)
+	if !slices.Equal(cli.ids, []string{"db-id"}) || !slices.Equal(ReadinessFailureServices(err), []string{"db"}) {
+		t.Fatalf("inspected %v, readiness error: %v", cli.ids, err)
+	}
+
+	want := []ContainerDiagnostic{{
+		Service: "db", Container: "stack-db-1", State: "exited", ExitCode: new(137),
+		OOMKilled: new(true), RestartCount: new(4), MemoryLimitBytes: 512 << 20,
+	}}
+	if failure, ok := errors.AsType[*ContainerStartError](err); !ok || !reflect.DeepEqual(failure.Diagnostics, want) {
+		t.Fatalf("unexpected diagnostics: %#v", failure)
+	}
+}
+
+func TestWaitForStartedServicesDiagnosticFallback(t *testing.T) {
+	t.Parallel()
+
+	cli := &startDiagnosticClient{err: errors.New("private inspection error")}
+	lister := func(context.Context) ([]api.ContainerSummary, error) {
+		return []api.ContainerSummary{
+			{ID: "web", State: "running", Health: "starting", Labels: map[string]string{api.ServiceLabel: "web"}},
+		}, nil
+	}
+
+	err := waitForStartedServicesWith(t.Context(), cli, lister, []string{"web"}, set.New[string](), set.New[string](), time.Nanosecond)
+	if !errors.Is(err, lifecycle.ErrTimedOut) || !slices.Equal(ReadinessFailureServices(err), []string{"web"}) {
+		t.Fatalf("lost readiness timeout: %v", err)
+	}
+
+	want := []ContainerDiagnostic{{Service: "web", Container: "web", State: "running", Health: "starting", InspectionUnavailable: true}}
+	if failure, ok := errors.AsType[*ContainerStartError](err); !ok || !reflect.DeepEqual(failure.Diagnostics, want) {
+		t.Fatalf("unexpected fallback: %#v", failure)
+	}
+}
+
 func TestWaitForStartedServicesTimeoutIsTypedFailure(t *testing.T) {
 	t.Parallel()
 
@@ -24,7 +89,7 @@ func TestWaitForStartedServicesTimeoutIsTypedFailure(t *testing.T) {
 		return nil, nil
 	}
 
-	err := waitForStartedServicesWith(t.Context(), lister, []string{"api"},
+	err := waitForStartedServicesWith(t.Context(), nil, lister, []string{"api"},
 		set.New[string](), set.New[string](), time.Nanosecond)
 	if !errors.Is(err, lifecycle.ErrTimedOut) || lifecycle.IsCancellation(err) {
 		t.Fatalf("readiness timeout must be a typed failure, not lifecycle cancellation: %v", err)
@@ -55,18 +120,18 @@ func TestWaitForStartedServicesReadinessFailure(t *testing.T) {
 			name:       "restarting",
 			containers: []api.ContainerSummary{{State: "restarting", Labels: map[string]string{api.ServiceLabel: "api"}}},
 			want:       []string{"api"},
-			wantError:  "service api has a restarting container",
+			wantError:  "service api has a container in state restarting",
 		},
 		{
 			name:       "exited",
 			containers: []api.ContainerSummary{{State: "exited", Labels: map[string]string{api.ServiceLabel: "api"}}},
 			want:       []string{"api"},
-			wantError:  "service api has a exited container",
+			wantError:  "service api has a container in state exited",
 		},
 		{
 			name:       "dead",
 			containers: []api.ContainerSummary{{State: "dead", Labels: map[string]string{api.ServiceLabel: "api"}}},
-			wantError:  "service api has a dead container",
+			wantError:  "service api has a container in state dead",
 		},
 		{
 			name: "unhealthy with dead replica",
@@ -175,7 +240,7 @@ func TestWaitForStartedServicesReadinessFailure(t *testing.T) {
 				return tt.containers, nil
 			}
 
-			err := waitForStartedServicesWith(t.Context(), lister, []string{"api", "web"},
+			err := waitForStartedServicesWith(t.Context(), nil, lister, []string{"api", "web"},
 				set.New[string](), tt.oneShot, time.Nanosecond)
 			if err == nil || err.Error() != tt.wantError {
 				t.Fatalf("readiness error = %v, want %q", err, tt.wantError)
@@ -230,7 +295,7 @@ func TestWaitForStartedServicesInspectionAndCancellation(t *testing.T) {
 				return nil, cause
 			}
 
-			err := waitForStartedServicesWith(t.Context(), lister, []string{"api"},
+			err := waitForStartedServicesWith(t.Context(), nil, lister, []string{"api"},
 				set.New[string](), set.New[string](), time.Second)
 			if !errors.Is(err, cause) || ReadinessFailureServices(err) != nil {
 				t.Fatalf("inspection failure must preserve its cause without readiness metadata: %v", err)
@@ -245,7 +310,7 @@ func TestWaitForStartedServicesInspectionAndCancellation(t *testing.T) {
 		return nil, nil
 	}
 
-	err := waitForStartedServicesWith(ctx, lister, []string{"api"},
+	err := waitForStartedServicesWith(ctx, nil, lister, []string{"api"},
 		set.New[string](), set.New[string](), time.Minute)
 	if !errors.Is(err, context.Canceled) || ReadinessFailureServices(err) != nil {
 		t.Fatalf("cancellation must not become a readiness failure: %v", err)
@@ -1084,7 +1149,7 @@ func TestWaitForStartedServices_FailsOnCrashLoop(t *testing.T) {
 	}, &calls)
 
 	err := waitForStartedServicesWith(
-		t.Context(), lister, []string{"api"}, set.New[string](), set.New[string](), 30*time.Second,
+		t.Context(), nil, lister, []string{"api"}, set.New[string](), set.New[string](), 30*time.Second,
 	)
 	if err == nil {
 		t.Fatalf("expected crashlooping service to fail the start wait")
@@ -1106,7 +1171,7 @@ func TestWaitForStartedServices_RequiresStableReadiness(t *testing.T) {
 	}, &calls)
 
 	err := waitForStartedServicesWith(
-		t.Context(), lister, []string{"api"}, set.New[string](), set.New[string](), 30*time.Second,
+		t.Context(), nil, lister, []string{"api"}, set.New[string](), set.New[string](), 30*time.Second,
 	)
 	if err != nil {
 		t.Fatalf("waitForStartedServicesWith() returned unexpected error: %v", err)
@@ -1126,7 +1191,7 @@ func TestWaitForStartedServices_SucceedsAfterStableSamples(t *testing.T) {
 	}, &calls)
 
 	err := waitForStartedServicesWith(
-		t.Context(), lister, []string{"api"}, set.New[string](), set.New[string](), 30*time.Second,
+		t.Context(), nil, lister, []string{"api"}, set.New[string](), set.New[string](), 30*time.Second,
 	)
 	if err != nil {
 		t.Fatalf("waitForStartedServicesWith() returned unexpected error: %v", err)
@@ -1154,6 +1219,7 @@ func TestWaitForStartedServices_AcceptsOneShotCompletedBeforeFirstPoll(t *testin
 
 	err := waitForStartedServicesWith(
 		t.Context(),
+		nil,
 		lister,
 		[]string{"api", "post-init"},
 		set.New[string](),
@@ -1182,6 +1248,7 @@ func TestWaitForStartedServices_AllowsOneShotRestartRetry(t *testing.T) {
 
 	err := waitForStartedServicesWith(
 		t.Context(),
+		nil,
 		lister,
 		[]string{"post-init"},
 		set.New[string](),
@@ -1209,6 +1276,7 @@ func TestWaitForStartedServices_FailsStableOneShotError(t *testing.T) {
 
 	err := waitForStartedServicesWith(
 		t.Context(),
+		nil,
 		lister,
 		[]string{"post-init"},
 		set.New[string](),

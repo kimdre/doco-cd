@@ -11,6 +11,7 @@ import (
 
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/controlplane"
+	"github.com/kimdre/doco-cd/internal/docker"
 
 	"github.com/kimdre/doco-cd/internal/logger"
 	restAPI "github.com/kimdre/doco-cd/internal/restapi"
@@ -55,6 +56,29 @@ func TestHandler_DeploymentRunHandlers(t *testing.T) {
 
 		controlPlaneRuns: runs,
 	}
+
+	runs.Accept("failed", controlplane.RunTriggerWebhook, controlplane.RunMetadata{})
+	runs.AddDeployment("failed", "app", "")
+	runs.DeploymentFailureObserver("failed")("app", "", &docker.ContainerStartError{
+		Cause:       errors.New("unhealthy"),
+		Diagnostics: []docker.ContainerDiagnostic{{Service: "db", Container: "app-db-1", State: "running", Health: "unhealthy", OOMKilled: new(false), RestartCount: new(0)}},
+	})
+	runs.MarkFailed("failed", "unhealthy")
+
+	t.Run("failed container diagnostics", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, path.Join(APIPath, "/run/failed"), nil)
+		req.SetPathValue("jobID", "failed")
+		req.Header.Set(restAPI.KeyHeader, appConfig.APIKeys[0].Key)
+
+		rr := httptest.NewRecorder()
+		h.GetDeploymentRunHandler(rr, req)
+
+		body := rr.Body.String()
+		if rr.Code != http.StatusOK || !strings.Contains(body, `"container_diagnostics":[{`) ||
+			!strings.Contains(body, `"oom_killed":false`) || !strings.Contains(body, `"restart_count":0`) || strings.Contains(body, `"exit_code"`) {
+			t.Fatalf("unexpected failed run: %s", body)
+		}
+	})
 
 	t.Run("list runs", func(t *testing.T) {
 		t.Parallel()

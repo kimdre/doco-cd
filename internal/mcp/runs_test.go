@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/kimdre/doco-cd/internal/controlplane"
+	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/logger"
 )
 
@@ -19,6 +20,28 @@ func TestMCPDeploymentRunTools(t *testing.T) {
 
 	server, _ := newMCPTestServerWithHandler(t, true, testMCPAPIKey, 1024, h)
 	session := connectMCPTestClient(t, server)
+
+	t.Run("failed container diagnostics", func(t *testing.T) {
+		runs.AddDeployment("job-poll", "app", "")
+		runs.DeploymentFailureObserver("job-poll")("app", "", &docker.ContainerStartError{
+			Cause:       errors.New("exited"),
+			Diagnostics: []docker.ContainerDiagnostic{{Service: "db", Container: "app-db-1", State: "exited", ExitCode: new(137)}},
+		})
+		runs.MarkFailed("job-poll", "poll failed")
+
+		result := callMCPTool(t, session, "get_deployment_run", map[string]any{"job_id": "job-poll"})
+
+		var output getDeploymentRunOutput
+		decodeMCPStructuredContent(t, result, &output)
+
+		if len(output.Run.Deployments) != 1 || len(output.Run.Deployments[0].ContainerDiagnostics) != 1 {
+			t.Fatalf("missing diagnostics: %#v", output.Run)
+		}
+
+		if code := output.Run.Deployments[0].ContainerDiagnostics[0].ExitCode; code == nil || *code != 137 {
+			t.Fatalf("unexpected exit code: %v", code)
+		}
+	})
 
 	t.Run("list defaults and normalized filters", func(t *testing.T) {
 		result := callMCPTool(t, session, "list_deployment_runs", map[string]any{

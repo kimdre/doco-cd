@@ -476,6 +476,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 	var (
 		stateErr       error
 		oneShotErr     error
+		oneShotFailed  string
 		failedServices []string
 		oneShotPending bool
 	)
@@ -487,6 +488,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 			if status.failedExit {
 				if oneShotErr == nil {
 					oneShotErr = &oneShotExitError{service: serviceName, code: status.failedExitCode}
+					oneShotFailed = serviceName
 				}
 
 				continue
@@ -495,6 +497,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 			if status.dead {
 				if oneShotErr == nil {
 					oneShotErr = fmt.Errorf("one-shot service %s has a dead container", serviceName)
+					oneShotFailed = serviceName
 				}
 
 				continue
@@ -520,7 +523,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 
 		if status.terminal != "" && !status.running {
 			if stateErr == nil {
-				stateErr = fmt.Errorf("service %s has a %s container", serviceName, status.terminal)
+				stateErr = fmt.Errorf("service %s has a container in state %s", serviceName, status.terminal)
 			}
 
 			failedServices = append(failedServices, serviceName)
@@ -534,7 +537,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 	}
 
 	if oneShotErr != nil {
-		return false, nil, oneShotErr
+		return false, []string{oneShotFailed}, oneShotErr
 	}
 
 	if stateErr != nil {
@@ -543,7 +546,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 			stateErr = &ServiceReadinessError{Services: failedServices, Cause: stateErr}
 		}
 
-		return false, nil, stateErr
+		return false, failedServices, stateErr
 	}
 
 	return len(waiting) == 0, waiting, nil
@@ -624,10 +627,10 @@ func waitForStartedServices(ctx context.Context, dockerCli command.Cli, projectN
 		return GetProjectContainers(ctx, dockerCli, projectName)
 	}
 
-	return waitForStartedServicesWith(ctx, listContainers, startServices, jobServices, oneShotServices, timeout)
+	return waitForStartedServicesWith(ctx, dockerCli.Client(), listContainers, startServices, jobServices, oneShotServices, timeout)
 }
 
-func waitForStartedServicesWith(ctx context.Context, listContainers projectContainerLister,
+func waitForStartedServicesWith(ctx context.Context, cli client.ContainerAPIClient, listContainers projectContainerLister,
 	startServices []string, jobServices, oneShotServices set.Set[string], timeout time.Duration,
 ) error {
 	nonJobServices := getNonJobServices(startServices, jobServices)
@@ -657,20 +660,20 @@ func waitForStartedServicesWith(ctx context.Context, listContainers projectConta
 		ready, waiting, stateErr := assessStartedServiceStates(containers, nonJobServices, oneShotServices)
 		switch {
 		case stateErr != nil:
-			if _, ok := errors.AsType[*oneShotExitError](stateErr); !ok {
-				return stateErr
+			if _, ok := errors.AsType[*oneShotExitError](stateErr); ok {
+				if stateErr.Error() == lastOneShotFailure {
+					oneShotFailureStreak++
+				} else {
+					lastOneShotFailure = stateErr.Error()
+					oneShotFailureStreak = 1
+				}
+
+				if oneShotFailureStreak < oneShotFailureStableSamples && !time.Now().After(deadline) {
+					break
+				}
 			}
 
-			if stateErr.Error() == lastOneShotFailure {
-				oneShotFailureStreak++
-			} else {
-				lastOneShotFailure = stateErr.Error()
-				oneShotFailureStreak = 1
-			}
-
-			if oneShotFailureStreak >= oneShotFailureStableSamples || time.Now().After(deadline) {
-				return stateErr
-			}
+			return describeStartFailure(ctx, cli, stateErr, containers, waiting, oneShotServices)
 		case ready:
 			oneShotFailureStreak = 0
 			lastOneShotFailure = ""
@@ -693,7 +696,7 @@ func waitForStartedServicesWith(ctx context.Context, listContainers projectConta
 					timeoutErr = &ServiceReadinessError{Services: waiting, Cause: timeoutErr}
 				}
 
-				return lifecycle.MarkTimedOut(timeoutErr)
+				return describeStartFailure(ctx, cli, lifecycle.MarkTimedOut(timeoutErr), containers, waiting, oneShotServices)
 			}
 		}
 
@@ -703,6 +706,98 @@ func waitForStartedServicesWith(ctx context.Context, listContainers projectConta
 		case <-ticker.C:
 		}
 	}
+}
+
+// ContainerDiagnostic contains only fields safe to expose in deployment reports.
+type ContainerDiagnostic struct {
+	Service               string `json:"service"`
+	Container             string `json:"container"`
+	State                 string `json:"state"`
+	Health                string `json:"health,omitempty"`
+	ExitCode              *int   `json:"exit_code,omitempty"`
+	OOMKilled             *bool  `json:"oom_killed,omitempty"`
+	RestartCount          *int   `json:"restart_count,omitempty"`
+	MemoryLimitBytes      int64  `json:"memory_limit_bytes,omitempty"`
+	InspectionUnavailable bool   `json:"inspection_unavailable,omitempty"`
+}
+
+// ContainerStartError preserves the underlying readiness or timeout error.
+type ContainerStartError struct {
+	Cause       error
+	Diagnostics []ContainerDiagnostic
+}
+
+func (e *ContainerStartError) Error() string { return e.Cause.Error() }
+func (e *ContainerStartError) Unwrap() error { return e.Cause }
+
+// Inspect only after failure. Keep the original error for retry and timeout handling.
+func describeStartFailure(ctx context.Context, cli client.ContainerAPIClient, cause error, containers []api.ContainerSummary,
+	services []string, oneShot set.Set[string],
+) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	var details []ContainerDiagnostic
+
+	for _, c := range containers {
+		if len(details) == 3 || ctx.Err() != nil {
+			break
+		}
+
+		service := strings.TrimSpace(c.Labels[api.ServiceLabel])
+		if c.ID == "" || !slices.Contains(services, service) || c.Labels[api.HookLabel] != "" || isOneOffContainer(c.Labels) || isEngineJobRun(c.Labels) {
+			continue
+		}
+
+		if oneShot.Contains(service) {
+			if c.State == "exited" && c.ExitCode == 0 {
+				continue
+			}
+		} else if c.State == "running" && (c.Health == "" || c.Health == "healthy") {
+			continue
+		}
+
+		name := strings.TrimPrefix(c.Name, "/")
+		if name == "" {
+			name = c.ID
+		}
+
+		detail := ContainerDiagnostic{Service: service, Container: name, State: string(c.State), Health: string(c.Health)}
+
+		if c.State == "exited" || c.State == "dead" {
+			detail.ExitCode = new(c.ExitCode)
+		}
+
+		result, err := cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+		if err != nil {
+			detail.InspectionUnavailable = true
+			details = append(details, detail)
+
+			continue
+		}
+
+		inspected := result.Container
+		if state := inspected.State; state != nil && state.Status == c.State {
+			if c.State == "restarting" {
+				detail.ExitCode = new(state.ExitCode)
+			}
+
+			detail.OOMKilled = new(state.OOMKilled)
+		}
+
+		detail.RestartCount = new(inspected.RestartCount)
+		if host := inspected.HostConfig; host != nil && host.Memory > 0 {
+			detail.MemoryLimitBytes = host.Memory
+		}
+
+		details = append(details, detail)
+	}
+
+	if len(details) == 0 {
+		return cause
+	}
+
+	return &ContainerStartError{Cause: cause, Diagnostics: details}
 }
 
 // isSwarmScheduledJobService reports whether a service is a scheduled job in Swarm mode.
