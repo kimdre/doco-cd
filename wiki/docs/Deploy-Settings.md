@@ -161,6 +161,9 @@ The docker compose deployment can be configured inside the [deployment configura
 | `external_secrets_paths` | array of objects | Provider paths to fetch all secrets from in bulk, so you do not have to list every secret in `external_secrets`. Each entry has a `path`, an optional `prefix` and an optional `recursive` flag. See [Fetching Secrets in Bulk](External-Secrets/index.md#fetching-secrets-in-bulk). | `[]` |
 | `reconciliation`    | boolean \| object     | Enables event-driven reconciliation for deployments. Use `#!yaml reconciliation: true` as shorthand to enable reconciliation with default options, or use the object form to customize settings. See [reconciliation settings](#reconciliation-settings).                                                                                                                                                                                                                                                                                                                                                                      | see [Reconciliation Settings](#reconciliation-settings)                                                                |
 
+With `force_image_pull: true`, doco-cd checks up to four image references in parallel per project.
+Each registry HTTP request has a 15-second timeout. Checks reuse valid Bearer tokens for the same
+registry, repository pull scope, and Docker credentials, but always request the current digest for a tag.
 
 !!! example
 

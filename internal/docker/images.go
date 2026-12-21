@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
 	distreference "github.com/distribution/reference"
@@ -37,6 +39,7 @@ const (
 	dockerContentDigest    = "Docker-Content-Digest"
 	wwwAuthenticateHeader  = "Www-Authenticate"
 	registryAuthBearer     = "Bearer"
+	maxRegistryLookups     = 4
 	// TestRemoteDockerImage is the Docker-in-Docker image version used in e2e tests.
 	// Tracked by Renovate for automated updates .
 	// Needs to be outside of test/ directory because Renovate ignores test/ by default.
@@ -63,7 +66,7 @@ var (
 		"application/vnd.docker.distribution.manifest.list.v2+json",
 		"application/vnd.docker.distribution.manifest.v2+json",
 	}, ",")
-	registryDigestHTTPClient = http.DefaultClient
+	registryDigestHTTPClient = &http.Client{Timeout: 15 * time.Second}
 )
 
 // registryAuthForImage returns a base64-encoded auth string for the registry
@@ -185,31 +188,45 @@ func registryAuthConfigForKey(cfg *configfile.ConfigFile, authConfigKey string) 
 
 func registryManifestDigestHEAD(ctx context.Context, httpClient *http.Client, manifestURL, scope string, authConfig configtypes.AuthConfig) (string, error) {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = registryDigestHTTPClient
 	}
 
-	resp, err := executeRegistryManifestHeadRequest(ctx, httpClient, manifestURL, authConfig, "")
+	endpoint, err := url.Parse(manifestURL)
+	if err != nil {
+		return "", err
+	}
+
+	key := registryTokenKey(endpoint, scope, authConfig)
+	cached := registryTokens.lookup(key)
+
+	resp, err := executeRegistryManifestHeadRequest(ctx, httpClient, manifestURL, authConfig, cached.value)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized {
+		registryTokens.invalidate(key, cached)
+
 		challenge, parseErr := parseBearerAuthChallenge(resp.Header.Get(wwwAuthenticateHeader))
 		if parseErr != nil {
 			return "", fmt.Errorf("registry unauthorized and challenge parse failed: %w", parseErr)
 		}
 
-		token, tokenErr := fetchRegistryBearerToken(ctx, httpClient, challenge, scope, authConfig)
+		token, tokenErr := registryTokens.resolve(ctx, key, httpClient, challenge, scope, authConfig)
 		if tokenErr != nil {
 			return "", tokenErr
 		}
 
-		retryResp, retryErr := executeRegistryManifestHeadRequest(ctx, httpClient, manifestURL, authConfig, token)
+		retryResp, retryErr := executeRegistryManifestHeadRequest(ctx, httpClient, manifestURL, authConfig, token.value)
 		if retryErr != nil {
 			return "", retryErr
 		}
 		defer retryResp.Body.Close()
+
+		if retryResp.StatusCode == http.StatusUnauthorized {
+			registryTokens.invalidate(key, token)
+		}
 
 		return digestFromRegistryResponse(retryResp)
 	}
@@ -296,10 +313,10 @@ func parseBearerAuthChallenge(value string) (bearerAuthChallenge, error) {
 	return challenge, nil
 }
 
-func fetchRegistryBearerToken(ctx context.Context, httpClient *http.Client, challenge bearerAuthChallenge, fallbackScope string, authConfig configtypes.AuthConfig) (string, error) {
+func fetchRegistryBearerToken(ctx context.Context, httpClient *http.Client, challenge bearerAuthChallenge, fallbackScope string, authConfig configtypes.AuthConfig) (registryToken, error) {
 	tokenURL, err := url.Parse(challenge.Realm)
 	if err != nil {
-		return "", fmt.Errorf("invalid bearer realm %q: %w", challenge.Realm, err)
+		return registryToken{}, fmt.Errorf("invalid bearer realm %q: %w", challenge.Realm, err)
 	}
 
 	query := tokenURL.Query()
@@ -320,7 +337,7 @@ func fetchRegistryBearerToken(ctx context.Context, httpClient *http.Client, chal
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL.String(), nil)
 	if err != nil {
-		return "", err
+		return registryToken{}, err
 	}
 
 	switch {
@@ -332,33 +349,42 @@ func fetchRegistryBearerToken(ctx context.Context, httpClient *http.Client, chal
 		req.Header.Set("Authorization", registryAuthBearer+" "+authConfig.IdentityToken)
 	}
 
+	issued := time.Now()
+
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return registryToken{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("token service returned status %d", resp.StatusCode)
+		return registryToken{}, fmt.Errorf("token service returned status %d", resp.StatusCode)
 	}
 
-	var payload struct {
+	payload := struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
-	}
+		ExpiresIn   int64  `json:"expires_in"`
+		IssuedAt    string `json:"issued_at"`
+	}{ExpiresIn: 60} // The registry token spec defaults to 60 seconds.
+
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", err
+		return registryToken{}, err
 	}
 
-	if payload.Token != "" {
-		return payload.Token, nil
+	if payload.Token == "" {
+		payload.Token = payload.AccessToken
 	}
 
-	if payload.AccessToken != "" {
-		return payload.AccessToken, nil
+	if payload.Token == "" {
+		return registryToken{}, errors.New("token response missing token")
 	}
 
-	return "", errors.New("token response missing token")
+	if timestamp, err := time.Parse(time.RFC3339, payload.IssuedAt); err == nil && timestamp.Before(issued) {
+		issued = timestamp
+	}
+
+	return registryToken{value: payload.Token, expires: issued.Add(time.Duration(payload.ExpiresIn) * time.Second)}, nil
 }
 
 // digestFromReference extracts the digest part from an image reference in
@@ -588,20 +614,41 @@ func DesiredProjectImageDigests(ctx context.Context, dockerCli command.Cli, proj
 	}
 
 	registryDigests := make(map[string]string, uniqueRefs.Len())
+
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
+
+	slots := make(chan struct{}, maxRegistryLookups)
 	for _, ref := range uniqueRefs.ToSlice() {
-		digest := digestFromReference(ref)
-		if digest == "" {
-			var err error
+		slots <- struct{}{}
 
-			digest, err = registryDigestLookup(ctx, dockerCli, ref)
-			if err != nil {
-				logger.Warn("could not fetch registry digest", slog.String("ref", ref), slog.String("err", err.Error()))
-				continue
+		wg.Go(func() {
+			defer func() { <-slots }()
+
+			digest := digestFromReference(ref)
+			if digest == "" {
+				if ctx.Err() != nil {
+					return
+				}
+
+				var err error
+
+				digest, err = registryDigestLookup(ctx, dockerCli, ref)
+				if err != nil {
+					logger.Warn("could not fetch registry digest", slog.String("ref", ref), slog.String("err", err.Error()))
+					return
+				}
 			}
-		}
 
-		registryDigests[ref] = digest
+			mu.Lock()
+			registryDigests[ref] = digest
+			mu.Unlock()
+		})
 	}
+
+	wg.Wait()
 
 	desired := make(map[string]string, len(configuredRefs))
 	for service, ref := range configuredRefs {
