@@ -15,6 +15,25 @@ import (
 	gitInternal "github.com/kimdre/doco-cd/internal/git"
 )
 
+func TestMetricsListener(t *testing.T) {
+	t.Parallel()
+
+	for host, want := range map[string]string{
+		"":          ":9121",
+		"127.0.0.1": "127.0.0.1:9121",
+		"::1":       "[::1]:9121",
+	} {
+		server := newServer(host, 9121)
+		if server.Addr != want {
+			t.Errorf("bind address %q: got %q, want %q", host, server.Addr, want)
+		}
+
+		if server.ReadTimeout != 30*time.Second || server.IdleTimeout != 120*time.Second {
+			t.Errorf("unexpected read and idle timeouts: %v, %v", server.ReadTimeout, server.IdleTimeout)
+		}
+	}
+}
+
 // TestServe tests the metrics endpoint serving functionality.
 func TestServe(t *testing.T) {
 	t.Parallel()

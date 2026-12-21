@@ -678,7 +678,7 @@ func run() error {
 		prometheus.SetServiceStateSource(docker.NewServiceStateSource(contexts, log.Logger))
 	}
 
-	prometheus.RegisterServer(c.MetricsPort, c.HttpTLSCertFile, c.HttpTLSKeyFile, log)
+	prometheus.RegisterServer(c.MetricsBindAddress, c.MetricsPort, c.HttpTLSCertFile, c.HttpTLSKeyFile, log)
 
 	if c.PprofEnabled {
 		profiling.RegisterServer(c.PprofPort, log)
