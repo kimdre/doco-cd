@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -52,18 +52,19 @@ import (
 	"github.com/kimdre/doco-cd/internal/selfupdate"
 )
 
-// GetProxyUrlRedacted takes a proxy URL string and redacts the password if it exists.
-func GetProxyUrlRedacted(proxyUrl string) string {
-	// Hide password in the proxy URL if it exists (between the second ':' and the @)
-	if strings.Contains(proxyUrl, "@") {
-		re := regexp.MustCompile(`://([^:]+):([^@]+)@`)
-		proxyUrl = re.ReplaceAllString(proxyUrl, "://$1:***@")
-	} else {
-		re := regexp.MustCompile(`://([^@]+)@`)
-		proxyUrl = re.ReplaceAllString(proxyUrl, "://$1@")
+// GetProxyUrlRedacted hides proxy passwords and standalone tokens in logs.
+func GetProxyUrlRedacted(proxyURL string) string {
+	u, err := url.Parse(proxyURL)
+	if err != nil || (u.Host == "" && strings.Contains(proxyURL, "@")) {
+		return "[invalid proxy URL]"
 	}
 
-	return proxyUrl
+	// Redacted keeps the username, which can be a token without a password.
+	if password, _ := u.User.Password(); password == "" {
+		u.User = nil
+	}
+
+	return u.Redacted()
 }
 
 // CreateMountpointSymlink creates the Symlink for the data mount point to reflect the data volume path in the container.

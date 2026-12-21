@@ -503,12 +503,32 @@ func TestGetProxyUrlRedacted(t *testing.T) {
 		{
 			name:     "Valid HTTP Proxy",
 			proxyURL: "http://user:password@proxy:8080", // #nosec G101
-			expected: "http://user:***@proxy:8080",
+			expected: "http://user:xxxxx@proxy:8080",
 		},
 		{
 			name:     "Valid HTTPS Proxy",
 			proxyURL: "https://user:password@proxy:8443", // #nosec G101
-			expected: "https://user:***@proxy:8443",
+			expected: "https://user:xxxxx@proxy:8443",
+		},
+		{
+			name:     "Token as username",
+			proxyURL: "https://token@proxy:8443",
+			expected: "https://proxy:8443",
+		},
+		{
+			name:     "Token with empty password",
+			proxyURL: "https://token:@proxy:8443",
+			expected: "https://proxy:8443",
+		},
+		{
+			name:     "Malformed proxy URL with token",
+			proxyURL: "https://token@proxy:bad",
+			expected: "[invalid proxy URL]",
+		},
+		{
+			name:     "Token without URL scheme",
+			proxyURL: "token@proxy",
+			expected: "[invalid proxy URL]",
 		},
 		{
 			name:     "No Proxy URL",
@@ -528,7 +548,7 @@ func TestGetProxyUrlRedacted(t *testing.T) {
 		{
 			name:     "Proxy URL with empty credentials",
 			proxyURL: "http://:@proxy:8080",
-			expected: "http://:@proxy:8080",
+			expected: "http://proxy:8080",
 		},
 	}
 	for _, tc := range testCases {
