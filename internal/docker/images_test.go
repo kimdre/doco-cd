@@ -12,6 +12,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/compose-spec/compose-go/v2/types"
@@ -283,9 +285,15 @@ func TestDeployedServicesWithChangedImageDigests(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+
 			registryCalls := make([]string, 0)
 			registryDigestLookup = func(_ context.Context, _ command.Cli, ref string) (string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+
 				registryCalls = append(registryCalls, ref)
+
 				return tc.registryDigest, nil
 			}
 			deployedServiceDigestLookup = func(context.Context, command.Cli, bool, string, *slog.Logger) (map[string]string, error) {
@@ -506,6 +514,102 @@ func TestRegistryDigestForRefViaHEADWithClient_BearerChallenge(t *testing.T) {
 
 	if got != "sha256:from-bearer" {
 		t.Fatalf("registryDigestForRefViaHEADWithClient() = %q, want %q", got, "sha256:from-bearer")
+	}
+}
+
+func TestRegistryDigestTokenReuse(t *testing.T) {
+	t.Parallel()
+
+	var heads, tokens atomic.Int32
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			n := tokens.Add(1)
+			_, _ = fmt.Fprintf(w, `{"access_token":"token%d","expires_in":300}`, n)
+
+			return
+		}
+
+		heads.Add(1)
+
+		if r.Header.Get("Authorization") != fmt.Sprintf("Bearer token%d", tokens.Load()) {
+			w.Header().Set(wwwAuthenticateHeader, fmt.Sprintf(`Bearer realm="https://%s/token"`, r.Host))
+			w.WriteHeader(http.StatusUnauthorized)
+
+			return
+		}
+
+		w.Header().Set(dockerContentDigest, fmt.Sprintf("sha256:%d", heads.Load()))
+	}))
+	t.Cleanup(server.Close)
+
+	check := func(ref, password string, wantHeads, wantTokens int32) {
+		t.Helper()
+
+		host := server.Listener.Addr().String()
+		cfg := &configfile.ConfigFile{AuthConfigs: map[string]configtypes.AuthConfig{host: {Password: password}}}
+
+		got, err := registryDigestForRefViaHEADWithClient(t.Context(), cfg, host+"/"+ref, server.Client())
+		if err != nil || got != fmt.Sprintf("sha256:%d", wantHeads) || tokens.Load() != wantTokens {
+			t.Fatalf("%s: digest=%q tokens=%d err=%v, want head %d and %d tokens", ref, got, tokens.Load(), err, wantHeads, wantTokens)
+		}
+	}
+
+	check("app:first", "", 2, 1)
+	check("app:second", "", 3, 1)
+	check("other:first", "", 5, 2)
+	check("app:first", "", 7, 3) // The registry rejected the cached token.
+	check("app:first", "rotated", 9, 4)
+	check("app:first", "rotated", 10, 4)
+}
+
+func TestRegistryDigestConcurrentTokenRefresh(t *testing.T) {
+	t.Parallel()
+
+	var tokens atomic.Int32
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			if tokens.Add(1) == 1 {
+				_, _ = io.WriteString(w, `{"token":"old","issued_at":"2000-01-01T00:00:00Z","expires_in":60}`)
+			} else {
+				_, _ = io.WriteString(w, `{"token":"new","expires_in":300}`)
+			}
+
+			return
+		}
+
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set(wwwAuthenticateHeader, fmt.Sprintf(`Bearer realm="https://%s/token"`, r.Host))
+			w.WriteHeader(http.StatusUnauthorized)
+
+			return
+		}
+
+		w.Header().Set(dockerContentDigest, r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(server.Close)
+
+	check := func(want string) {
+		ref := server.Listener.Addr().String() + "/test/app:latest"
+
+		got, err := registryDigestForRefViaHEADWithClient(t.Context(), nil, ref, server.Client())
+		if err != nil || got != want {
+			t.Errorf("digest = %q, err = %v, want %q", got, err, want)
+		}
+	}
+
+	check("Bearer old")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { check("Bearer new") })
+	}
+
+	wg.Wait()
+
+	if n := tokens.Load(); n != 2 {
+		t.Errorf("got %d token requests, want one initial request and one refresh", n)
 	}
 }
 
