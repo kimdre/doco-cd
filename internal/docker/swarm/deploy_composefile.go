@@ -577,10 +577,26 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 
 	// Validate all eligible services before submitting any service changes.
 	preserveReplicas := set.New[string]()
+	authByService := make(map[string]string)
 
 	for _, internalName := range serviceNames {
 		spec := services[internalName]
-		if spec.Mode.Replicated == nil || internalName == selfName || spec.TaskTemplate.ContainerSpec == nil {
+		if spec.TaskTemplate.ContainerSpec == nil {
+			return nil, fmt.Errorf("service %s: missing container spec", internalName)
+		}
+
+		if opts.SendRegistryAuth {
+			image := spec.TaskTemplate.ContainerSpec.Image
+
+			auth, err := command.RetrieveAuthTokenFromImage(dockerCLI.ConfigFile(), image)
+			if err != nil {
+				return nil, registryauth.WrapLookupError(dockerCLI.ConfigFile(), image, err)
+			}
+
+			authByService[internalName] = auth
+		}
+
+		if spec.Mode.Replicated == nil || internalName == selfName {
 			continue
 		}
 
@@ -620,19 +636,11 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 		var (
 			name        = namespace.Scope(internalName)
 			image       = serviceSpec.TaskTemplate.ContainerSpec.Image
-			encodedAuth string
+			encodedAuth = authByService[internalName]
 		)
 
 		isJob := serviceSpec.Mode.ReplicatedJob != nil || serviceSpec.Mode.GlobalJob != nil
 		isScheduled := isScheduledServiceSpec(serviceSpec)
-
-		if opts.SendRegistryAuth {
-			// Retrieve encoded auth token from the image reference
-			encodedAuth, err = command.RetrieveAuthTokenFromImage(dockerCLI.ConfigFile(), image)
-			if err != nil {
-				return deployed, registryauth.WrapLookupError(dockerCLI.ConfigFile(), image, err)
-			}
-		}
 
 		if service, exists := existingServiceMap[name]; exists {
 			identity := deployedService{id: service.ID, name: name, isJobMode: isJob, isScheduled: isScheduled}

@@ -225,6 +225,7 @@ Use Docker Engine 25.0 or later on every node that can run these tasks.
 ## Removing orphan services
 
 With `remove_orphans: true`, doco-cd checks external networks, prepares resources and converts the service definitions before removing old services.
+If registry authentication is enabled, doco-cd also resolves credentials for all services before removing any orphans.
 It removes orphans before submitting replacements so a renamed service can reuse a published port.
 If listing or removing services fails, the deployment stops. Swarm does not undo earlier removals or resource creation.
 
