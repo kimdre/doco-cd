@@ -23,7 +23,7 @@ func TestReloadDeploymentCacheWithRewrittenSource(t *testing.T) {
 			key := deploymentStateRepositoryKey(DeployRequest{
 				Payload: payload, RepositoryName: git.GetRepoName(source),
 			})
-			cache.Store(getDeployStatusCacheKey(key, "proxy"), deployStatus{
+			cache.Store(getDeployStatusCacheKey(key, "", "proxy"), deployStatus{
 				CommitSHA: "B", ComposeHash: "unchanged-compose",
 			})
 			// The unrecreated container still carries initial revision A.
@@ -35,7 +35,7 @@ func TestReloadDeploymentCacheWithRewrittenSource(t *testing.T) {
 				}},
 			}
 			// Stage 2 looks up using Repository.Name from the rewritten source.
-			status := getLatestServiceStatus(cache, services, git.GetRepoName(source), "proxy")
+			status := getLatestServiceStatus(cache, services, git.GetRepoName(source), "", "proxy")
 			if got := status.GetDeploymentCommitSHA(); got != "B" {
 				t.Fatalf("successful reload B lost: lookup returned %q; write key=%q, read key=%q", got, key, git.GetRepoName(source))
 			}

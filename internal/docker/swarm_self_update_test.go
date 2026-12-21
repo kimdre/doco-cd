@@ -376,14 +376,14 @@ func TestSwarmHandoverRestoresDeploymentOutcome(t *testing.T) {
 
 	handover := selfupdate.SwarmHandover{
 		Recovery: recovery,
-		Record: selfupdate.Record{Stack: target.Stack, Source: selfupdate.SourceInfo{
+		Record: selfupdate.Record{Stack: target.Stack, Context: target.Context, Source: selfupdate.SourceInfo{
 			RepoName: target.Repository, CommitSHA: desired.Revision, ProjectHash: desired.ProjectHash,
 		}, Error: "convergence failed"},
 	}
 
 	t.Cleanup(func() {
 		DeploymentFailures.Clear(target)
-		deployStatusCache.Delete(getDeployStatusCacheKey(target.Repository, target.Stack))
+		deployStatusCache.Delete(getDeployStatusCacheKey(target.Repository, target.Context, target.Stack))
 	})
 
 	if err := RecordSwarmHandoverOutcome(handover); err != nil {
@@ -403,7 +403,7 @@ func TestSwarmHandoverRestoresDeploymentOutcome(t *testing.T) {
 		t.Fatal("confirmed success retained the failure marker")
 	}
 
-	if status, ok := getDeployStatusFromCache(&deployStatusCache, target.Repository, target.Stack); !ok ||
+	if status, ok := getDeployStatusFromCache(&deployStatusCache, target.Repository, target.Context, target.Stack); !ok ||
 		status.CommitSHA != desired.Revision || status.ComposeHash != desired.ProjectHash {
 		t.Fatalf("confirmed deployment was not cached: %+v, %v", status, ok)
 	}

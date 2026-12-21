@@ -87,12 +87,12 @@ func TestRunDeployStageCachesActiveRepositoryIdentity(t *testing.T) {
 			lockedStack := acquireTestStack(t, manager)
 			require.NoError(t, manager.RunDeployStage(ctx, logger, lockedStack))
 
-			status, err := docker.GetLatestDeployStatus(ctx, apiClient, false, repository, stack)
+			status, err := docker.GetLatestDeployStatus(ctx, apiClient, false, repository, "", stack)
 			require.NoError(t, err)
 			require.Equal(t, "revision-B", status.GetDeploymentCommitSHA())
 			require.Equal(t, "unchanged-compose", status.GetDeploymentComposeHash())
 
-			publicStatus, err := docker.GetLatestDeployStatus(ctx, apiClient, false, manager.Payload.CloneURL, stack)
+			publicStatus, err := docker.GetLatestDeployStatus(ctx, apiClient, false, manager.Payload.CloneURL, "", stack)
 			require.NoError(t, err)
 			require.Empty(t, publicStatus.GetDeploymentCommitSHA())
 		})

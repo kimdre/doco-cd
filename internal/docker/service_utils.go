@@ -150,16 +150,16 @@ func buildRepositoryLabelCandidates(repository string) set.Set[string] {
 }
 
 // GetLatestDeployStatus retrieves the deployed status for a given repository and deploy name.
-func GetLatestDeployStatus(ctx context.Context, client client.APIClient, swarmMode bool, cloneURL string, deployName string) (LatestServiceStatus, error) {
+func GetLatestDeployStatus(ctx context.Context, client client.APIClient, swarmMode bool, cloneURL, contextName, deployName string) (LatestServiceStatus, error) {
 	serviceLabels, err := getDeployStatus(ctx, client, swarmMode, deployName)
 	if err != nil {
 		return LatestServiceStatus{}, fmt.Errorf("failed to retrieve service labels: %w", err)
 	}
 
-	return getLatestServiceStatus(&deployStatusCache, serviceLabels, cloneURL, deployName), nil
+	return getLatestServiceStatus(&deployStatusCache, serviceLabels, cloneURL, contextName, deployName), nil
 }
 
-func getLatestServiceStatus(cacheMap *sync.Map, statusMap map[Service]ServiceStatus, repository string, deployName string) LatestServiceStatus {
+func getLatestServiceStatus(cacheMap *sync.Map, statusMap map[Service]ServiceStatus, repository, contextName, deployName string) LatestServiceStatus {
 	ret := LatestServiceStatus{
 		DeployedStatus: make(map[Service]ServiceStatus),
 	}
@@ -205,7 +205,7 @@ func getLatestServiceStatus(cacheMap *sync.Map, statusMap map[Service]ServiceSta
 		}
 	}
 
-	cache, ok := getDeployStatusFromCache(cacheMap, normalizeRepositoryForLabelMatch(repository), deployName)
+	cache, ok := getDeployStatusFromCache(cacheMap, normalizeRepositoryForLabelMatch(repository), contextName, deployName)
 	if ok {
 		ret.deploymentCommitSHA = cache.CommitSHA
 		ret.deploymentComposeHash = cache.ComposeHash

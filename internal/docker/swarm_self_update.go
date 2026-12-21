@@ -170,7 +170,7 @@ func prepareSwarmSelfUpdate(ctx context.Context, req runtimeDeployRequest, curre
 // RecordSwarmHandoverOutcome restores the deployment cache and failure marker before queued work resumes.
 func RecordSwarmHandoverOutcome(handover selfupdate.SwarmHandover) error {
 	if handover.Record.Error == "" {
-		RecordDeployStatus(handover.Record.Source.RepoName, handover.Record.Stack,
+		RecordDeployStatus(handover.Record.Source.RepoName, handover.Record.Context, handover.Record.Stack,
 			handover.Record.Source.CommitSHA, handover.Record.Source.ProjectHash)
 	}
 

@@ -385,7 +385,7 @@ func (s *LockedStack) deploy(ctx context.Context, req DeployRequest) error {
 	// interrupted self-update is retried instead of being marked deployed.
 	deploymentPhase.Set("finalizing deployment status")
 
-	setDeployStatusToCache(deploymentStateRepositoryKey(req), req.DeployConfig.Name,
+	setDeployStatusToCache(deploymentStateRepositoryKey(req), req.DeployConfig.Context, req.DeployConfig.Name,
 		deployStatus{
 			CommitSHA:   req.LatestCommit,
 			ComposeHash: projectHash,
