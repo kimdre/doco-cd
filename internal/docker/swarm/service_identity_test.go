@@ -14,6 +14,7 @@ import (
 
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/compose/convert"
+	"github.com/docker/cli/cli/config/configfile"
 	"github.com/docker/cli/cli/streams"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
@@ -67,9 +68,10 @@ type serviceIdentityCLI struct {
 	err    *streams.Out
 }
 
-func (c serviceIdentityCLI) Client() client.APIClient { return c.client }
-func (c serviceIdentityCLI) Out() *streams.Out        { return c.out }
-func (c serviceIdentityCLI) Err() *streams.Out        { return c.err }
+func (c serviceIdentityCLI) Client() client.APIClient           { return c.client }
+func (c serviceIdentityCLI) Out() *streams.Out                  { return c.out }
+func (c serviceIdentityCLI) Err() *streams.Out                  { return c.err }
+func (c serviceIdentityCLI) ConfigFile() *configfile.ConfigFile { return configfile.New("") }
 
 func testServiceIdentityCLI(apiClient client.APIClient, stdout, stderr io.Writer) command.Cli {
 	return serviceIdentityCLI{
@@ -179,6 +181,27 @@ func TestDeployServicesIdentity(t *testing.T) {
 
 			assertServiceLogIdentity(t, logs.Bytes(), "stack_api", tc.wantID)
 		})
+	}
+}
+
+func TestDeployServicesValidatesRegistryAuthBeforePruning(t *testing.T) {
+	t.Parallel()
+
+	api := &serviceIdentityClient{
+		services: []swarmTypes.Service{{ID: "old-id", Spec: swarmTypes.ServiceSpec{Name: "stack_old"}}},
+	}
+
+	var out bytes.Buffer
+
+	cli := testServiceIdentityCLI(api, &out, io.Discard)
+	services := map[string]swarmTypes.ServiceSpec{
+		"api": {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{Image: "example:latest"}}},
+		"web": {TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{Image: "invalid image"}}},
+	}
+
+	_, err := deployServices(t.Context(), cli, services, convert.NewNamespace("stack"), &options.Deploy{Prune: true, SendRegistryAuth: true})
+	if err == nil || out.Len() != 0 {
+		t.Fatalf("expected image lookup failure before service changes, got %v, %s", err, out.String())
 	}
 }
 
