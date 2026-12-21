@@ -1250,6 +1250,8 @@ func TestWaitForStartedServices_AllowsOneShotRestartRetry(t *testing.T) {
 		{{State: "restarting", Labels: map[string]string{api.ServiceLabel: "post-init"}}},
 		{{State: "running", Labels: map[string]string{api.ServiceLabel: "post-init"}}},
 		{{State: "exited", ExitCode: 0, Labels: map[string]string{api.ServiceLabel: "post-init"}}},
+		{{State: "exited", ExitCode: 1, Labels: map[string]string{api.ServiceLabel: "post-init"}}},
+		{{State: "exited", ExitCode: 0, Labels: map[string]string{api.ServiceLabel: "post-init"}}},
 	}, &calls)
 
 	err := waitForStartedServicesWith(
@@ -1263,6 +1265,10 @@ func TestWaitForStartedServices_AllowsOneShotRestartRetry(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("waitForStartedServicesWith() returned unexpected error: %v", err)
+	}
+
+	if calls != 5+startReadyStableSamples {
+		t.Fatalf("expected consecutive ready samples after the last failure, got %d calls", calls)
 	}
 }
 

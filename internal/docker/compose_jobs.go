@@ -660,6 +660,8 @@ func waitForStartedServicesWith(ctx context.Context, cli client.ContainerAPIClie
 		ready, waiting, stateErr := assessStartedServiceStates(containers, nonJobServices, oneShotServices)
 		switch {
 		case stateErr != nil:
+			readyStreak = 0
+
 			if _, ok := errors.AsType[*oneShotExitError](stateErr); ok {
 				if stateErr.Error() == lastOneShotFailure {
 					oneShotFailureStreak++
