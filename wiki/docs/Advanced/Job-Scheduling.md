@@ -13,9 +13,8 @@ This is useful for running periodic tasks such as backups, maintenance scripts, 
 
 !!! warning "Multiple doco-cd instances on the same Docker host"
     The scheduler discovers runnable jobs from Docker labels and is not scoped by deployment target or by a specific `.doco-cd.*.yaml` file.
-    If you run multiple doco-cd instances against the same Docker socket, each instance can discover and trigger the same scheduled jobs.
-
-    To avoid duplicate runs, enable the scheduler only on the instance that should own scheduled jobs and set [`SCHEDULER_ENABLED`](../App-Settings.md#:~:text=when%20not%20specified-,SCHEDULER_ENABLED,-boolean) to `false` on secondary or self-updater instances.
+    Two instances with the same scheduler ID (including no ID) can run the same job twice, even through different Docker contexts.
+    [Assign jobs to distinct instances](#assigning-jobs-to-instances) or set [`SCHEDULER_ENABLED`](../App-Settings.md) to `false` on secondary or self-updater instances.
 
 !!! info "Compose native `jobs:` are not scheduled yet"
     Docker Compose 5.8.0 and later can parse a top-level [`jobs:`](https://docs.docker.com/reference/compose-file/) element with `triggers.schedule`.
@@ -177,7 +176,7 @@ Exit results are kept in memory. When no result is available, the API falls back
     !!! note "Duplicate notifications"
         This does not apply to `restart` mode. Notification delivery is best-effort at-least-once: a termination
         after a notification is sent but before it is recorded can result in a duplicate notification. Keep a
-        single scheduler-enabled doco-cd instance per Docker host/context.
+        single scheduler-enabled doco-cd instance per job.
 
 ??? info "`one_off` behavior in Docker Swarm"
 
@@ -222,6 +221,7 @@ Use the following service labels to configure scheduled jobs:
 | Label                               | Type    | Description                                                                                                                                                                                       | Default     |
 |-------------------------------------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `cd.doco.job.enabled`               | boolean | Enable scheduling for this service/container                                                                                                                                                      | `false`     |
+| `cd.doco.job.instance`              | string  | Only the scheduler with the matching `SCHEDULER_INSTANCE_ID` discovers this job. | Unset |
 | `cd.doco.job.schedule`              | string  | [Schedule format](#schedule-formats) to use                                                                                                                                                       |             |
 | `cd.doco.job.wait_running_jobs`     | boolean | Override deploy-config-wide [`wait_running_jobs`](../Deploy-Settings.md#wait-for-running-scheduled-jobs-before-deployment) behavior for this job service during deployments                       | (inherit)   |
 | `cd.doco.job.execution_mode`        | string  | [`restart`](#restart) (default behavior) or [`one_off`](#one_off) (ephemeral execution)                                                                                                           | `restart`   |
@@ -232,13 +232,40 @@ Use the following service labels to configure scheduled jobs:
 | `cd.doco.job.stop_services.timeout` | integer | Timeout in seconds when stopping `stop_services` targets; see [stop timeout behavior](#stop-timeout-behavior)                                                                                     | (see below) |
 | `cd.doco.job.timeout`               | string  | Maximum runtime of a job run, as a Go duration (for example `30m` or `1h30m`); see [job timeout](#job-timeout) (Swarm requires `execution_mode: one_off`)                                         | (no limit)  |
 
-!!! note "Using scheduled jobs with multiple doco-cd instances"
+### Assigning jobs to instances
+
+Set [`SCHEDULER_INSTANCE_ID`](../App-Settings.md) to a unique value on each instance that shares a Docker daemon.
+For example, set `SCHEDULER_INSTANCE_ID=production` on one instance and add these labels to the job in your Compose file.
+Use service `labels`, not `deploy.labels`, even in Swarm mode.
+
+```yaml
+labels:
+  cd.doco.job.enabled: "true"
+  cd.doco.job.schedule: "@every 2h"
+  cd.doco.job.instance: production
+```
+
+The scheduler compares IDs after trimming surrounding whitespace. Matching is case-sensitive.
+An instance without an ID handles only jobs with a missing or empty ID. An instance with an ID ignores those jobs.
+The same rules apply to listing and manually triggering jobs through REST and MCP.
+
+If the assigned instance stops, no other instance takes over automatically.
+
+!!! warning "Migrating existing jobs"
+    Upgrading without setting `SCHEDULER_INSTANCE_ID` leaves existing unlabeled jobs unchanged.
+    Once you set an ID, this instance stops scheduling unlabeled jobs. They also disappear from its REST and MCP job lists.
+    On the first successful scan at startup, the scheduler logs a warning for each enabled job without an ID.
+    Jobs assigned to another instance are skipped without a warning.
+
+    1. Upgrade all instances first. Older versions ignore the label. Keep secondary schedulers disabled.
+    2. Between scheduled runs, add `cd.doco.job.instance` to each job and redeploy the affected stacks.
+    3. Set the matching IDs and restart the schedulers. Verify that each job appears on exactly one instance before its next run.
+
+!!! note "Overlapping runs"
     `cd.doco.job.skip_running` prevents overlapping runs within the same doco-cd process. For Swarm
     `one_off` jobs, it also recognizes an active temporary execution left by a restarted process.
     It does not coordinate simultaneously triggered runs across multiple doco-cd instances that share
     the same Docker host.
-
-    For multi-instance setups, prefer a single scheduler owner by disabling the scheduler on the other instances with [`SCHEDULER_ENABLED`](../App-Settings.md#:~:text=when%20not%20specified-,SCHEDULER_ENABLED,-boolean).
 
 ### Swarm `deploy.mode`
 
