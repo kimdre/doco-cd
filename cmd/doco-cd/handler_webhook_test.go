@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/docker/compose/v5/pkg/api"
@@ -324,6 +325,81 @@ func newConcurrencyTestWebhookRequest(t *testing.T, appConfig *app.Config, targe
 	req.SetPathValue("customTarget", target)
 
 	return req
+}
+
+func TestWebhookHandlerRejectedRequests(t *testing.T) {
+	t.Setenv("WEBHOOK_RATE_LIMIT", "4")
+	t.Setenv("WEBHOOK_RATE_LIMIT_WINDOW", "90s")
+	t.Setenv("WEBHOOK_RATE_LIMIT_ALLOWLIST", "192.0.2.2, 2001:db8:1::/48")
+
+	h := newConcurrencyTestHandler(t, func(context.Context, reconciliation.DeployRequest) error {
+		t.Error("unexpected deployment")
+		return nil
+	})
+	notifier := &handoverNotifier{}
+	h.notifier = notifier
+	h.appConfig.WebhookSecret = "test-secret"
+	h.appConfig.GitLabWebhookSigningKey = nil
+	h.appConfig.TrustedProxyNetworks = nil
+
+	synctest.Test(t, func(t *testing.T) {
+		attempt := 0
+		send := func(ip, body, header string, want int) {
+			t.Helper()
+
+			attempt++
+			target := strconv.Itoa(attempt)
+			req := httptest.NewRequest(http.MethodPost, "/v1/webhook/"+target+"?wait=true", strings.NewReader(body))
+			req.SetPathValue("customTarget", target)
+			req.RemoteAddr = ip + ":" + strconv.Itoa(12345+attempt)
+			req.Header.Set("X-Forwarded-For", "198.51.100."+target)
+
+			if header != "" {
+				req.Header.Set(header, "invalid")
+			}
+
+			rr := httptest.NewRecorder()
+			h.WebhookHandler(rr, req)
+
+			if rr.Code != want || strings.Contains(rr.Body.String(), "job_id") {
+				t.Fatalf("got %d %s, want %d without job ID", rr.Code, rr.Body, want)
+			}
+
+			if want == http.StatusTooManyRequests && rr.Header().Get("Retry-After") != "90" {
+				t.Fatalf("unexpected Retry-After: %q", rr.Header().Get("Retry-After"))
+			}
+		}
+
+		const ip = "192.0.2.1"
+
+		send(ip, "", "", http.StatusBadRequest)
+		send(ip, "{}", "", http.StatusBadRequest)
+		send(ip, "{}", "X-Gitlab-Token", http.StatusUnauthorized)
+
+		for range 2 {
+			send(ip, "{}", "X-Hub-Signature-256", http.StatusUnauthorized)
+		}
+
+		send(ip, "{}", "", http.StatusTooManyRequests)
+		send("192.0.2.3", "{}", "", http.StatusBadRequest)
+
+		for range 5 {
+			send("192.0.2.2", "{}", "X-Hub-Signature-256", http.StatusUnauthorized)
+			send("[2001:db8:1::42]", "{}", "", http.StatusBadRequest)
+		}
+
+		time.Sleep(90 * time.Second)
+		send(ip, "{}", "", http.StatusBadRequest)
+		synctest.Wait()
+
+		if runs := h.controlPlaneRuns.List(50, "", ""); len(runs) != 0 {
+			t.Fatalf("rejected requests created %d runs", len(runs))
+		}
+
+		if levels := notifier.levels(); len(levels) != 0 {
+			t.Fatalf("unexpected notifications: %v", levels)
+		}
+	})
 }
 
 func TestGitLabWebhookRequiresSignature(t *testing.T) {
@@ -934,15 +1010,11 @@ func TestWebhookHandler_WaitQueryParam(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Copy the shared handler so parallel subtests do not race on testName.
-			handler := h
-			handler.testName = test.ConvertTestName(t.Name())
-
 			rr := httptest.NewRecorder()
-			handler.WebhookHandler(rr, req)
+			h.WebhookHandler(rr, req)
 
-			if rr.Code == 0 {
-				t.Fatalf("expected recorder to have a status code")
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for missing credentials, got %d", rr.Code)
 			}
 		})
 	}

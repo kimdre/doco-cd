@@ -51,6 +51,10 @@ type Config struct {
 	APIKeys                           restapi.Keyring        `yaml:"-" json:"-"`                                                                                     // APIKeys holds the parsed API keys and grants.
 	WebhookSecret                     string                 `env:"WEBHOOK_SECRET"`                                                                                  // WebhookSecret is the secret token used to authenticate the webhook
 	WebhookSecretFile                 string                 `env:"WEBHOOK_SECRET_FILE,file"`                                                                        // WebhookSecretFile is the file containing the WebhookSecret
+	WebhookRateLimit                  int                    `env:"WEBHOOK_RATE_LIMIT,notEmpty" envDefault:"10" validate:"min=1"`
+	WebhookRateLimitWindow            time.Duration          `env:"WEBHOOK_RATE_LIMIT_WINDOW,notEmpty" envDefault:"1m" validate:"min=1s"`
+	WebhookRateLimitAllowlistString   string                 `env:"WEBHOOK_RATE_LIMIT_ALLOWLIST"`
+	WebhookRateLimitAllowlist         []netip.Prefix         `yaml:"-"`
 	GitLabWebhookSigningToken         string                 `env:"GITLAB_WEBHOOK_SIGNING_TOKEN" json:"-" yaml:"-"`
 	GitLabWebhookSigningTokenFile     string                 `env:"GITLAB_WEBHOOK_SIGNING_TOKEN_FILE,file" json:"-" yaml:"-"`
 	GitLabWebhookSigningKey           []byte                 `env:"-" json:"-" yaml:"-"`
@@ -229,6 +233,11 @@ func GetConfig() (*Config, error) {
 	cfg.TrustedProxyNetworks, err = config.ParseTrustedProxyNetworks(cfg.TrustedProxyNetworksString)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse TRUSTED_PROXY_NETWORKS: %w", err)
+	}
+
+	cfg.WebhookRateLimitAllowlist, err = config.ParseIPAllowlist(cfg.WebhookRateLimitAllowlistString)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse WEBHOOK_RATE_LIMIT_ALLOWLIST: %w", err)
 	}
 
 	cfg.OciInsecureRegistries, err = config.ParseOciInsecureRegistries(cfg.OciInsecureRegistriesString)

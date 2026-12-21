@@ -809,6 +809,24 @@ func TestGetConfig_OciInsecureRegistries(t *testing.T) {
 	}
 }
 
+func TestGetConfigRejectsInvalidWebhookRateLimit(t *testing.T) {
+	t.Setenv("WEBHOOK_SECRET", "secret")
+
+	for name, value := range map[string]string{
+		"WEBHOOK_RATE_LIMIT":           "0",
+		"WEBHOOK_RATE_LIMIT_WINDOW":    "500ms",
+		"WEBHOOK_RATE_LIMIT_ALLOWLIST": "192.0.2.1,not-an-ip",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+
+			if _, err := GetConfig(); err == nil {
+				t.Fatalf("expected %s=%s to be rejected", name, value)
+			}
+		})
+	}
+}
+
 func TestGetConfig_TrustedProxyNetworks(t *testing.T) {
 	t.Setenv("LOG_LEVEL", "info")
 	t.Setenv("HTTP_PORT", "8080")

@@ -15,7 +15,7 @@ func ResolveRequestIP(remoteAddr, trustedProxyHeader string, headers http.Header
 		return remoteAddr
 	}
 
-	if !isTrustedProxy(remoteIP, trustedProxyNetworks) {
+	if !IPInNetworks(remoteIP, trustedProxyNetworks) {
 		return formatAddrWithOptionalPort(remoteIP, remotePort)
 	}
 
@@ -51,7 +51,7 @@ func resolveForwardedHeaderChain(chain []netip.Addr, trustedProxyNetworks []neti
 	}
 
 	for _, c := range slices.Backward(chain) {
-		if !isTrustedProxy(c, trustedProxyNetworks) {
+		if !IPInNetworks(c, trustedProxyNetworks) {
 			return c, true
 		}
 	}
@@ -156,8 +156,8 @@ func parseHeaderAddr(value string) (netip.Addr, bool) {
 	return addr.Unmap(), true
 }
 
-// isTrustedProxy checks if the given IP address belongs to any of the trusted proxy networks.
-func isTrustedProxy(addr netip.Addr, trustedProxyNetworks []netip.Prefix) bool {
+// IPInNetworks checks whether an IP address belongs to any of the given networks.
+func IPInNetworks(addr netip.Addr, networks []netip.Prefix) bool {
 	if !addr.IsValid() {
 		return false
 	}
@@ -167,8 +167,8 @@ func isTrustedProxy(addr netip.Addr, trustedProxyNetworks []netip.Prefix) bool {
 	// address family otherwise.
 	addr = addr.Unmap()
 
-	for _, trustedNetwork := range trustedProxyNetworks {
-		if trustedNetwork.Contains(addr) {
+	for _, network := range networks {
+		if network.Contains(addr) {
 			return true
 		}
 	}

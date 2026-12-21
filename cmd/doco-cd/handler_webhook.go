@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
-
-	"github.com/kimdre/doco-cd/internal/common/id"
 
 	"github.com/kimdre/doco-cd/internal/commitstatus"
 	"github.com/kimdre/doco-cd/internal/common/types/set"
@@ -362,6 +363,7 @@ func postSkippedWebhookCommitStatus(ctx context.Context, appConfig *app.Config, 
 }
 
 type orchestrationHandler struct {
+	webhookFailures  webhookFailureLimiter
 	appConfig        *app.Config // Application configuration
 	controlPlaneRuns *controlplane.Runs
 	contexts         *docker.ContextRegistry
@@ -622,51 +624,25 @@ func syncWindowDeferredMessage(blocked *stages.SyncWindowBlockedError) string {
 
 // WebhookHandler handles incoming webhook requests.
 func (h *orchestrationHandler) WebhookHandler(w http.ResponseWriter, r *http.Request) {
-	customTarget := r.PathValue("customTarget")
-
-	// Add a job id to the context to track deployments in the logs
-	jobID := id.New()
-
-	jobLog := h.log.With(slog.String("job_id", jobID))
-
-	jobLog.Debug("received webhook event")
-
-	// If wait=false (default), return immediately and run the deployment in the background.
-	// If wait=true, run the deployment synchronously and return when it's completed.
-	wait := false
-	if v := r.URL.Query().Get("wait"); v != "" {
-		// Only treat explicit "true" as synchronous. Everything else (including invalid) is async.
-		wait = strings.EqualFold(v, "true") || v == "1"
+	ip := h.requestIP(r)
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
 	}
 
-	metadata := notification.Metadata{
-		JobID:                     jobID,
-		Repository:                "unknown", // Will be updated later if we can parse the payload
-		Stack:                     "",
-		Target:                    strings.TrimSpace(customTarget),
-		Revision:                  "",
-		DeploymentTargetObserver:  h.controlPlaneRuns.DeploymentTargetObserver(jobID),
-		DeploymentFailureObserver: h.controlPlaneRuns.DeploymentFailureObserver(jobID),
-	}
-	h.controlPlaneRuns.Accept(jobID, controlplane.RunTriggerWebhook, controlplane.RunMetadata{
-		Repository: metadata.Repository,
-		Target:     customTarget,
-		Revision:   metadata.Revision,
-	})
+	if retry := h.webhookFailures.retryAfter(ip, h.appConfig.WebhookRateLimit); retry > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(1+(retry-1)/time.Second), 10))
+		prometheus.WebhookErrorsTotal.WithLabelValues("unknown").Inc()
+		restAPI.JSONError(w, "too many failed webhook authentications", "", "", http.StatusTooManyRequests)
 
-	if wait {
-		h.controlPlaneRuns.MarkRunning(jobID)
+		return
 	}
 
-	// Limit the request body size
 	r.Body = http.MaxBytesReader(w, r.Body, h.appConfig.MaxPayloadSize)
 
 	provider, payload, err := webhook.Parse(r, h.appConfig.WebhookSecret, h.appConfig.GitLabWebhookSigningKey)
 	if err != nil {
-		var (
-			statusCode int
-			errMsg     string
-		)
+		statusCode := http.StatusBadRequest
+		errMsg := webhook.ErrParsingPayload.Error()
 
 		switch {
 		case errors.Is(err, webhook.ErrHMACVerificationFailed):
@@ -677,44 +653,46 @@ func (h *orchestrationHandler) WebhookHandler(w http.ResponseWriter, r *http.Req
 			statusCode = http.StatusUnauthorized
 		case errors.Is(err, webhook.ErrMissingSecurityHeader):
 			errMsg = webhook.ErrMissingSecurityHeader.Error()
-			statusCode = http.StatusBadRequest
-		case errors.Is(err, webhook.ErrParsingPayload):
-			errMsg = webhook.ErrParsingPayload.Error()
-			statusCode = http.StatusInternalServerError
 		case errors.Is(err, webhook.ErrInvalidHTTPMethod):
 			errMsg = webhook.ErrInvalidHTTPMethod.Error()
 			statusCode = http.StatusMethodNotAllowed
-		default:
-			errMsg = webhook.ErrParsingPayload.Error()
-			statusCode = http.StatusInternalServerError
 		}
 
-		if repositoryName := repositoryNameFromWebhookPayload(payload); repositoryName != "unknown" {
-			metadata.Repository = repositoryName
-
-			metadata.Revision = notification.GetRevision(payload.Ref, payload.RevisionString())
-			h.controlPlaneRuns.SetMetadata(jobID, controlplane.RunMetadata{
-				Repository: metadata.Repository,
-				Target:     customTarget,
-				Revision:   metadata.Revision,
-			})
+		if statusCode == http.StatusUnauthorized || errors.Is(err, webhook.ErrMissingSecurityHeader) {
+			addr, parseErr := netip.ParseAddr(ip)
+			if parseErr != nil || !restAPI.IPInNetworks(addr, h.appConfig.WebhookRateLimitAllowlist) {
+				h.webhookFailures.record(ip, h.appConfig.WebhookRateLimitWindow)
+			}
 		}
 
-		onError(w, jobLog.With(slog.String("ip", h.requestIP(r)), logger.ErrAttr(err)), errMsg, err.Error(), statusCode, metadata, err, h.notifier)
-		h.controlPlaneRuns.MarkFailed(jobID, errMsg+": "+err.Error())
+		prometheus.WebhookErrorsTotal.WithLabelValues("unknown").Inc()
+		h.log.Warn(errMsg, slog.String("ip", ip), logger.ErrAttr(err))
+		restAPI.JSONError(w, errMsg, err.Error(), "", statusCode)
 
 		return
+	}
+
+	customTarget := r.PathValue("customTarget")
+	run := controlplane.RunMetadata{
+		Repository: repositoryNameFromWebhookPayload(payload),
+		Target:     customTarget,
+		Revision:   notification.GetRevision(payload.Ref, payload.RevisionString()),
+	}
+	jobID := h.controlPlaneRuns.Accept("", controlplane.RunTriggerWebhook, run)
+	jobLog := h.log.With(slog.String("job_id", jobID))
+	jobLog.Debug("received webhook event")
+
+	v := r.URL.Query().Get("wait")
+
+	wait := strings.EqualFold(v, "true") || v == "1"
+	if wait {
+		h.controlPlaneRuns.MarkRunning(jobID)
 	}
 
 	if deletionEvent, eErr := webhook.IsBranchOrTagDeletionEvent(r, payload, provider); eErr == nil && deletionEvent {
 		errMsg := "branch or tag deletion event received, skipping webhook event"
 		jobLog.Info(errMsg)
 		restAPI.JSONResponse(w, errMsg, jobID, http.StatusAccepted)
-		h.controlPlaneRuns.SetMetadata(jobID, controlplane.RunMetadata{
-			Repository: repositoryNameFromWebhookPayload(payload),
-			Target:     customTarget,
-			Revision:   notification.GetRevision(payload.Ref, payload.RevisionString()),
-		})
 		h.controlPlaneRuns.MarkSkipped(jobID, errMsg)
 
 		return
@@ -727,16 +705,14 @@ func (h *orchestrationHandler) WebhookHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if metadata.Repository == "" || metadata.Repository == "unknown" {
-		metadata.Repository = repositoryNameFromWebhookPayload(payload)
-		metadata.Revision = notification.GetRevision(payload.Ref, payload.RevisionString())
+	metadata := notification.Metadata{
+		JobID:                     jobID,
+		Repository:                run.Repository,
+		Target:                    strings.TrimSpace(customTarget),
+		Revision:                  run.Revision,
+		DeploymentTargetObserver:  h.controlPlaneRuns.DeploymentTargetObserver(jobID),
+		DeploymentFailureObserver: h.controlPlaneRuns.DeploymentFailureObserver(jobID),
 	}
-
-	h.controlPlaneRuns.SetMetadata(jobID, controlplane.RunMetadata{
-		Repository: metadata.Repository,
-		Target:     customTarget,
-		Revision:   metadata.Revision,
-	})
 
 	// No repository-wide lock is taken here:
 	// source preparation is keyed per-revision (internal/source.Prepare/MarkInFlight) and the actual deployment is
