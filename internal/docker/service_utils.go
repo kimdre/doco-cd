@@ -286,7 +286,7 @@ func getServiceStatusFromContainerStatus(projectName string, containers []contai
 	result := make(map[Service]ServiceStatus)
 
 	for _, cont := range containers {
-		if cont.Labels[api.ProjectLabel] != projectName || cont.Labels[api.HookLabel] != "" || isOneOffContainer(cont.Labels) || isEngineJobRun(cont.Labels) {
+		if cont.Labels[api.ProjectLabel] != projectName || isAuxiliaryContainer(cont.Labels) {
 			continue
 		}
 
@@ -315,6 +315,10 @@ func getServiceStatusFromContainerStatus(projectName string, containers []contai
 	}
 
 	return result
+}
+
+func isAuxiliaryContainer(labels Labels) bool {
+	return labels[api.HookLabel] != "" || isOneOffContainer(labels) || isEngineJobRun(labels)
 }
 
 // isOneOffContainer reports whether labels belong to a one-off container.

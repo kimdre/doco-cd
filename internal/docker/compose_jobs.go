@@ -224,7 +224,7 @@ func getRunningServices(containers []api.ContainerSummary) set.Set[string] {
 	running := set.New[string]()
 
 	for _, cont := range containers {
-		if strings.EqualFold(strings.TrimSpace(string(cont.State)), "running") {
+		if !isAuxiliaryContainer(cont.Labels) && strings.EqualFold(strings.TrimSpace(string(cont.State)), "running") {
 			if serviceName := strings.TrimSpace(cont.Labels[api.ServiceLabel]); serviceName != "" {
 				running.Add(serviceName)
 			}
@@ -424,7 +424,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 
 	for _, cont := range containers {
 		serviceName := strings.TrimSpace(cont.Labels[api.ServiceLabel])
-		if serviceName == "" || !targetServices.Contains(serviceName) {
+		if serviceName == "" || !targetServices.Contains(serviceName) || isAuxiliaryContainer(cont.Labels) {
 			continue
 		}
 
@@ -557,7 +557,7 @@ func assessStartedServiceStates(containers []api.ContainerSummary, targetService
 // so a retry must recreate them.
 func hasUnstartableContainer(containers []api.ContainerSummary, services []string) bool {
 	for _, cont := range containers {
-		if !slices.Contains(services, strings.TrimSpace(cont.Labels[api.ServiceLabel])) {
+		if isAuxiliaryContainer(cont.Labels) || !slices.Contains(services, strings.TrimSpace(cont.Labels[api.ServiceLabel])) {
 			continue
 		}
 
@@ -660,6 +660,8 @@ func waitForStartedServicesWith(ctx context.Context, cli client.ContainerAPIClie
 		ready, waiting, stateErr := assessStartedServiceStates(containers, nonJobServices, oneShotServices)
 		switch {
 		case stateErr != nil:
+			readyStreak = 0
+
 			if _, ok := errors.AsType[*oneShotExitError](stateErr); ok {
 				if stateErr.Error() == lastOneShotFailure {
 					oneShotFailureStreak++
@@ -745,7 +747,7 @@ func describeStartFailure(ctx context.Context, cli client.ContainerAPIClient, ca
 		}
 
 		service := strings.TrimSpace(c.Labels[api.ServiceLabel])
-		if c.ID == "" || !slices.Contains(services, service) || c.Labels[api.HookLabel] != "" || isOneOffContainer(c.Labels) || isEngineJobRun(c.Labels) {
+		if c.ID == "" || !slices.Contains(services, service) || isAuxiliaryContainer(c.Labels) {
 			continue
 		}
 

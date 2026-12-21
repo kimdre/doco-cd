@@ -663,6 +663,7 @@ Docker inspection adds the restart count, whether Docker reported an out-of-memo
 An exit code of `137` alone does not prove an out-of-memory kill. Check `oom_killed` in the `container_diagnostics` log field.
 The [deployment runs API](Endpoints/REST-API.md#deployment-runs) and [MCP](Endpoints/MCP-Server.md#long-running-tools) expose the same details per stack and context.
 The diagnostics do not include container logs or healthcheck output.
+Startup checks and diagnostics ignore lifecycle hook containers, one-off containers, and job runs.
 
 Deploy-stage failures involving lifecycle hooks, failed or incomplete one-shot work, dead or paused containers,
 or unclassified errors retain whole-project forced recreation so unfinished work can run again.

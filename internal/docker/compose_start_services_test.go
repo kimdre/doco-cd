@@ -42,7 +42,9 @@ func TestWaitForStartedServicesDiagnostics(t *testing.T) {
 	lister := func(context.Context) ([]api.ContainerSummary, error) {
 		return []api.ContainerSummary{
 			{ID: "job", State: "exited", Labels: map[string]string{api.ServiceLabel: "job"}},
-			{ID: "hook", State: "exited", Labels: map[string]string{api.ServiceLabel: "db", api.HookLabel: "post_start"}},
+			{ID: "hook", State: "running", Labels: map[string]string{api.ServiceLabel: "db", api.HookLabel: "post_start"}},
+			{ID: "run", State: "dead", Labels: map[string]string{api.ServiceLabel: "db", api.OneoffLabel: "True"}},
+			{ID: "native", State: "running", Labels: map[string]string{api.ServiceLabel: "db", engineJobRunLabel: "1"}},
 			{ID: "db-id", Name: "/stack-db-1", State: "exited", ExitCode: 137, Labels: map[string]string{api.ServiceLabel: "db"}},
 		}, nil
 	}
@@ -508,6 +510,10 @@ func TestGetRunningServices(t *testing.T) {
 	t.Parallel()
 
 	services := getRunningServices([]api.ContainerSummary{
+		{
+			State:  "running",
+			Labels: map[string]string{api.ServiceLabel: "stopped", api.OneoffLabel: "True"},
+		},
 		{
 			State:  "running",
 			Labels: map[string]string{api.ServiceLabel: "api"},
@@ -1244,6 +1250,8 @@ func TestWaitForStartedServices_AllowsOneShotRestartRetry(t *testing.T) {
 		{{State: "restarting", Labels: map[string]string{api.ServiceLabel: "post-init"}}},
 		{{State: "running", Labels: map[string]string{api.ServiceLabel: "post-init"}}},
 		{{State: "exited", ExitCode: 0, Labels: map[string]string{api.ServiceLabel: "post-init"}}},
+		{{State: "exited", ExitCode: 1, Labels: map[string]string{api.ServiceLabel: "post-init"}}},
+		{{State: "exited", ExitCode: 0, Labels: map[string]string{api.ServiceLabel: "post-init"}}},
 	}, &calls)
 
 	err := waitForStartedServicesWith(
@@ -1257,6 +1265,10 @@ func TestWaitForStartedServices_AllowsOneShotRestartRetry(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("waitForStartedServicesWith() returned unexpected error: %v", err)
+	}
+
+	if calls != 5+startReadyStableSamples {
+		t.Fatalf("expected consecutive ready samples after the last failure, got %d calls", calls)
 	}
 }
 
