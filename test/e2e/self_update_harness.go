@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/avast/retry-go/v5"
 	"github.com/go-git/go-git/v5"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
@@ -22,6 +23,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/docker/imagepull"
 )
 
 const (
@@ -109,9 +111,24 @@ func (h *Harness) prepareSelfUpdateFixture() {
 			source = h.selfPredecessorImage
 
 			if _, err = h.docker.ImageInspect(h.ctx, source); err != nil {
-				cmd := exec.CommandContext(h.ctx, "docker", "pull", source) // #nosec G204 -- arguments are passed directly.
-				if output, pullErr := cmd.CombinedOutput(); pullErr != nil {
-					h.t.Fatalf("pull predecessor image: %v\n%s", pullErr, output)
+				err = retry.New(retry.Context(h.ctx), retry.Attempts(3), retry.Delay(time.Second)).Do(func() error {
+					cmd := exec.CommandContext(h.ctx, "docker", "pull", source) // #nosec G204 -- arguments are passed directly.
+
+					output, pullErr := cmd.CombinedOutput()
+					if pullErr == nil {
+						return nil
+					}
+
+					failure := fmt.Errorf("%w\n%s", pullErr, output)
+					// GHCR can deny a layer transfer after it has accepted the manifest.
+					if imagepull.IsTransientError(failure) || (bytes.Contains(output, []byte("Pulling fs layer")) && bytes.Contains(output, []byte("error from registry: denied"))) {
+						return failure
+					}
+
+					return retry.Unrecoverable(failure)
+				})
+				if err != nil {
+					h.t.Fatalf("pull predecessor image: %v", err)
 				}
 			}
 		}

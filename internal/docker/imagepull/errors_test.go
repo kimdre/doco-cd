@@ -23,6 +23,11 @@ func TestIsTransientError(t *testing.T) {
 		want bool
 	}{
 		{name: "nil", err: nil, want: false},
+		{name: "missing layer", err: errors.New("rpc error: code = NotFound desc = content digest sha256:abc: not found"), want: true},
+		{name: "missing parent", err: errors.New("failed to prepare extraction snapshot: NotFound: parent snapshot sha256:abc does not exist: not found"), want: true},
+		{name: "invalid layer", err: errors.New("content digest sha256:abc: mismatch"), want: false},
+		{name: "registry gateway", err: errors.New("failed to resolve reference nginx:latest: unexpected status from HEAD request: 502 Bad Gateway"), want: true},
+		{name: "missing tag", err: errors.New("failed to resolve reference nginx:unknown: 404 Not Found"), want: false},
 		{name: "lost lease", err: errors.New("unable to lease content: lease does not exist: not found"), want: true},
 		{name: "wrapped lost lease", err: fmt.Errorf("failed to pull images: %w", errors.New("Unable to lease content: Lease does not exist")), want: true},
 		{name: "missing content lease", err: errors.New(`failed to lease content: NotFound: lease "726870006-JL8f": not found`), want: true},

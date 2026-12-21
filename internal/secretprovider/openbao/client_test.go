@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/avast/retry-go/v5"
 	"github.com/moby/moby/api/pkg/stdcopy"
 
 	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
@@ -143,10 +146,27 @@ func setupOpenBaoContainers(t *testing.T) (siteUrl, accessToken string, multiIss
 		t.Fatalf("failed to enable kv secrets engine in namespace (exit code %d)", exitStatus)
 	}
 
-	// Add test secrets to "test" namespace
-	exitStatus, _ = stack.Exec(ctx, t, "vault", []string{"vault", "kv", "put", "-namespace=test", "testSecret/creds", "password=" + testCredentials.password, "username=" + testCredentials.username})
-	if exitStatus != 0 {
-		t.Fatalf("failed to add test secret to namespace (exit code %d)", exitStatus)
+	// The new namespace mount may not serve writes yet. Exit 2 indicates a remote error.
+	err = retry.New(retry.Context(t.Context()), retry.Attempts(5), retry.Delay(250*time.Millisecond)).Do(func() error {
+		code, result := stack.Exec(ctx, t, "vault", []string{"vault", "kv", "put", "-namespace=test", "testSecret/creds", "password=" + testCredentials.password, "username=" + testCredentials.username})
+		if code == 0 {
+			return nil
+		}
+
+		var diagnostic bytes.Buffer
+		if _, copyErr := stdcopy.StdCopy(io.Discard, &diagnostic, result); copyErr != nil {
+			return retry.Unrecoverable(copyErr)
+		}
+
+		writeErr := fmt.Errorf("vault kv put exited %d: %s", code, diagnostic.String())
+		if code != 2 {
+			return retry.Unrecoverable(writeErr)
+		}
+
+		return writeErr
+	})
+	if err != nil {
+		t.Fatalf("failed to add test secret to namespace: %v", err)
 	}
 
 	multiIssuer = setupMultiIssuerPKIMount(ctx, t, stack)

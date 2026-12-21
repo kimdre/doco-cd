@@ -647,6 +647,8 @@ In that case, set `depends_on` in the nested `.doco-cd.yml` files instead.
 `retry` controls automatic retries after a failure in the deploy, post-deploy, or cleanup stage for both Compose projects and Swarm stacks.
 Omitting `retry` preserves unlimited automatic retries without an additional delay.
 
+Within a deployment, Compose image pulls get up to four attempts if containerd loses a lease, layer, or snapshot, or if the registry returns `502 Bad Gateway` during image resolution. These attempts do not count as separate deployment retries.
+
 When Compose fails doco-cd's post-start health or readiness checks for long-running services,
 the next retry uses normal convergence instead of forcing container recreation.
 Up-to-date containers stay in place, missing containers are created, stopped services are started,
