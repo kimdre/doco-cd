@@ -235,7 +235,7 @@ Use the following service labels to configure scheduled jobs:
 ### Assigning jobs to instances
 
 Set [`SCHEDULER_INSTANCE_ID`](../App-Settings.md) to a unique value on each instance that shares a Docker daemon.
-For example, set `SCHEDULER_INSTANCE_ID=production` on one instance and add these labels to the job in your Compose file.
+For example, set `#!ini SCHEDULER_INSTANCE_ID=production` on one instance and add these labels to the job in your Compose file.
 Use service `labels`, not `deploy.labels`, even in Swarm mode.
 
 ```yaml
@@ -245,7 +245,7 @@ labels:
   cd.doco.job.instance: production
 ```
 
-The scheduler compares IDs after trimming surrounding whitespace. Matching is case-sensitive.
+The scheduler compares matching IDs case-sensitive.
 An instance without an ID handles only jobs with a missing or empty ID. An instance with an ID ignores those jobs.
 The same rules apply to listing and manually triggering jobs through REST and MCP.
 
