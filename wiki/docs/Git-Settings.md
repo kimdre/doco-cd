@@ -49,6 +49,7 @@ A Git clone or fetch can fail because of a short network problem, for example a 
 Doco-CD retries such operations up to `GIT_RETRY_ATTEMPTS` times in total, so a short outage does not fail the deployment or the poll run.
 Retries stop when `GIT_SYNC_TIMEOUT` expires or the job is canceled, whichever happens first.
 The timeout starts after doco-cd acquires the mirror lock. Increase it if a large initial clone needs more time.
+Canceling a job also stops the local checkout export between files. `GIT_SYNC_TIMEOUT` does not limit the local export.
 The underlying Git client may not interrupt an SSH connection during the initial handshake.
 
 Doco-CD retries these errors:

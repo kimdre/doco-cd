@@ -2,6 +2,7 @@ package git_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -74,6 +75,31 @@ func commitLocalTestSymlink(t *testing.T, repo *gogit.Repository, repoPath, relP
 		Author: &object.Signature{Name: "local-fs-test", Email: "local-fs-test@example.com", When: time.Now()},
 	}); err != nil {
 		t.Fatalf("failed to commit %q: %v", msg, err)
+	}
+}
+
+func TestExportTree_Canceled(t *testing.T) {
+	t.Parallel()
+
+	src := t.TempDir()
+	repo := initLocalTestRepo(t, src)
+	commitLocalTestFile(t, repo, src, "config.yaml", "key: value\n", "add config")
+
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := git.ExportTree(ctx, dir, repo, head.Hash(), git.ExportOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "config.yaml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no exported file, got %v", err)
 	}
 }
 

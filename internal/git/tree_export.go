@@ -74,6 +74,10 @@ type ExportOptions struct {
 // ExportTree never fetches to make the top-level commit reachable, only -
 // optionally - to make a submodule's pinned commit reachable in its own mirror.
 func ExportTree(jobCtx context.Context, dir string, repo *git.Repository, commit plumbing.Hash, opts ExportOptions) error {
+	if err := jobCtx.Err(); err != nil {
+		return err
+	}
+
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
@@ -117,7 +121,7 @@ func ExportTree(jobCtx context.Context, dir string, repo *git.Repository, commit
 		return err
 	}
 
-	return verifyNoEscapingSymlinks(absDir)
+	return verifyNoEscapingSymlinks(jobCtx, absDir)
 }
 
 // verifyNoEscapingSymlinks rejects any exported symlink whose fully resolved
@@ -127,7 +131,7 @@ func ExportTree(jobCtx context.Context, dir string, repo *git.Repository, commit
 // while the resulting link graph escapes. This pass runs once the whole tree
 // is materialized, so resolution observes the final graph regardless of the
 // order entries were exported in.
-func verifyNoEscapingSymlinks(root string) error {
+func verifyNoEscapingSymlinks(ctx context.Context, root string) error {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return fmt.Errorf("resolve export directory: %w", err)
@@ -136,6 +140,10 @@ func verifyNoEscapingSymlinks(root string) error {
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		if d.Type()&fs.ModeSymlink == 0 {
@@ -240,6 +248,10 @@ type exportCtx struct {
 // absRoot is relPath (slash-separated, "" for the root).
 func exportTree(jobCtx context.Context, ctx exportCtx, tree *object.Tree, relPath string) error {
 	for _, entry := range tree.Entries {
+		if err := jobCtx.Err(); err != nil {
+			return err
+		}
+
 		if err := validateEntryName(entry.Name); err != nil {
 			return fmt.Errorf("tree entry %q: %w", path.Join(relPath, entry.Name), err)
 		}
