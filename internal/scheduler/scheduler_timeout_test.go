@@ -11,8 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/kimdre/doco-cd/internal/docker"
@@ -285,8 +288,47 @@ func TestRequiresJobCompletion(t *testing.T) {
 
 // recoveryTimeoutFake counts the Docker calls of a recovered one-off container.
 type recoveryTimeoutFake struct {
-	waits atomic.Int32
-	stops atomic.Int32
+	client.APIClient
+	artifact container.InspectResponse
+	waits    atomic.Int32
+	stops    atomic.Int32
+}
+
+func (*recoveryTimeoutFake) ContainerList(ctx context.Context, _ client.ContainerListOptions) (client.ContainerListResult, error) {
+	if err := ctx.Err(); err != nil {
+		return client.ContainerListResult{}, err
+	}
+
+	return client.ContainerListResult{Items: []container.Summary{{ID: "artifact"}}}, nil
+}
+
+func (f *recoveryTimeoutFake) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	return client.ContainerInspectResult{Container: f.artifact}, nil
+}
+
+func (f *recoveryTimeoutFake) ContainerWait(ctx context.Context, _ string, _ client.ContainerWaitOptions) client.ContainerWaitResult {
+	f.waits.Add(1)
+
+	errs := make(chan error, 1)
+
+	go func() {
+		<-ctx.Done()
+
+		errs <- ctx.Err()
+	}()
+
+	return client.ContainerWaitResult{Error: errs}
+}
+
+func (f *recoveryTimeoutFake) ContainerStop(context.Context, string, client.ContainerStopOptions) (client.ContainerStopResult, error) {
+	f.stops.Add(1)
+	f.artifact.State.Running = false
+
+	return client.ContainerStopResult{}, nil
+}
+
+func (*recoveryTimeoutFake) ContainerRemove(context.Context, string, client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
+	return client.ContainerRemoveResult{}, nil
 }
 
 // newRecoveryTimeoutWorker returns a worker with a recovered one-off container.
@@ -296,56 +338,21 @@ type recoveryTimeoutFake struct {
 func newRecoveryTimeoutWorker(t *testing.T, labelStartedAt, stateStartedAt time.Time, timeout string, running bool, exitCode int) (*scheduler, *recordingRunReporter, *recoveryTimeoutFake) {
 	t.Helper()
 
-	fake := &recoveryTimeoutFake{}
-	stopped := make(chan struct{})
-
-	worker, reporter := newRunTestWorker(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/containers/json"):
-			_, _ = w.Write([]byte(`[{"Id":"artifact"}]`))
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/artifact/json"):
-			state := map[string]any{"Status": "exited", "Running": false, "ExitCode": exitCode, "StartedAt": stateStartedAt.Format(time.RFC3339Nano)}
-			if running && fake.stops.Load() == 0 {
-				state = map[string]any{"Status": "running", "Running": true, "StartedAt": stateStartedAt.Format(time.RFC3339Nano)}
-			}
-
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"Id": "artifact",
-				"Config": map[string]any{"StopTimeout": 1, "Labels": map[string]string{
-					docker.DocoCDJobLabels.JobStartedAt: labelStartedAt.Format(time.RFC3339Nano),
-					docker.DocoCDJobLabels.JobTimeout:   timeout,
-				}},
-				"State": state,
-			}); err != nil {
-				t.Error(err)
-			}
-		case strings.HasSuffix(r.URL.Path, "/containers/artifact/wait"):
-			fake.waits.Add(1)
-
-			// The daemon sends the headers at once.
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-
-			select {
-			case <-stopped:
-				_, _ = w.Write([]byte(`{"StatusCode":143}`))
-			case <-r.Context().Done():
-			}
-		case strings.HasSuffix(r.URL.Path, "/containers/artifact/stop"):
-			if fake.stops.Add(1) == 1 {
-				close(stopped)
-			}
-
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/containers/artifact"):
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
+	// Network I/O would prevent synctest from advancing the clock.
+	fake := &recoveryTimeoutFake{artifact: container.InspectResponse{
+		ID: "artifact",
+		Config: &container.Config{Labels: map[string]string{
+			docker.DocoCDJobLabels.JobStartedAt: labelStartedAt.Format(time.RFC3339Nano),
+			docker.DocoCDJobLabels.JobTimeout:   timeout,
+		}},
+		State: &container.State{Running: running, ExitCode: exitCode, StartedAt: stateStartedAt.Format(time.RFC3339Nano)},
+	}}
+	reporter := &recordingRunReporter{}
+	worker := newSchedulerForMode(docker.ContextClient{
+		Name: "remote",
+		Cli:  runTestCLI{api: fake},
+	}, scheduledJobModeContainer, nil, nil, nil, nil, nil, nil, docker.ScheduledComposeOptions{})
+	worker.runReporter = reporter
 	worker.executions = newExecutionStore(t.TempDir())
 
 	return worker, reporter, fake
@@ -356,6 +363,8 @@ func recoverTimeoutRecord(t *testing.T, worker *scheduler) *executionRecord {
 	t.Helper()
 
 	job := testRunJob()
+	// The process-wide stack lock must not cross synctest bubbles.
+	job.labels = nil
 
 	record := worker.newExecutionRecord("timeout-run", job, docker.JobScheduleConfig{ExecutionMode: docker.JobExecutionModeOneOff})
 	if err := worker.executions.create(&record); err != nil {
@@ -407,6 +416,10 @@ func TestRecoveryStopsJobPastTimeout(t *testing.T) {
 func TestRecoveryEnforcesRemainingTimeout(t *testing.T) {
 	t.Parallel()
 
+	synctest.Test(t, testRecoveryEnforcesRemainingTimeout)
+}
+
+func testRecoveryEnforcesRemainingTimeout(t *testing.T) {
 	// The label time is far in the past. The timeout must count from the container start.
 	labelStartedAt := time.Now().Add(-time.Hour).UTC()
 	stateStartedAt := time.Now().Add(-4 * time.Second).UTC()
@@ -425,8 +438,8 @@ func TestRecoveryEnforcesRemainingTimeout(t *testing.T) {
 	}
 
 	// Recovery waits only for the remaining second, not for the full timeout.
-	if elapsed < 500*time.Millisecond || elapsed >= 4*time.Second {
-		t.Fatalf("recovery waited %s, want about 1s", elapsed)
+	if elapsed != time.Second {
+		t.Fatalf("recovery waited %s, want 1s", elapsed)
 	}
 
 	if len(reporter.starts) != 1 || !reporter.starts[0].StartedAt.Equal(labelStartedAt) {
