@@ -34,6 +34,15 @@ services:
       - data:/data
     cap_drop:
       - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Optional: If the host and container data paths differ, doco-cd needs
+    # write access to the host path's parent inside the container to create
+    # a symlink at startup. Some features need additional writable paths.
+    # read_only: true
+    # tmpfs:
+    #   - /tmp
+    #   - /root/.docker/buildx
     healthcheck: # runs the image's built-in /healthcheck command
       start_period: 15s
       interval: 30s
