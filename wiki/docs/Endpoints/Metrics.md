@@ -10,7 +10,10 @@ tags:
 The application exposes Prometheus metrics at the `/metrics` endpoint. This endpoint provides various metrics about the application's performance and health, which can be scraped by a Prometheus server for monitoring purposes.
 When both `HTTP_TLS_CERT_FILE` and `HTTP_TLS_KEY_FILE` are set, the metrics endpoint is served over HTTPS as well.
 
-By default, this endpoint is available on Port `9120`, but can be configured using the `METRICS_PORT` environment variable, see [App Settings](../App-Settings.md#api-and-webhook-settings).
+By default, the metrics server listens on all interfaces on port `9120`. Set `METRICS_PORT` to change the port.
+Set `METRICS_BIND_ADDRESS` to an IPv4 or IPv6 address such as `127.0.0.1` or `::1` to restrict the listener.
+In Docker, a loopback address limits access to the container's network namespace. Prometheus in a separate network namespace cannot scrape it.
+See [App Settings](../App-Settings.md#api-and-webhook-settings).
 
 ## Available Metrics
 
