@@ -32,6 +32,7 @@ func TestRetryComposeUp(t *testing.T) {
 		{name: "recovers after lost lease", results: []error{errLease, errLease, nil}, wantCalls: 3},
 		{name: "recovers after wrapped lost lease", results: []error{fmt.Errorf("pull images: %w", errLease), nil}, wantCalls: 2},
 		{name: "recovers after failed commit", results: []error{errCommit, nil}, wantCalls: 2},
+		{name: "recovers after lost lease then missing layer", results: []error{errLease, errors.New("NotFound: content digest sha256:abc: not found"), nil}, wantCalls: 3},
 		{name: "recovers after layer extraction loses file", results: []error{errExtract, nil}, wantCalls: 2},
 		{name: "recovers after wrapped layer extraction", results: []error{fmt.Errorf("pull images: %w", errExtract), nil}, wantCalls: 2},
 		{name: "recovers after missing image", results: []error{errMissing, nil}, wantCalls: 2},
