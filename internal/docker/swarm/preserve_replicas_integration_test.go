@@ -3,9 +3,11 @@ package swarm
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/avast/retry-go/v5"
 	"github.com/docker/cli/cli/compose/convert"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
@@ -59,7 +61,21 @@ func TestDeployServicesPreserveReplicasIntegration(t *testing.T) {
 			}},
 		}
 
-		if _, err := deployServices(ctx, dockerCli, map[string]swarmTypes.ServiceSpec{"web": spec}, namespace, opts); err != nil {
+		// Swarm can advance the service version while the previous rollout is
+		// still running. Re-list the service only on a version conflict.
+		err := retry.New(
+			retry.Context(ctx),
+			retry.Attempts(5),
+			retry.Delay(250*time.Millisecond),
+			retry.DelayType(retry.BackOffDelay),
+			retry.RetryIf(func(err error) bool {
+				return strings.Contains(err.Error(), "update out of sequence")
+			}),
+		).Do(func() error {
+			_, err := deployServices(ctx, dockerCli, map[string]swarmTypes.ServiceSpec{"web": spec}, namespace, opts)
+			return err
+		})
+		if err != nil {
 			t.Fatalf("deploy service %s: %v", serviceName, err)
 		}
 	}
