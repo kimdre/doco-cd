@@ -116,7 +116,7 @@ func setupScopedGitHTTP(t *testing.T) *gitHTTPRecorder {
 func cloneMirrorFrom(t *testing.T, url string, private bool, path string) error {
 	t.Helper()
 
-	_, err := git.CloneOrUpdateBareMirror(nil, url, git.MainBranch, path, private, "", "", false, transport.ProxyOptions{}, 0)
+	_, err := git.CloneOrUpdateBareMirror(t.Context(), nil, url, git.MainBranch, path, private, "", "", false, transport.ProxyOptions{}, 0)
 
 	return err
 }
@@ -268,14 +268,14 @@ func testSubmoduleCredentialScope(t *testing.T, allowAnyHost bool) {
 		t.Fatalf("advance parent main: %v", err)
 	}
 
-	mirror, err := git.CloneOrUpdateBareMirror(nil, rec.url("127.0.0.1", "parent.git"), git.MainBranch,
+	mirror, err := git.CloneOrUpdateBareMirror(t.Context(), nil, rec.url("127.0.0.1", "parent.git"), git.MainBranch,
 		filepath.Join(t.TempDir(), "mirror"), false, "", "", false, transport.ProxyOptions{}, 0)
 	if err != nil {
 		t.Fatalf("clone parent from scoped host: %v", err)
 	}
 
 	exportPath := filepath.Join(t.TempDir(), "export")
-	if err := git.ExportTree(exportPath, mirror, parentCommit, git.ExportOptions{
+	if err := git.ExportTree(t.Context(), exportPath, mirror, parentCommit, git.ExportOptions{
 		SubmoduleCacheDir: filepath.Join(t.TempDir(), "submodules"),
 	}); err != nil {
 		t.Fatalf("export submodule: %v", err)

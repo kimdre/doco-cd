@@ -33,7 +33,7 @@ func TestCloneOrUpdateBareMirror_RefNamespaceRefusesUnsafeRepair(t *testing.T) {
 	}
 
 	mirrorPath := filepath.Join(t.TempDir(), "mirror")
-	if _, err := git.CloneOrUpdateBareMirror(nil, "file://"+srcPath, oldRef.String(), mirrorPath,
+	if _, err := git.CloneOrUpdateBareMirror(t.Context(), nil, "file://"+srcPath, oldRef.String(), mirrorPath,
 		false, "", "", false, transport.ProxyOptions{}, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestCloneOrUpdateBareMirror_RefNamespaceRefusesUnsafeRepair(t *testing.T) {
 
 	log := slog.New(slog.NewTextHandler(&output, nil))
 
-	repo, err := git.CloneOrUpdateBareMirror(log, "file://"+srcPath, "release", mirrorPath,
+	repo, err := git.CloneOrUpdateBareMirror(t.Context(), log, "file://"+srcPath, "release", mirrorPath,
 		false, "", "", false, transport.ProxyOptions{}, 0)
 	if err == nil || repo != nil || !errors.Is(err, git.ErrFetchFailed) {
 		t.Fatalf("unsafe namespace recovery = %v, %v", repo, err)

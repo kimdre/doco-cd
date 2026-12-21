@@ -500,7 +500,7 @@ func TestCloneOrUpdateBareMirror_CompactsPacksWhileReadersRun(t *testing.T) {
 	update := func() *gogit.Repository {
 		t.Helper()
 
-		repo, err := CloneOrUpdateBareMirror(discardLog, cloneURL, MainBranch, mirrorPath,
+		repo, err := CloneOrUpdateBareMirror(t.Context(), discardLog, cloneURL, MainBranch, mirrorPath,
 			false, "", "", false, transport.ProxyOptions{}, 0)
 		if err != nil {
 			t.Fatalf("CloneOrUpdateBareMirror() error = %v", err)

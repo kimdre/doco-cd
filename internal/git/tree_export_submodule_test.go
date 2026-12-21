@@ -116,7 +116,7 @@ func TestExportTree_SubmoduleBelowRepositoryRoot(t *testing.T) {
 	})
 
 	exportDir := filepath.Join(tmp, "export")
-	if err := git.ExportTree(exportDir, parentRepo, commitHash, git.ExportOptions{
+	if err := git.ExportTree(t.Context(), exportDir, parentRepo, commitHash, git.ExportOptions{
 		SubmoduleCacheDir: filepath.Join(tmp, "submodules"),
 	}); err != nil {
 		t.Fatalf("ExportTree() error = %v", err)
@@ -194,7 +194,7 @@ func TestExportTree_SubmoduleReferencingItself(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		done <- git.ExportTree(exportDir, parentRepo, commitHash, git.ExportOptions{
+		done <- git.ExportTree(t.Context(), exportDir, parentRepo, commitHash, git.ExportOptions{
 			SubmoduleCacheDir: filepath.Join(tmp, "submodules"),
 		})
 	}()
@@ -269,7 +269,7 @@ func TestExportTree_ReusesCachedSubmoduleCommit(t *testing.T) {
 		t.Helper()
 
 		exportDir := filepath.Join(tmp, name)
-		if err := git.ExportTree(exportDir, parentRepo, commit, opts); err != nil {
+		if err := git.ExportTree(t.Context(), exportDir, parentRepo, commit, opts); err != nil {
 			t.Fatalf("ExportTree(%s) error = %v", name, err)
 		}
 
@@ -359,7 +359,7 @@ func TestExportTree_ReportsSubmoduleMirrorPacks(t *testing.T) {
 		reports = nil
 		mu.Unlock()
 
-		if err := git.ExportTree(filepath.Join(tmp, name), parentRepo, parentCommit, opts); err != nil {
+		if err := git.ExportTree(t.Context(), filepath.Join(tmp, name), parentRepo, parentCommit, opts); err != nil {
 			t.Fatalf("ExportTree(%s) error = %v", name, err)
 		}
 

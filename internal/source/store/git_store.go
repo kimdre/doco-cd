@@ -95,7 +95,7 @@ func (s *GitStore) Resolve(ctx context.Context, ref string) (Revision, error) {
 	// full clone/fetch operation; acquiring it again here would deadlock
 	// against ourselves. It never populates submodules either: Publish
 	// materializes them itself, from tree objects, via git.ExportTree.
-	if _, err := git.CloneOrUpdateBareMirror(s.opts.Log,
+	if _, err := git.CloneOrUpdateBareMirror(ctx, s.opts.Log,
 		s.opts.CloneURL, ref, s.mirrorDir,
 		s.opts.Private, s.opts.SSHPrivateKey, s.opts.SSHPrivateKeyPassphrase,
 		s.opts.SkipTLSVerify, s.opts.ProxyOptions, s.opts.Depth); err != nil {
@@ -174,7 +174,7 @@ func (s *GitStore) Publish(ctx context.Context, revision Revision) (Artifact, er
 	var record decryptRecord
 
 	artifact, published, err := publishDir(s.opts.BaseDir, revision, func(dir string) (err error) {
-		if err = git.ExportTree(dir, repo, hash, exportOpts); err != nil {
+		if err = git.ExportTree(ctx, dir, repo, hash, exportOpts); err != nil {
 			return err
 		}
 

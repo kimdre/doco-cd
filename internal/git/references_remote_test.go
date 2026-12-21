@@ -49,7 +49,7 @@ func TestGetReferenceSet(t *testing.T) {
 
 	c.ConfigureGitAuth()
 
-	repo, err := git.CloneOrUpdateBareMirror(nil, cloneUrl, git.MainBranch, t.TempDir(), false,
+	repo, err := git.CloneOrUpdateBareMirror(t.Context(), nil, cloneUrl, git.MainBranch, t.TempDir(), false,
 		c.SSHPrivateKey, c.SSHPrivateKeyPassphrase, false, c.HttpProxy, 0)
 	if err != nil {
 		t.Fatalf("Failed to clone repository: %v", err)

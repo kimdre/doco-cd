@@ -7,6 +7,7 @@ tags:
 
 This page describes the settings that can be used to configure the doco-cd application.
 The settings can be set via environment variables, a `.env` file, or Docker secrets.
+For Git clone and fetch timeouts (`GIT_SYNC_TIMEOUT`) and retries, see [Git settings](Git-Settings.md#general).
 
 ??? example "Example `docker-compose.yml`"
 

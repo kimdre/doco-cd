@@ -23,7 +23,7 @@ func TestGetLatestCommit(t *testing.T) {
 
 	url := cloneUrl
 
-	repo, err := git.CloneOrUpdateBareMirror(nil, url, git.MainBranch, t.TempDir(), false,
+	repo, err := git.CloneOrUpdateBareMirror(t.Context(), nil, url, git.MainBranch, t.TempDir(), false,
 		c.SSHPrivateKey, c.SSHPrivateKeyPassphrase, false, c.HttpProxy, 0)
 	if err != nil {
 		t.Fatalf("Failed to clone repository: %v", err)

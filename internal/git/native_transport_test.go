@@ -33,7 +33,7 @@ func TestNativeGitBareMirrorCloneAndFetch(t *testing.T) {
 
 	updated := commitLocalTestFile(t, source, sourcePath, "README.md", "updated over native Git\n", "update README")
 
-	mirror, err = git.CloneOrUpdateBareMirror(nil, sourceURL, git.MainBranch, mirrorPath,
+	mirror, err = git.CloneOrUpdateBareMirror(t.Context(), nil, sourceURL, git.MainBranch, mirrorPath,
 		false, "", "", false, transport.ProxyOptions{}, 0)
 	if err != nil {
 		t.Fatalf("fetch native Git mirror: %v", err)
@@ -145,7 +145,7 @@ func TestNativeGitExportBranchTagAndPinnedCommit(t *testing.T) {
 			assertNativeMirrorCommit(t, mirror, tc.ref, tc.hash)
 
 			exportPath := filepath.Join(t.TempDir(), "export")
-			if err := git.ExportTree(exportPath, mirror, tc.hash, git.ExportOptions{}); err != nil {
+			if err := git.ExportTree(t.Context(), exportPath, mirror, tc.hash, git.ExportOptions{}); err != nil {
 				t.Fatalf("export native Git tree: %v", err)
 			}
 
@@ -181,7 +181,7 @@ func TestNativeGitPrivateSourceRejectsHTTPToken(t *testing.T) {
 	sourceURL := "git://127.0.0.1:1/repo.git"
 	mirrorPath := filepath.Join(t.TempDir(), "mirror")
 
-	_, err := git.CloneOrUpdateBareMirror(nil, sourceURL, git.MainBranch, mirrorPath,
+	_, err := git.CloneOrUpdateBareMirror(t.Context(), nil, sourceURL, git.MainBranch, mirrorPath,
 		true, "", "", false, transport.ProxyOptions{}, 0)
 	if !errors.Is(err, git.ErrMissingAuthToken) {
 		t.Fatalf("private native Git source error = %v, want %v", err, git.ErrMissingAuthToken)
@@ -273,7 +273,7 @@ func TestNativeGitRelativeSubmodulePinnedCommit(t *testing.T) {
 	}
 
 	exportPath := filepath.Join(t.TempDir(), "export")
-	if err := git.ExportTree(exportPath, mirror, parentCommit, git.ExportOptions{
+	if err := git.ExportTree(t.Context(), exportPath, mirror, parentCommit, git.ExportOptions{
 		SubmoduleCacheDir: filepath.Join(t.TempDir(), "submodules"),
 	}); err != nil {
 		t.Fatalf("export native relative submodule: %v", err)
@@ -301,7 +301,7 @@ func cloneNativeTestMirror(t *testing.T, sourceURL, ref string, depth int) (*gog
 
 	path := filepath.Join(t.TempDir(), "mirror")
 
-	repo, err := git.CloneOrUpdateBareMirror(nil, sourceURL, ref, path,
+	repo, err := git.CloneOrUpdateBareMirror(t.Context(), nil, sourceURL, ref, path,
 		false, "", "", false, transport.ProxyOptions{}, depth)
 	if err != nil {
 		t.Fatalf("clone native Git mirror at %s: %v", ref, err)

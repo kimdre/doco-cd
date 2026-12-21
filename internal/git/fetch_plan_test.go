@@ -126,7 +126,7 @@ func TestFetchReferenceRepository_ResolvesShortTag(t *testing.T) {
 		t.Fatalf("open clone: %v", err)
 	}
 
-	if err := FetchRepositoryReference(cloneRepo, originPath, "v1.0.0", false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepositoryReference(t.Context(), cloneRepo, originPath, "v1.0.0", false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatalf("fetch short tag: %v", err)
 	}
 
@@ -144,7 +144,7 @@ func TestFetchReferenceRepository_ResolvesShortTag(t *testing.T) {
 		t.Fatalf("move tag: %v", err)
 	}
 
-	if err := FetchRepositoryReference(cloneRepo, originPath, "v1.0.0", false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepositoryReference(t.Context(), cloneRepo, originPath, "v1.0.0", false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatalf("refresh short tag: %v", err)
 	}
 
@@ -183,7 +183,7 @@ func TestFetchRepositoryReferencePrunesStaleRequestedBranch(t *testing.T) {
 		t.Fatalf("open clone: %v", err)
 	}
 
-	if err := FetchRepository(cloneRepo, originPath, false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepository(t.Context(), cloneRepo, originPath, false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatalf("fetch initial references: %v", err)
 	}
 
@@ -202,7 +202,7 @@ func TestFetchRepositoryReferencePrunesStaleRequestedBranch(t *testing.T) {
 		t.Fatalf("delete unrelated tag: %v", err)
 	}
 
-	if err := FetchRepositoryReference(cloneRepo, originPath, staleBranch.Short(), false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepositoryReference(t.Context(), cloneRepo, originPath, staleBranch.Short(), false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatalf("focused fetch: %v", err)
 	}
 
@@ -306,7 +306,7 @@ func TestFetchRepositoryReferenceNamespaceCollision(t *testing.T) {
 				}
 			}
 
-			if err := FetchRepository(repo, originPath, false, transport.ProxyOptions{}, nil, 0); err != nil {
+			if err := FetchRepository(t.Context(), repo, originPath, false, transport.ProxyOptions{}, nil, 0); err != nil {
 				t.Fatal(err)
 			}
 
@@ -350,9 +350,9 @@ func TestFetchRepositoryReferenceNamespaceCollision(t *testing.T) {
 			}
 
 			if tt.broad {
-				err = FetchRepository(repo, originPath, false, transport.ProxyOptions{}, nil, 0)
+				err = FetchRepository(t.Context(), repo, originPath, false, transport.ProxyOptions{}, nil, 0)
 			} else {
-				err = FetchRepositoryReference(repo, originPath, ref, false, transport.ProxyOptions{}, nil, 0)
+				err = FetchRepositoryReference(t.Context(), repo, originPath, ref, false, transport.ProxyOptions{}, nil, 0)
 			}
 
 			if err != nil {
@@ -420,7 +420,7 @@ func TestFetchRepositoryReferenceNamespaceCollisionUsesURLOverride(t *testing.T)
 		t.Fatal(err)
 	}
 
-	if err := FetchRepository(repo, oldPath, false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepository(t.Context(), repo, oldPath, false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -439,7 +439,7 @@ func TestFetchRepositoryReferenceNamespaceCollisionUsesURLOverride(t *testing.T)
 		t.Fatal(err)
 	}
 
-	if err := FetchRepositoryReference(repo, newPath, "release", false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepositoryReference(t.Context(), repo, newPath, "release", false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 

@@ -46,7 +46,7 @@ func TestSSHHostKeyMismatchFailsClosed(t *testing.T) {
 		{
 			name: "clone",
 			operation: func(t *testing.T, url string, _ transport.AuthMethod) error {
-				_, err := git.CloneOrUpdateBareMirror(
+				_, err := git.CloneOrUpdateBareMirror(t.Context(),
 					nil,
 					url,
 					git.MainBranch,
@@ -76,7 +76,7 @@ func TestSSHHostKeyMismatchFailsClosed(t *testing.T) {
 					t.Fatalf("CreateRemote() error = %v", err)
 				}
 
-				return git.FetchRepository(repo, url, false, transport.ProxyOptions{}, auth, 0)
+				return git.FetchRepository(t.Context(), repo, url, false, transport.ProxyOptions{}, auth, 0)
 			},
 		},
 	}

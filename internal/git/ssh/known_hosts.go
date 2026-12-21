@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -83,15 +84,21 @@ func (e sshEndpoint) dialAddress() string {
 
 // fetchHostPublicKey connects to the SSH server and returns its public key.
 
-func fetchHostPublicKey(endpoint sshEndpoint) (ssh.PublicKey, error) {
+func fetchHostPublicKey(ctx context.Context, endpoint sshEndpoint) (ssh.PublicKey, error) {
 	addr := endpoint.dialAddress()
 
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to %s: %w", addr, err)
 	}
 
 	defer func() { _ = conn.Close() }()
+
+	// NewClientConn does not observe the dial context during the handshake.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	hostKeyCallback, err := knownhosts.New(KnownHostsFilePath)
 	if err != nil {
@@ -108,6 +115,11 @@ func fetchHostPublicKey(endpoint sshEndpoint) (ssh.PublicKey, error) {
 		},
 		Timeout: 5 * time.Second,
 	})
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	if err != nil && serverKey == nil {
 		return nil, fmt.Errorf("failed to get host key: %w", err)
 	}
@@ -287,7 +299,7 @@ func IsHostKeyMismatchError(err error) bool {
 }
 
 // addHostToKnownHosts retrieves the host key and adds it to known_hosts.
-func addHostToKnownHosts(endpoint sshEndpoint) error {
+func addHostToKnownHosts(ctx context.Context, endpoint sshEndpoint) error {
 	// Skip probing if we already have an entry for this endpoint.
 	content, err := os.ReadFile(KnownHostsFilePath) // #nosec G304
 	if err != nil {
@@ -298,7 +310,7 @@ func addHostToKnownHosts(endpoint sshEndpoint) error {
 		return nil
 	}
 
-	serverKey, err := fetchHostPublicKeyFn(endpoint)
+	serverKey, err := fetchHostPublicKeyFn(ctx, endpoint)
 	if err != nil {
 		return err
 	}
@@ -318,7 +330,7 @@ func addHostToKnownHosts(endpoint sshEndpoint) error {
 }
 
 // RefreshKnownHost replaces the known_hosts entry for the given SSH URL and fetches the current server key.
-func RefreshKnownHost(url string) error {
+func RefreshKnownHost(ctx context.Context, url string) error {
 	knownHostsMu.Lock()
 	defer knownHostsMu.Unlock()
 
@@ -347,7 +359,7 @@ func RefreshKnownHost(url string) error {
 		}
 	}
 
-	if err = addHostToKnownHosts(endpoint); err != nil {
+	if err = addHostToKnownHosts(ctx, endpoint); err != nil {
 		return fmt.Errorf("failed to refresh host in known_hosts: %w", err)
 	}
 
@@ -400,7 +412,7 @@ func extractHostAndPortFromSSHUrl(sshUrl string) (sshEndpoint, error) {
 }
 
 // AddToKnownHosts adds the host from the SSH URL to the known_hosts file.
-func AddToKnownHosts(url string) error {
+func AddToKnownHosts(ctx context.Context, url string) error {
 	knownHostsMu.Lock()
 	defer knownHostsMu.Unlock()
 
@@ -418,5 +430,5 @@ func AddToKnownHosts(url string) error {
 		return fmt.Errorf("failed to extract host from SSH URL: %w", err)
 	}
 
-	return addHostToKnownHosts(endpoint)
+	return addHostToKnownHosts(ctx, endpoint)
 }

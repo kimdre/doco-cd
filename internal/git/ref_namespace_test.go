@@ -475,9 +475,9 @@ func TestRefNamespacePublicBareFetchPathLock(t *testing.T) {
 
 			go func() {
 				if focused {
-					done <- FetchRepositoryReference(repo, originPath, "release", false, transport.ProxyOptions{}, nil, 0)
+					done <- FetchRepositoryReference(t.Context(), repo, originPath, "release", false, transport.ProxyOptions{}, nil, 0)
 				} else {
-					done <- FetchRepository(repo, originPath, false, transport.ProxyOptions{}, nil, 0)
+					done <- FetchRepository(t.Context(), repo, originPath, false, transport.ProxyOptions{}, nil, 0)
 				}
 			}()
 
