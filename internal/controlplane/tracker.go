@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kimdre/doco-cd/internal/common/types/clone"
 	"github.com/kimdre/doco-cd/internal/docker"
 )
 
@@ -89,8 +90,9 @@ type deploymentRun = Run
 
 // RunTarget identifies a stack deployment observed during a run.
 type RunTarget struct {
-	Stack   string `json:"stack,omitempty"`
-	Context string `json:"context"`
+	Stack                string                       `json:"stack,omitempty"`
+	Context              string                       `json:"context"`
+	ContainerDiagnostics []docker.ContainerDiagnostic `json:"container_diagnostics,omitempty"`
 }
 
 type deploymentRunTarget = RunTarget
@@ -357,7 +359,9 @@ func (t *deploymentRunTracker) AddDeployment(jobID, stack, contextName string) {
 	}
 
 	t.update(jobID, func(r *deploymentRun) {
-		if slices.Contains(r.Deployments, target) {
+		if slices.ContainsFunc(r.Deployments, func(existing RunTarget) bool {
+			return existing.Stack == target.Stack && existing.Context == target.Context
+		}) {
 			return
 		}
 
@@ -371,6 +375,31 @@ func (t *deploymentRunTracker) AddDeployment(jobID, stack, contextName string) {
 		})
 		r.UpdatedAt = time.Now().UTC()
 	})
+}
+
+// DeploymentFailureObserver records details before poll and webhook handlers summarize failures.
+func (c *Runs) DeploymentFailureObserver(jobID string) func(string, string, error) {
+	return func(stack, contextName string, err error) {
+		failure, ok := errors.AsType[*docker.ContainerStartError](err)
+		if !ok || c.tracker == nil {
+			return
+		}
+
+		c.tracker.update(jobID, func(run *deploymentRun) {
+			if isTerminalDeploymentRunStatus(run.Status) {
+				return
+			}
+
+			for i, target := range run.Deployments {
+				if target.Stack == strings.TrimSpace(stack) && target.Context == docker.DisplayContextName(contextName) {
+					clone.Deep(&run.Deployments[i].ContainerDiagnostics, &failure.Diagnostics)
+					run.UpdatedAt = time.Now().UTC()
+
+					return
+				}
+			}
+		})
+	}
 }
 
 // Get retrieves a run by its jobID. Returns the run and a boolean indicating if it was found.
@@ -611,7 +640,7 @@ func isTerminalDeploymentRunStatus(status deploymentRunStatus) bool {
 
 // cloneDeploymentRun creates a deep copy of a deployment run, converting timestamps to local time.
 func cloneDeploymentRun(run deploymentRun) deploymentRun {
-	run.Deployments = slices.Clone(run.Deployments)
+	run.Deployments = *clone.New(&run.Deployments)
 	run.CreatedAt = run.CreatedAt.In(time.Local)
 	run.UpdatedAt = run.UpdatedAt.In(time.Local)
 	run.StartedAt = localTimestamp(run.StartedAt)

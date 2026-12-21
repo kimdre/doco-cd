@@ -225,11 +225,12 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 			wg.Go(func() {
 				for cfg := range jobs {
 					metadata := notification.Metadata{
-						Repository:               pollRepositoryName(cfg),
-						Target:                   cfg.CustomTarget,
-						Revision:                 notification.GetRevision(cfg.Reference, ""),
-						JobID:                    jobID,
-						DeploymentTargetObserver: c.DeploymentTargetObserver(jobID),
+						Repository:                pollRepositoryName(cfg),
+						Target:                    cfg.CustomTarget,
+						Revision:                  notification.GetRevision(cfg.Reference, ""),
+						JobID:                     jobID,
+						DeploymentTargetObserver:  c.DeploymentTargetObserver(jobID),
+						DeploymentFailureObserver: c.DeploymentFailureObserver(jobID),
 					}
 					errs <- c.runProtected(jobLog, "poll run", ErrPollRunPanicked, func() error {
 						return c.poll.run(
@@ -374,11 +375,12 @@ func (c *Runs) RunConfiguredPoll(
 		Revision:   notification.GetRevision(pollConfig.Reference, ""),
 	})
 	metadata := notification.Metadata{
-		Repository:               pollRepositoryName(pollConfig),
-		Target:                   pollConfig.CustomTarget,
-		Revision:                 notification.GetRevision(pollConfig.Reference, ""),
-		JobID:                    jobID,
-		DeploymentTargetObserver: c.DeploymentTargetObserver(jobID),
+		Repository:                pollRepositoryName(pollConfig),
+		Target:                    pollConfig.CustomTarget,
+		Revision:                  notification.GetRevision(pollConfig.Reference, ""),
+		JobID:                     jobID,
+		DeploymentTargetObserver:  c.DeploymentTargetObserver(jobID),
+		DeploymentFailureObserver: c.DeploymentFailureObserver(jobID),
 	}
 
 	err := c.Execute(ctx, jobID, RunExecution{

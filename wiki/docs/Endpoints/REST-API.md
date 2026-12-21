@@ -196,6 +196,10 @@ If the application is not healthy, the endpoint returns a `503` status code and 
 The API tracks deployment-related runs (for example webhook-triggered deployments, API- or [signal](../Poll-Settings.md#trigger-a-poll-run-with-a-signal)-triggered poll runs, and automatic, manual, or recovered scheduled-job executions) in memory.
 Use these endpoints to inspect the current status and recent history by `job_id`.
 Each run's `deployments` collection reports the resolved stack and Docker context targets. A single poll or webhook run can contain targets from multiple contexts.
+For failed Compose post-start checks, each affected target can include a `container_diagnostics` array with up to three containers.
+Each entry includes `service`, `container` and `state`. Optional fields are `health`, `exit_code`, `oom_killed`, `restart_count` and `memory_limit_bytes`.
+Missing values are unknown or not applicable. If Docker inspection fails, `inspection_unavailable` is `true` and the available Compose details remain.
+
 Automatic attempts suppressed by a [deployment retry policy](../Deploy-Settings.md#retry-settings) are skipped, not successful.
 The per-target reason distinguishes `delay` from `budget_exhausted` and suppression retains the failed desired release's state.
 Runs whose deployments are all [paused](../Deploy-Settings.md#pause-settings) are also `skipped`, with a pause reason.

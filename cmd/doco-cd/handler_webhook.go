@@ -640,12 +640,13 @@ func (h *orchestrationHandler) WebhookHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	metadata := notification.Metadata{
-		JobID:                    jobID,
-		Repository:               "unknown", // Will be updated later if we can parse the payload
-		Stack:                    "",
-		Target:                   strings.TrimSpace(customTarget),
-		Revision:                 "",
-		DeploymentTargetObserver: h.controlPlaneRuns.DeploymentTargetObserver(jobID),
+		JobID:                     jobID,
+		Repository:                "unknown", // Will be updated later if we can parse the payload
+		Stack:                     "",
+		Target:                    strings.TrimSpace(customTarget),
+		Revision:                  "",
+		DeploymentTargetObserver:  h.controlPlaneRuns.DeploymentTargetObserver(jobID),
+		DeploymentFailureObserver: h.controlPlaneRuns.DeploymentFailureObserver(jobID),
 	}
 	h.controlPlaneRuns.Accept(jobID, controlplane.RunTriggerWebhook, controlplane.RunMetadata{
 		Repository: metadata.Repository,

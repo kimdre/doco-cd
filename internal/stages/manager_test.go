@@ -1,15 +1,20 @@
 package stages
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
+	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/notification"
 )
 
@@ -124,6 +129,55 @@ func TestStageManagerGetStageMetaData(t *testing.T) {
 
 	if _, err := sm.GetStageMetaData(StageName("unknown")); err == nil {
 		t.Fatal("GetStageMetaData(unknown) = nil, want error")
+	}
+}
+
+func TestStageManagerContainerDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	var logs bytes.Buffer
+
+	sm := newTestStageManager(t)
+	sm.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+	sm.DeployConfig.Name = "app"
+	sm.DeployConfig.Context = "remote"
+	sent := make(chan notification.Metadata, 1)
+	sm.Notifier = recordingNotificationSender{metadata: sent}
+	failure := &docker.ContainerStartError{
+		Cause: errors.New("database exited"),
+		Diagnostics: []docker.ContainerDiagnostic{{
+			Service: "database", Container: "app-db-1", State: "exited", ExitCode: new(137),
+			OOMKilled: new(true), RestartCount: new(0), MemoryLimitBytes: 512 << 20,
+		}},
+	}
+	observed := false
+	sm.Metadata.DeploymentFailureObserver = func(stack, contextName string, err error) {
+		observed = stack == "app" && contextName == "remote" && errors.Is(err, failure)
+	}
+
+	err := sm.NotifyFailure(fmt.Errorf("deploy: %w", failure))
+	if !observed || !errors.Is(err, failure.Cause) || !notification.WasNotified(err) {
+		t.Fatalf("failure not tracked or wrapped: %v", err)
+	}
+
+	var record struct {
+		Diagnostics []docker.ContainerDiagnostic `json:"container_diagnostics"`
+	}
+	if err := json.Unmarshal(logs.Bytes(), &record); err != nil || len(record.Diagnostics) != 1 ||
+		record.Diagnostics[0].OOMKilled == nil || !*record.Diagnostics[0].OOMKilled {
+		t.Fatalf("missing structured diagnostics: %s", logs.String())
+	}
+
+	select {
+	case metadata := <-sent:
+		message := metadata.FailureDetails
+		for _, field := range []string{"Container: app-db-1", "Exit code: 137", "insufficient memory", "Restart count: 0", "Memory limit: 512 MiB"} {
+			if !strings.Contains(message, field) {
+				t.Fatalf("missing %q in %q", field, message)
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing failure notification")
 	}
 }
 

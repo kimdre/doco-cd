@@ -85,21 +85,23 @@ type appriseRequest struct {
 }
 
 type Metadata struct {
-	Repository               string
-	Stack                    string
-	Context                  string // Docker context the stack is deployed to (empty = default context)
-	Target                   string // Custom webhook/poll target suffix (e.g., "prod-vm" for .doco-cd.prod-vm.yml)
-	Revision                 string
-	JobID                    string
-	TraceID                  string
-	ReconciliationEvent      string
-	AffectedActorKind        string
-	AffectedActorID          string
-	AffectedActorName        string
-	Commits                  []git.CommitInfo // commits deployed since the last deploy; empty on first deploy/failure/OCI
-	Duration                 time.Duration    // time from job start to the notification; zero when no deploy/destroy ran
-	ChangedServices          []string         // services force-recreated by this deploy, or whose image moved; empty on the first deployment of a stack
-	DeploymentTargetObserver func(stack, context string)
+	Repository                string
+	Stack                     string
+	Context                   string // Docker context the stack is deployed to (empty = default context)
+	Target                    string // Custom webhook/poll target suffix (e.g., "prod-vm" for .doco-cd.prod-vm.yml)
+	Revision                  string
+	JobID                     string
+	TraceID                   string
+	ReconciliationEvent       string
+	AffectedActorKind         string
+	AffectedActorID           string
+	AffectedActorName         string
+	Commits                   []git.CommitInfo // commits deployed since the last deploy; empty on first deploy/failure/OCI
+	Duration                  time.Duration    // time from job start to the notification; zero when no deploy/destroy ran
+	ChangedServices           []string         // services force-recreated by this deploy, or whose image moved; empty on the first deployment of a stack
+	DeploymentTargetObserver  func(stack, context string)
+	DeploymentFailureObserver func(stack, context string, err error)
+	FailureDetails            string // Render after repeat detection so changing restart counts do not trigger alerts.
 }
 
 // Config defines the immutable Apprise settings and failure-repeat behavior of a Notifier.
@@ -550,6 +552,10 @@ func (n *Notifier) render(level Level, title, message string, metadata Metadata,
 	bodyTemplate, titleTemplate := n.bodyTemplate, n.titleTemplate
 	if o.skipTemplates {
 		bodyTemplate, titleTemplate = defaultTemplate, defaultTitleTemplate
+	}
+
+	if level == Failure && metadata.FailureDetails != "" {
+		message += "\n\n" + metadata.FailureDetails
 	}
 
 	data := newTemplateData(level, title, message, metadata)

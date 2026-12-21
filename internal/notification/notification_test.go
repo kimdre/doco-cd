@@ -713,6 +713,20 @@ func TestRenderBodyTemplate(t *testing.T) {
 	})
 }
 
+func TestFailureDetailsInMessage(t *testing.T) {
+	t.Parallel()
+
+	n, err := New(Config{BodyTemplate: "{{.Message}}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, body := n.render(Failure, "Deployment Failed", "unhealthy", Metadata{FailureDetails: "Container: app-db-1"})
+	if body != "unhealthy\n\nContainer: app-db-1" {
+		t.Fatalf("unexpected notification body: %q", body)
+	}
+}
+
 func TestWithoutTemplates(t *testing.T) {
 	t.Parallel()
 

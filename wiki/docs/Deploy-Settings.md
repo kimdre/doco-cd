@@ -652,6 +652,13 @@ the next retry uses normal convergence instead of forcing container recreation.
 Up-to-date containers stay in place, missing containers are created, stopped services are started,
 and readiness is checked again. This avoids restarting healthy services or resetting a slow-starting service on every retry.
 
+If a Compose post-start check fails or times out, doco-cd reports details for up to three affected containers.
+These include the container name, state, health status and exit code when available.
+Docker inspection adds the restart count, whether Docker reported an out-of-memory kill, and the configured memory limit, if any.
+An exit code of `137` alone does not prove an out-of-memory kill. Check `oom_killed` in the `container_diagnostics` log field.
+The [deployment runs API](Endpoints/REST-API.md#deployment-runs) and [MCP](Endpoints/MCP-Server.md#long-running-tools) expose the same details per stack and context.
+The diagnostics do not include container logs or healthcheck output.
+
 Deploy-stage failures involving lifecycle hooks, failed or incomplete one-shot work, dead or paused containers,
 or unclassified errors retain whole-project forced recreation so unfinished work can run again.
 Explicit `force_recreate`, forced drift reconciliation, and independent changes or recovery requirements still apply.

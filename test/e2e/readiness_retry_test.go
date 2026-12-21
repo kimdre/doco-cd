@@ -112,10 +112,21 @@ func TestFailedDeployReadinessRetry(t *testing.T) {
 					continue
 				}
 
+				index := slices.IndexFunc(run.Deployments, func(target controlplane.RunTarget) bool {
+					return target.Stack == stack && target.Context == "default"
+				})
 				if run.JobID != entry.Deploy.JobID || run.Trigger != controlplane.RunTriggerPoll ||
-					run.Status != status || run.FinishedAt == nil ||
-					!slices.Contains(run.Deployments, controlplane.RunTarget{Stack: stack, Context: "default"}) {
+					run.Status != status || run.FinishedAt == nil || index < 0 {
 					t.Fatalf("unexpected completed poll: %+v", run)
+				}
+
+				diagnostics := run.Deployments[index].ContainerDiagnostics
+				if status == controlplane.RunStatusFailed {
+					if len(diagnostics) != 1 || diagnostics[0].Service != "slow" || diagnostics[0].Health != "unhealthy" {
+						t.Fatalf("unexpected failed poll diagnostics: %+v", diagnostics)
+					}
+				} else if len(diagnostics) != 0 {
+					t.Fatalf("unexpected successful poll diagnostics: %+v", diagnostics)
 				}
 
 				seenPolls[run.JobID] = true

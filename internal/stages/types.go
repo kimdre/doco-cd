@@ -580,9 +580,24 @@ func (s *StageManager) notificationMetadata() notification.Metadata {
 // NotifyFailure sends a failure notification and returns notifyErr marked as already
 // reported, so the caller does not notify about the same failure a second time.
 func (s *StageManager) NotifyFailure(notifyErr error) error {
+	log := s.Log
+
+	failure, hasDiagnostics := errors.AsType[*docker.ContainerStartError](notifyErr)
+	if hasDiagnostics {
+		log = log.With(slog.Any("container_diagnostics", failure.Diagnostics))
+
+		if observe := s.Metadata.DeploymentFailureObserver; observe != nil {
+			observe(s.DeployConfig.Name, s.DeployConfig.Context, notifyErr)
+		}
+	}
+
 	if notification.WouldSend(s.Notifier, notification.Failure) {
 		metadata := s.notificationMetadata()
 		metadata.Revision = notification.GetRevision(s.DeployConfig.Reference, s.notificationCommitSha())
+
+		if hasDiagnostics {
+			metadata.FailureDetails = containerFailureDetails(failure.Diagnostics)
+		}
 
 		if !s.Stages.Init.StartedAt.IsZero() {
 			metadata.Duration = time.Since(s.Stages.Init.StartedAt).Truncate(time.Millisecond)
@@ -595,11 +610,47 @@ func (s *StageManager) NotifyFailure(notifyErr error) error {
 		}()
 	}
 
-	s.Log.Error("deployment failed",
-		slog.String("stack", s.DeployConfig.Name),
-		logger.ErrAttr(notifyErr))
+	log.Error("deployment failed", slog.String("stack", s.DeployConfig.Name), logger.ErrAttr(notifyErr))
 
 	return notification.MarkNotified(notifyErr)
+}
+
+func containerFailureDetails(diagnostics []docker.ContainerDiagnostic) string {
+	var body strings.Builder
+
+	for i, d := range diagnostics {
+		if i > 0 {
+			body.WriteString("\n\n")
+		}
+
+		fmt.Fprintf(&body, "Service: %s\nContainer: %s\nState: %s", d.Service, d.Container, d.State)
+
+		if d.Health != "" {
+			fmt.Fprintf(&body, "\nHealth: %s", d.Health)
+		}
+
+		if d.ExitCode != nil {
+			fmt.Fprintf(&body, "\nExit code: %d", *d.ExitCode)
+		}
+
+		if d.OOMKilled != nil && *d.OOMKilled {
+			body.WriteString("\nReason: Container killed due to insufficient memory")
+		}
+
+		if d.RestartCount != nil {
+			fmt.Fprintf(&body, "\nRestart count: %d", *d.RestartCount)
+		}
+
+		if d.MemoryLimitBytes > 0 {
+			fmt.Fprintf(&body, "\nMemory limit: %g MiB", float64(d.MemoryLimitBytes)/(1<<20))
+		}
+
+		if d.InspectionUnavailable {
+			body.WriteString("\nContainer inspection unavailable")
+		}
+	}
+
+	return body.String()
 }
 
 // NotifyDeploymentStarted sends the informational "Deployment started"

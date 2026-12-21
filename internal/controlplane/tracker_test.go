@@ -1,9 +1,43 @@
 package controlplane
 
 import (
+	"errors"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/kimdre/doco-cd/internal/docker"
 )
+
+func TestDeploymentFailureObserverIsolatesTargets(t *testing.T) {
+	t.Parallel()
+
+	runs := &Runs{tracker: newDeploymentRunTracker(nil)}
+	runs.Accept("job", RunTriggerPoll, RunMetadata{})
+	runs.AddDeployment("job", "app", "remote")
+	runs.AddDeployment("job", "app", "")
+
+	failure := &docker.ContainerStartError{
+		Cause:       errors.New("unhealthy"),
+		Diagnostics: []docker.ContainerDiagnostic{{Service: "api", RestartCount: new(2)}},
+	}
+	observe := runs.DeploymentFailureObserver("job")
+	observe("app", "remote", failure)
+	runs.AddDeployment("job", "app", "remote")
+	runs.MarkFailed("job", "poll failed")
+	observe("app", "", failure)
+	*failure.Diagnostics[0].RestartCount = 7
+
+	run, _ := runs.Get("job")
+	if len(run.Deployments) != 2 || len(run.Deployments[0].ContainerDiagnostics) != 0 || len(run.Deployments[1].ContainerDiagnostics) != 1 {
+		t.Fatalf("unexpected deployment targets: %#v", run.Deployments)
+	}
+
+	*run.Deployments[1].ContainerDiagnostics[0].RestartCount = 9
+	if got := *runs.List(1, "", "")[0].Deployments[1].ContainerDiagnostics[0].RestartCount; got != 2 {
+		t.Fatalf("stored restart count = %d, want 2", got)
+	}
+}
 
 func TestDeploymentRunTrackerLifecycle(t *testing.T) {
 	t.Parallel()
@@ -48,8 +82,7 @@ func TestDeploymentRunTrackerLifecycle(t *testing.T) {
 		t.Fatalf("expected two deployment targets, got %#v", run.Deployments)
 	}
 
-	if run.Deployments[0] != (deploymentRunTarget{Stack: "web", Context: "default"}) ||
-		run.Deployments[1] != (deploymentRunTarget{Stack: "api", Context: "remote"}) {
+	if !reflect.DeepEqual(run.Deployments, []RunTarget{{Stack: "web", Context: "default"}, {Stack: "api", Context: "remote"}}) {
 		t.Fatalf("unexpected deployment targets: %#v", run.Deployments)
 	}
 }
