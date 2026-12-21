@@ -282,6 +282,8 @@ func TestDeploy(t *testing.T) {
 
 	for _, dc := range dcs {
 		dc.Name = stackName + "-" + dc.Name
+		// The five stacks share images and deploy concurrently.
+		dc.PruneImages = false
 	}
 
 	dcs[0].Reconciliation.Enabled = false
@@ -353,19 +355,13 @@ func TestDeploy(t *testing.T) {
 
 	if swarmMode {
 		removeSwarmServices(ctx, t, dockerCli.Client(), dcs)
-	} else {
-		if err := rmContainersForDeployments(ctx, t, dockerCli.Client(), wanted); err != nil {
-			t.Fatal("rm container err:", err)
-		}
-
-		waitForRunningDeploymentNames(ctx, t, dockerCli.Client(), false, stackName, nil, 20*time.Second)
+	} else if err := rmContainersForDeployments(ctx, t, dockerCli.Client(), wanted); err != nil {
+		t.Fatal("rm container err:", err)
 	}
 
-	reconciliationTimeout := 20 * time.Second
-	if swarmMode {
-		reconciliationTimeout = 60 * time.Second
-	}
-
+	// The listener restores one stack at a time. The first can already be
+	// running when the last original container is removed.
+	reconciliationTimeout := time.Duration(len(firstPartWanted)) * 20 * time.Second
 	waitForRunningDeploymentNames(ctx, t, dockerCli.Client(), swarmMode, stackName, firstPartWanted, reconciliationTimeout)
 }
 
@@ -469,6 +465,7 @@ func rmContainersForDeployments(ctx context.Context, t *testing.T, cli client.AP
 	}
 
 	deployments := set.New(deploymentNames...)
+	found := set.New[string]()
 
 	wg := sync.WaitGroup{}
 
@@ -477,6 +474,7 @@ func rmContainersForDeployments(ctx context.Context, t *testing.T, cli client.AP
 			continue
 		}
 
+		found.Add(container.Labels[docker.DocoCDLabels.Deployment.Name])
 		wg.Add(1)
 
 		go func(containerID string) {
@@ -492,6 +490,10 @@ func rmContainersForDeployments(ctx context.Context, t *testing.T, cli client.AP
 	}
 
 	wg.Wait()
+
+	if len(found) != len(deployments) {
+		t.Fatalf("expected to remove containers for %v, found %v", deploymentNames, set.SortedSlice(found))
+	}
 
 	return nil
 }
