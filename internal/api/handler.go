@@ -58,6 +58,7 @@ type Handler struct {
 	controlPlaneRuns      RunOperations
 	secretProvider        secretprovider.SecretProvider
 	healthFailureReporter HealthFailureReporter
+	health                healthCache
 }
 
 // NewHandler validates dependencies and constructs the REST API adapter.
