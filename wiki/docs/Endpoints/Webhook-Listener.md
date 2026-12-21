@@ -15,6 +15,25 @@ Set both [`HTTP_TLS_CERT_FILE`](../App-Settings.md#http-and-network-settings) an
 !!! info "Source URL Rewrites"
     Webhook deployments support rewriting git clone URLs to internal addresses via [`SOURCE_URL_REWRITES`](../Advanced/Source-URL-Rewrites.md). This is useful when the Git provider advertises a public URL in webhooks but doco-cd should clone via an internal network path.
 
+## Authentication failures
+
+Missing credentials and malformed payloads return `400`. Invalid signatures or tokens return `401`.
+doco-cd logs and counts these rejections without creating a deployment run or sending a failure notification.
+
+By default, after 10 authentication failures from one client IP in one minute, the instance rejects all webhooks from that IP across all targets with `429` until the window ends.
+The window starts with the first failure. `Retry-After` gives the remaining time in seconds.
+
+For example, these [app settings](../App-Settings.md#api-and-webhook-settings) allow 20 failures per five minutes and exempt one IPv4 address and one IPv6 network from the limit:
+
+```ini
+WEBHOOK_RATE_LIMIT=20
+WEBHOOK_RATE_LIMIT_WINDOW=5m
+WEBHOOK_RATE_LIMIT_ALLOWLIST=192.0.2.10,2001:db8:1::/48
+```
+
+Allowlisted clients still need a valid signature or token. The allowlist does not block other clients.
+Behind a reverse proxy, configure `TRUSTED_PROXY_NETWORKS` and `TRUSTED_PROXY_HEADER` in [App Settings](../App-Settings.md#http-and-network-settings) so clients do not share the proxy's limit.
+
 ## Allow/deny trigger events
 
 By default, all incoming webhooks are accepted and trigger deployments if they match a deployment configuration.
