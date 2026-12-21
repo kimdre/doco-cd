@@ -191,6 +191,14 @@ func LoadCompose(ctx context.Context, dockerCli command.Cli, repoPath, workingDi
 		return nil, fmt.Errorf("failed to resolve services environment: %w", err)
 	}
 
+	if opts.SchedulerInstanceID != "" {
+		for _, svc := range project.Services {
+			if _, assigned := svc.Labels[DocoCDJobLabels.JobInstance]; !assigned && isTrueLabel(svc.Labels[DocoCDJobLabels.JobEnabled]) {
+				svc.Labels[DocoCDJobLabels.JobInstance] = opts.SchedulerInstanceID
+			}
+		}
+	}
+
 	return project, nil
 }
 

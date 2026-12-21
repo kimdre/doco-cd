@@ -307,6 +307,18 @@ func loadSwarmStack(dockerCli command.Cli, project *types.Project,
 		return nil, nil, fmt.Errorf("failed to load compose file: %w", err)
 	}
 
+	// The Swarm loader reads the original files, which omit the inferred job instance.
+	for i := range cfg.Services {
+		svc := &cfg.Services[i]
+		if instance, ok := project.Services[svc.Name].Labels[DocoCDJobLabels.JobInstance]; ok {
+			if svc.Labels == nil {
+				svc.Labels = make(map[string]string)
+			}
+
+			svc.Labels[DocoCDJobLabels.JobInstance] = instance
+		}
+	}
+
 	if err = setConfigHashPrefixes(cfg, opts.Namespace, opts.ConfigValues); err != nil {
 		return nil, nil, fmt.Errorf("failed to set config hash prefixes: %w", err)
 	}

@@ -14,6 +14,8 @@ import (
 // composition/stage boundary (see NewComposeLoadOptions) instead of letting LoadCompose read the
 // application configuration itself. This keeps LoadCompose free of hidden environment reads.
 type ComposeLoadOptions struct {
+	// SchedulerInstanceID assigns enabled jobs without an explicit instance label.
+	SchedulerInstanceID string
 	// PassEnv controls whether the doco-cd process's own OS environment variables are passed
 	// through to the compose project for variable interpolation.
 	PassEnv bool
@@ -58,6 +60,7 @@ func NewComposeLoadOptions(c *app.Config) ComposeLoadOptions {
 	}
 
 	return ComposeLoadOptions{
+		SchedulerInstanceID:     c.SchedulerInstanceID,
 		PassEnv:                 c.PassEnv,
 		SkipTLSVerify:           c.SkipTLSVerification,
 		HttpProxy:               c.HttpProxy,

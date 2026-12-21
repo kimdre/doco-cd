@@ -221,7 +221,7 @@ Use the following service labels to configure scheduled jobs:
 | Label                               | Type    | Description                                                                                                                                                                                       | Default     |
 |-------------------------------------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `cd.doco.job.enabled`               | boolean | Enable scheduling for this service/container                                                                                                                                                      | `false`     |
-| `cd.doco.job.instance`              | string  | Only the scheduler with the matching `SCHEDULER_INSTANCE_ID` discovers this job. | Unset |
+| `cd.doco.job.instance`              | string  | Only the scheduler with the matching `SCHEDULER_INSTANCE_ID` discovers this job. | Deploying instance's ID |
 | `cd.doco.job.schedule`              | string  | [Schedule format](#schedule-formats) to use                                                                                                                                                       |             |
 | `cd.doco.job.wait_running_jobs`     | boolean | Override deploy-config-wide [`wait_running_jobs`](../Deploy-Settings.md#wait-for-running-scheduled-jobs-before-deployment) behavior for this job service during deployments                       | (inherit)   |
 | `cd.doco.job.execution_mode`        | string  | [`restart`](#restart) (default behavior) or [`one_off`](#one_off) (ephemeral execution)                                                                                                           | `restart`   |
@@ -235,31 +235,37 @@ Use the following service labels to configure scheduled jobs:
 ### Assigning jobs to instances
 
 Set [`SCHEDULER_INSTANCE_ID`](../App-Settings.md) to a unique value on each instance that shares a Docker daemon.
-For example, set `#!ini SCHEDULER_INSTANCE_ID=production` on one instance and add these labels to the job in your Compose file.
+For example, set `#!ini SCHEDULER_INSTANCE_ID=production` on the instance that deploys your stack.
+At deployment, doco-cd adds `#!yaml cd.doco.job.instance: production` to enabled Compose and Swarm jobs that omit the label.
+You do not need to edit your Compose files. Without an instance ID, doco-cd adds no label.
+
+An explicit label always takes precedence, even if it is empty. For example, to assign a job to `staging` instead:
 Use service `labels`, not `deploy.labels`, even in Swarm mode.
 
-```yaml
+```yaml hl_lines="4"
 labels:
   cd.doco.job.enabled: "true"
   cd.doco.job.schedule: "@every 2h"
-  cd.doco.job.instance: production
+  cd.doco.job.instance: staging
 ```
 
-The scheduler compares matching IDs case-sensitive.
+IDs are case-sensitive.
 An instance without an ID handles only jobs with a missing or empty ID. An instance with an ID ignores those jobs.
 The same rules apply to listing and manually triggering jobs through REST and MCP.
 
 If the assigned instance stops, no other instance takes over automatically.
+For Compose jobs, the assigned instance needs the deployment source in its local cache.
+Keep jobs that stop the same services on one instance. Instances do not coordinate `stop_services` with each other.
 
 !!! warning "Migrating existing jobs"
     Upgrading without setting `SCHEDULER_INSTANCE_ID` leaves existing unlabeled jobs unchanged.
-    Once you set an ID, this instance stops scheduling unlabeled jobs. They also disappear from its REST and MCP job lists.
+    Setting an ID does not relabel existing Docker objects. Until you redeploy, this instance skips unlabeled jobs and omits them from REST and MCP lists.
     On the first successful scan at startup, the scheduler logs a warning for each enabled job without an ID.
     Jobs assigned to another instance are skipped without a warning.
 
     1. Upgrade all instances first. Older versions ignore the label. Keep secondary schedulers disabled.
-    2. Between scheduled runs, add `cd.doco.job.instance` to each job and redeploy the affected stacks.
-    3. Set the matching IDs and restart the schedulers. Verify that each job appears on exactly one instance before its next run.
+    2. Between scheduled runs, set the instance IDs and restart doco-cd. Redeploy each stack from its intended instance.
+    3. Enable the remaining schedulers. Verify that each job appears on exactly one instance before its next run.
 
 !!! note "Overlapping runs"
     `cd.doco.job.skip_running` prevents overlapping runs within the same doco-cd process. For Swarm

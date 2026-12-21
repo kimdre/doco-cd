@@ -18,7 +18,6 @@ import (
 // worker-local scheduling state. Each Manager owns one store shared by its
 // background workers and on-demand operations.
 type runtimeStore struct {
-	instanceID    string
 	mu            sync.RWMutex
 	states        map[string]scheduledJobState
 	runStatuses   map[string]string

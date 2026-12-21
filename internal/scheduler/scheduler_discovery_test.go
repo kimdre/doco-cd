@@ -70,7 +70,7 @@ func TestSchedulerInstanceDiscovery(t *testing.T) {
 					}
 				})
 				worker.mode = mode
-				worker.runtime = NewManager(nil, nil, nil, nil, nil, nil, docker.ScheduledComposeOptions{}, tc.instance).runtime
+				worker.composeOptions.ComposeLoad.SchedulerInstanceID = tc.instance
 
 				var logs bytes.Buffer
 

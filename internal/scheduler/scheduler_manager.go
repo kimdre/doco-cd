@@ -68,13 +68,10 @@ type managedWorker struct {
 // NewManager creates a scheduler Manager bound to registry. log and wg are
 // required for Start (running background workers) but may be omitted if the
 // Manager is only used for on-demand ListJobs/TriggerNow calls.
-func NewManager(registry *docker.ContextRegistry, log *slog.Logger, wg *sync.WaitGroup, secretProvider secretprovider.SecretProvider, notifier notification.Sender, stopHoldTracker ServiceStopHoldTracker, composeOptions docker.ScheduledComposeOptions, instanceID string) *Manager {
+func NewManager(registry *docker.ContextRegistry, log *slog.Logger, wg *sync.WaitGroup, secretProvider secretprovider.SecretProvider, notifier notification.Sender, stopHoldTracker ServiceStopHoldTracker, composeOptions docker.ScheduledComposeOptions) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
-
-	runtime := newRuntimeStore()
-	runtime.instanceID = instanceID
 
 	return &Manager{
 		registry:        registry,
@@ -83,7 +80,7 @@ func NewManager(registry *docker.ContextRegistry, log *slog.Logger, wg *sync.Wai
 		secretProvider:  secretProvider,
 		notifier:        notifier,
 		stopHoldTracker: stopHoldTracker,
-		runtime:         runtime,
+		runtime:         newRuntimeStore(),
 		composeOptions:  composeOptions,
 		workers:         map[string]managedWorker{},
 	}

@@ -8,7 +8,85 @@ import (
 	"testing"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/cli/cli/command"
+
+	"github.com/kimdre/doco-cd/internal/config/app"
+	"github.com/kimdre/doco-cd/internal/config/deploy"
 )
+
+func TestLoadComposeJobInstance(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	createComposeFile(t, filepath.Join(dir, "compose.yaml"), `version: "3.8"
+services:
+  backup:
+    image: alpine
+    labels:
+      cd.doco.job.enabled: "true"
+      cd.doco.job.schedule: "@hourly"
+  explicit:
+    image: alpine
+    labels:
+      cd.doco.job.enabled: "true"
+      cd.doco.job.schedule: "@hourly"
+      cd.doco.job.instance: staging
+  disabled:
+    image: alpine
+    labels:
+      cd.doco.job.enabled: "false"
+  web:
+    image: nginx
+`)
+
+	cli, err := command.NewDockerCli()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	previous := map[bool]string{}
+
+	for _, id := range []string{"", "production", "secondary"} {
+		opts := NewComposeLoadOptions(&app.Config{SchedulerInstanceID: id})
+
+		project, err := LoadCompose(t.Context(), cli, dir, dir, "demo", []string{"compose.yaml"}, nil, nil, nil, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stack, _, err := LoadSwarmStack(cli, project, &deploy.Config{Name: "demo"}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := map[string]string{"explicit": "staging"}
+		if id != "" {
+			want["backup"] = id
+		}
+
+		for _, svc := range stack.Services {
+			expected, assigned := want[svc.Name]
+			for _, labels := range []map[string]string{project.Services[svc.Name].Labels, svc.Labels} {
+				if got, ok := labels[DocoCDJobLabels.JobInstance]; ok != assigned || got != expected {
+					t.Errorf("instance %q, service %s: got (%q, %t), want (%q, %t)", id, svc.Name, got, ok, expected, assigned)
+				}
+			}
+		}
+
+		for _, swarm := range []bool{false, true} {
+			hash, err := DeploymentProjectHash(project, dir, swarm)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if hash == previous[swarm] {
+				t.Errorf("instance change to %q did not change project hash (swarm=%t)", id, swarm)
+			}
+
+			previous[swarm] = hash
+		}
+	}
+}
 
 func TestLoadedComposeJobRestartPolicies(t *testing.T) {
 	t.Parallel()

@@ -25,20 +25,22 @@ func (s *scheduler) discoverJobs(ctx context.Context, warnUnassigned bool) ([]sc
 		return nil, err
 	}
 
+	instanceID := s.composeOptions.ComposeLoad.SchedulerInstanceID
+
 	return slices.DeleteFunc(jobs, func(job scheduledJob) bool {
 		instance := strings.TrimSpace(job.labels[docker.DocoCDJobLabels.JobInstance])
-		if instance == s.runtime.instanceID {
+		if instance == instanceID {
 			return false
 		}
 
 		if warnUnassigned && instance == "" {
 			enabled, err := strconv.ParseBool(strings.TrimSpace(job.labels[docker.DocoCDJobLabels.JobEnabled]))
 			if err == nil && enabled {
-				s.log.Warn("skipping unassigned job: set cd.doco.job.instance to the intended SCHEDULER_INSTANCE_ID",
+				s.log.Warn("skipping unassigned job: redeploy with the intended scheduler instance or set cd.doco.job.instance explicitly",
 					slog.String("job", job.name),
 					slog.String("stack", getJobStackName(job)),
 					slog.String("mode", string(job.mode)),
-					slog.String("instance_id", s.runtime.instanceID))
+					slog.String("instance_id", instanceID))
 			}
 		}
 
