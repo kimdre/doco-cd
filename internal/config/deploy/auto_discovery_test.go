@@ -1214,7 +1214,7 @@ func TestPlainGitDiscoveryTree_ReusesUnchangedArtifactDirectories(t *testing.T) 
 		}
 
 		artifactRoot := t.TempDir()
-		if exportErr := gitInternal.ExportTree(artifactRoot, source, head.Hash(), gitInternal.ExportOptions{}); exportErr != nil {
+		if exportErr := gitInternal.ExportTree(t.Context(), artifactRoot, source, head.Hash(), gitInternal.ExportOptions{}); exportErr != nil {
 			t.Fatal(exportErr)
 		}
 
@@ -1283,7 +1283,7 @@ func TestPlainGitDiscoveryTree_RejectsEncryptedConfigWithoutCompose(t *testing.T
 	}
 
 	artifactRoot := t.TempDir()
-	if err := gitInternal.ExportTree(artifactRoot, repo, head.Hash(), gitInternal.ExportOptions{}); err != nil {
+	if err := gitInternal.ExportTree(t.Context(), artifactRoot, repo, head.Hash(), gitInternal.ExportOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1325,7 +1325,7 @@ func TestPlainGitDiscoveryTree_RespectsScanBoundary(t *testing.T) {
 	}
 
 	artifact := t.TempDir()
-	if err := gitInternal.ExportTree(artifact, repo, head.Hash(), gitInternal.ExportOptions{}); err != nil {
+	if err := gitInternal.ExportTree(t.Context(), artifact, repo, head.Hash(), gitInternal.ExportOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1399,7 +1399,7 @@ func TestPlainGitDiscoveryTree_ProofDoesNotTransferAcrossPathsAtDifferentDepths(
 	}
 
 	artifact := t.TempDir()
-	if err := gitInternal.ExportTree(artifact, repo, head.Hash(), gitInternal.ExportOptions{}); err != nil {
+	if err := gitInternal.ExportTree(t.Context(), artifact, repo, head.Hash(), gitInternal.ExportOptions{}); err != nil {
 		t.Fatal(err)
 	}
 

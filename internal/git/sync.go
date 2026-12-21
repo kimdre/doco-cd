@@ -36,11 +36,12 @@ func init() {
 		capability.ThinPack,
 	}
 
-	SetRetryConfig(DefaultRetryAttempts, DefaultRetryDelay)
+	SetSyncConfig(DefaultRetryAttempts, DefaultRetryDelay, DefaultSyncTimeout)
 }
 
-// Default Git retry settings. They apply until SetRetryConfig is called.
+// Default Git sync settings.
 const (
+	DefaultSyncTimeout        = 5 * time.Minute
 	DefaultRetryAttempts uint = 3
 	DefaultRetryDelay         = 250 * time.Millisecond
 
@@ -48,30 +49,30 @@ const (
 	maxRetryDelay = time.Minute
 )
 
-// sharedRetrier holds the retry configuration for git operations that may fail
-// due to transient issues like network errors or temporary repository states.
-var sharedRetrier atomic.Pointer[retry.Retrier]
-
-// SetRetryConfig sets the number of tries and the base backoff delay for git
-// clone and fetch operations. Zero attempts would retry forever in retry-go,
-// so values below 1 are raised to 1. Negative delays are set to zero.
-func SetRetryConfig(attempts uint, delay time.Duration) {
-	sharedRetrier.Store(newRetrier(max(attempts, 1), max(delay, 0)))
+type syncConfig struct {
+	attempts uint
+	delay    time.Duration
+	timeout  time.Duration
 }
 
-func newRetrier(attempts uint, delay time.Duration) *retry.Retrier {
+var syncSettings atomic.Pointer[syncConfig]
+
+// SetSyncConfig sets the retry policy and total time budget for each mirror sync.
+func SetSyncConfig(attempts uint, delay, timeout time.Duration) {
+	syncSettings.Store(&syncConfig{attempts: max(attempts, 1), delay: max(delay, 0), timeout: timeout})
+}
+
+func retrier(ctx context.Context) *retry.Retrier {
+	cfg := syncSettings.Load()
+
 	return retry.New(
-		retry.Attempts(attempts),
-		retry.Delay(delay),
+		retry.Context(ctx),
+		retry.Attempts(cfg.attempts),
+		retry.Delay(cfg.delay),
 		retry.MaxDelay(maxRetryDelay),
 		retry.DelayType(retry.BackOffDelay),
 		retry.RetryIf(isTransientError),
 	)
-}
-
-// retrier returns the current shared retrier.
-func retrier() *retry.Retrier {
-	return sharedRetrier.Load()
 }
 
 // isTransientError reports whether a remote git failure is worth retrying.
@@ -256,27 +257,24 @@ func effectiveDepth(url string, depth int) int {
 // FetchRepository fetches updates from the remote repository, including all branches and tags, and prunes deleted references.
 // If depth > 0, a shallow fetch is performed with the specified number of commits.
 // It acquires the repository lock; already-locked callers use fetchRepositoryLocked.
-func FetchRepository(repo *git.Repository, url string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) error {
-	unlock, err := acquireFetchLock(repo)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	return fetchRepositoryLocked(repo, url, "", skipTLSVerify, proxyOpts, auth, depth)
+func FetchRepository(ctx context.Context, repo *git.Repository, url string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) error {
+	return FetchRepositoryReference(ctx, repo, url, "", skipTLSVerify, proxyOpts, auth, depth)
 }
 
 // FetchRepositoryReference fetches the requested reference using focused refspecs
 // where possible and falls back to the compatibility all-refs transfer as needed.
 // It acquires the repository lock; already-locked callers use fetchRepositoryLocked.
-func FetchRepositoryReference(repo *git.Repository, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) error {
+func FetchRepositoryReference(ctx context.Context, repo *git.Repository, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) error {
 	unlock, err := acquireFetchLock(repo)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	return fetchRepositoryLocked(repo, url, ref, skipTLSVerify, proxyOpts, auth, depth)
+	ctx, cancel := context.WithTimeout(ctx, syncSettings.Load().timeout)
+	defer cancel()
+
+	return fetchRepositoryLocked(ctx, repo, url, ref, skipTLSVerify, proxyOpts, auth, depth)
 }
 
 // acquireFetchLock acquires a lock for the repository to prevent concurrent fetches.
@@ -301,7 +299,7 @@ func acquireFetchLock(repo *git.Repository) (func(), error) {
 }
 
 // fetchRepositoryLocked fetches a repository while the caller holds its path lock.
-func fetchRepositoryLocked(repo *git.Repository, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) error {
+func fetchRepositoryLocked(ctx context.Context, repo *git.Repository, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) error {
 	depth = effectiveDepth(url, depth)
 
 	newFetchOptions := func(refSpecs []config.RefSpec, tags git.TagMode) *git.FetchOptions {
@@ -330,8 +328,8 @@ func fetchRepositoryLocked(repo *git.Repository, url, ref string, skipTLSVerify 
 
 	// SSH auth when key is provided.
 	if IsSSH(url) {
-		err := retrier().Do(func() error {
-			return ssh.AddToKnownHosts(url)
+		err := retrier(ctx).Do(func() error {
+			return ssh.AddToKnownHosts(ctx, url)
 		})
 		if err != nil {
 			return fmt.Errorf("failed to add host to known_hosts: %w", err)
@@ -339,14 +337,14 @@ func fetchRepositoryLocked(repo *git.Repository, url, ref string, skipTLSVerify 
 	}
 
 	withRetry := func(operation func() error) error {
-		err := retrier().Do(operation)
+		err := retrier(ctx).Do(operation)
 		if err != nil && IsSSH(url) && ssh.IsHostKeyMismatchError(err) {
-			if refreshErr := ssh.RefreshKnownHost(url); refreshErr != nil {
+			if refreshErr := ssh.RefreshKnownHost(ctx, url); refreshErr != nil {
 				if !errors.Is(refreshErr, ssh.ErrKnownHostsUserManaged) {
 					return fmt.Errorf("failed to refresh host key after mismatch: %w", refreshErr)
 				}
 			} else {
-				err = retrier().Do(operation)
+				err = retrier(ctx).Do(operation)
 			}
 		}
 
@@ -357,7 +355,7 @@ func fetchRepositoryLocked(repo *git.Repository, url, ref string, skipTLSVerify 
 	fetch := func(opts *git.FetchOptions) error {
 		return fetchWithRefNamespaceRecovery(repo, opts, func() error {
 			return withRetry(func() error {
-				err := repo.Fetch(opts)
+				err := repo.FetchContext(ctx, opts)
 				if errors.Is(err, git.NoErrAlreadyUpToDate) {
 					return nil
 				}
@@ -372,7 +370,7 @@ func fetchRepositoryLocked(repo *git.Repository, url, ref string, skipTLSVerify 
 			err := withRetry(func() error {
 				var err error
 
-				refs, err = remote.List(&git.ListOptions{
+				refs, err = remote.ListContext(ctx, &git.ListOptions{
 					Auth: opts.Auth, InsecureSkipTLS: opts.InsecureSkipTLS,
 					ClientCert: opts.ClientCert, ClientKey: opts.ClientKey,
 					CABundle: opts.CABundle, ProxyOptions: opts.ProxyOptions,

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -94,14 +95,14 @@ func TestIsTransientError(t *testing.T) {
 	}
 }
 
-// TestSetRetryConfig is not parallel, because it changes the shared retrier.
-func TestSetRetryConfig(t *testing.T) {
-	t.Cleanup(func() { SetRetryConfig(DefaultRetryAttempts, DefaultRetryDelay) })
+// TestSetSyncConfig is not parallel because it changes the shared settings.
+func TestSetSyncConfig(t *testing.T) {
+	t.Cleanup(func() { SetSyncConfig(DefaultRetryAttempts, DefaultRetryDelay, DefaultSyncTimeout) })
 
 	countCalls := func(err error) int {
 		calls := 0
 
-		_ = retrier().Do(func() error {
+		_ = retrier(t.Context()).Do(func() error {
 			calls++
 
 			return err
@@ -110,7 +111,7 @@ func TestSetRetryConfig(t *testing.T) {
 		return calls
 	}
 
-	SetRetryConfig(2, 0)
+	SetSyncConfig(2, 0, DefaultSyncTimeout)
 
 	if got := countCalls(timeoutError{}); got != 2 {
 		t.Fatalf("transient error: got %d calls, want 2", got)
@@ -120,10 +121,82 @@ func TestSetRetryConfig(t *testing.T) {
 		t.Fatalf("permanent error: got %d calls, want 1", got)
 	}
 
-	SetRetryConfig(0, -time.Second)
+	SetSyncConfig(0, -time.Second, DefaultSyncTimeout)
 
 	if got := countCalls(timeoutError{}); got != 1 {
 		t.Fatalf("clamped attempts: got %d calls, want 1", got)
+	}
+}
+
+func TestMirrorSyncCancellation(t *testing.T) {
+	t.Cleanup(func() { SetSyncConfig(DefaultRetryAttempts, DefaultRetryDelay, DefaultSyncTimeout) })
+
+	for _, op := range []string{"clone", "fetch"} {
+		for _, mode := range []string{"cancel", "timeout", "backoff"} {
+			t.Run(op+"/"+mode, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				want := context.DeadlineExceeded
+				timeout := 500 * time.Millisecond
+
+				if mode == "cancel" {
+					want = context.Canceled
+					timeout = time.Minute
+				}
+
+				SetSyncConfig(3, 5*time.Second, timeout)
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if mode == "backoff" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+
+						return
+					}
+
+					if mode == "cancel" {
+						cancel()
+					}
+
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+						t.Error("Git request was not canceled")
+					}
+				}))
+				defer server.Close()
+
+				path := filepath.Join(t.TempDir(), "mirror")
+				if op == "fetch" {
+					repo, err := gogit.PlainInit(path, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if _, err := repo.CreateRemote(&config.RemoteConfig{Name: RemoteName, URLs: []string{server.URL}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				start := time.Now()
+
+				_, err := CloneOrUpdateBareMirror(ctx, nil, server.URL, MainBranch, path, false, "", "", false, transport.ProxyOptions{}, 0)
+				if !errors.Is(err, want) {
+					t.Fatalf("got %v, want %v", err, want)
+				}
+
+				if elapsed := time.Since(start); elapsed >= 5*time.Second {
+					t.Fatalf("sync did not interrupt the request or backoff: %s", elapsed)
+				}
+
+				unlock, acquired, err := tryAcquireExclusiveMirrorLock(path)
+				if err != nil || !acquired {
+					t.Fatalf("mirror lock not released: %v", err)
+				}
+
+				unlock()
+			})
+		}
 	}
 }
 
@@ -178,7 +251,7 @@ func TestCloneBareMirrorLockedRecoversFromPartialClone(t *testing.T) {
 			t.Fatalf("Remove HEAD: %v", err)
 		}
 
-		if _, err := cloneBareMirrorLocked(mirrorDir, "file://"+srcDir, MainBranch, false, transport.ProxyOptions{}, nil, 0); err != nil {
+		if _, err := cloneBareMirrorLocked(t.Context(), mirrorDir, "file://"+srcDir, MainBranch, false, transport.ProxyOptions{}, nil, 0); err != nil {
 			t.Fatalf("cloneBareMirrorLocked() error = %v", err)
 		}
 	})
@@ -191,7 +264,7 @@ func TestCloneBareMirrorLockedRecoversFromPartialClone(t *testing.T) {
 			t.Fatalf("PlainInit: %v", err)
 		}
 
-		if _, err := cloneBareMirrorLocked(mirrorDir, "file://"+srcDir, MainBranch, false, transport.ProxyOptions{}, nil, 0); err != nil {
+		if _, err := cloneBareMirrorLocked(t.Context(), mirrorDir, "file://"+srcDir, MainBranch, false, transport.ProxyOptions{}, nil, 0); err != nil {
 			t.Fatalf("cloneBareMirrorLocked() error = %v", err)
 		}
 	})

@@ -1673,21 +1673,26 @@ func TestGetConfig_PollFailureThresholdAndGitRetry(t *testing.T) {
 		env          map[string]string
 		wantErr      bool
 		wantAttempts uint
+		wantTimeout  time.Duration
 		wantDelay    time.Duration
 		wantNotify   int
 	}{
-		{name: "defaults", wantAttempts: 3, wantDelay: 250 * time.Millisecond, wantNotify: 1},
+		{name: "defaults", wantAttempts: 3, wantTimeout: 5 * time.Minute, wantDelay: 250 * time.Millisecond, wantNotify: 1},
 		{
 			name: "custom values",
 			env: map[string]string{
 				"GIT_RETRY_ATTEMPTS":                    "5",
+				"GIT_SYNC_TIMEOUT":                      "90s",
 				"GIT_RETRY_DELAY":                       "2s",
 				"APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD": "4",
 			},
 			wantAttempts: 5,
+			wantTimeout:  90 * time.Second,
 			wantDelay:    2 * time.Second,
 			wantNotify:   4,
 		},
+		{name: "zero sync timeout", env: map[string]string{"GIT_SYNC_TIMEOUT": "0"}, wantErr: true},
+		{name: "negative sync timeout", env: map[string]string{"GIT_SYNC_TIMEOUT": "-1s"}, wantErr: true},
 		{name: "zero retry attempts", env: map[string]string{"GIT_RETRY_ATTEMPTS": "0"}, wantErr: true},
 		{name: "negative retry delay", env: map[string]string{"GIT_RETRY_DELAY": "-1s"}, wantErr: true},
 		{name: "zero failure threshold", env: map[string]string{"APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD": "0"}, wantErr: true},
@@ -1697,7 +1702,7 @@ func TestGetConfig_PollFailureThresholdAndGitRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("WEBHOOK_SECRET", "secret")
 
-			for _, name := range []string{"GIT_RETRY_ATTEMPTS", "GIT_RETRY_DELAY", "APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD"} {
+			for _, name := range []string{"GIT_SYNC_TIMEOUT", "GIT_RETRY_ATTEMPTS", "GIT_RETRY_DELAY", "APPRISE_NOTIFY_POLL_FAILURE_THRESHOLD"} {
 				t.Setenv(name, tc.env[name])
 			}
 
@@ -1712,6 +1717,10 @@ func TestGetConfig_PollFailureThresholdAndGitRetry(t *testing.T) {
 
 			if err != nil {
 				t.Fatalf("load config: %v", err)
+			}
+
+			if cfg.GitSyncTimeout != tc.wantTimeout {
+				t.Fatalf("got sync timeout %s, want %s", cfg.GitSyncTimeout, tc.wantTimeout)
 			}
 
 			if cfg.GitRetryAttempts != tc.wantAttempts || cfg.GitRetryDelay != tc.wantDelay ||

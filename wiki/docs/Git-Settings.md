@@ -33,6 +33,7 @@ Doco-CD accepts HTTP(S), SSH, [native Git](Advanced/Tips-and-Tricks.md#polling-v
 |-------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|
 | `GIT_CLONE_DEPTH`       | number   | Limits commits fetched for shallow clones and fetches. `0` means full clone; [`git_depth`](Deploy-Settings.md) can override it per deployment. Synchronization focuses on the requested ref and broadens or deepens automatically when needed. | `0`     |
 | `GIT_CLONE_SUBMODULES`  | boolean  | Whether Git submodules are initialized and updated after the parent repository is checked out. When enabled, a commit that moves a submodule pointer redeploys the stacks that use files inside that submodule.                                | `true`  |
+| `GIT_SYNC_TIMEOUT`      | duration | Time limit for Git network operations per mirror update, including retries and backoff. Must be a positive [Go duration](https://pkg.go.dev/time#ParseDuration). Each submodule mirror gets its own limit. | `5m`    |
 | `GIT_RETRY_ATTEMPTS`    | number   | Total attempts for a Git clone or fetch that fails with a transient error (see [Retrying transient errors](#retrying-transient-errors)). `1` disables retries. Minimum: `1`.                                                                   | `3`     |
 | `GIT_RETRY_DELAY`       | duration | Wait time before the first retry of a failed Git clone or fetch. The delay doubles after each retry, up to 1 minute. Accepts a [Go duration](https://pkg.go.dev/time#ParseDuration).                                                           | `250ms` |
 | `SKIP_TLS_VERIFICATION` | boolean  | Skip TLS verification when cloning repositories.                                                                                                                                                                                               | `false` |
@@ -46,6 +47,9 @@ Doco-CD accepts HTTP(S), SSH, [native Git](Advanced/Tips-and-Tricks.md#polling-v
 
 A Git clone or fetch can fail because of a short network problem, for example a DNS timeout, a TLS handshake timeout, or a connection reset.
 Doco-CD retries such operations up to `GIT_RETRY_ATTEMPTS` times in total, so a short outage does not fail the deployment or the poll run.
+Retries stop when `GIT_SYNC_TIMEOUT` expires or the job is canceled, whichever happens first.
+The timeout starts after doco-cd acquires the mirror lock. Increase it if a large initial clone needs more time.
+The underlying Git client may not interrupt an SSH connection during the initial handshake.
 
 Doco-CD retries these errors:
 

@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -46,7 +47,7 @@ func TestAddToKnownHosts(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := AddToKnownHosts(tc.url)
+			err := AddToKnownHosts(t.Context(), tc.url)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("AddToKnownHosts(%q) error = %v, wantErr %v", tc.url, err, tc.wantErr)
 			}
@@ -108,7 +109,7 @@ func TestConfigureKnownHostsFile(t *testing.T) {
 		t.Error("userManagedKnownHosts = false, want true")
 	}
 
-	if err := AddToKnownHosts("ssh://git@invalid.host.example:2222/admin/test.git"); err != nil {
+	if err := AddToKnownHosts(t.Context(), "ssh://git@invalid.host.example:2222/admin/test.git"); err != nil {
 		t.Fatalf("AddToKnownHosts() error = %v, want nil for user-managed known_hosts", err)
 	}
 
@@ -141,14 +142,14 @@ func TestAddToKnownHosts_SkipsProbeWhenEndpointAlreadyExists(t *testing.T) {
 
 	url := fmt.Sprintf("ssh://git@%s:%s/admin/test.git", host, port)
 
-	if err := AddToKnownHosts(url); err != nil {
+	if err := AddToKnownHosts(t.Context(), url); err != nil {
 		t.Fatalf("first AddToKnownHosts(%q) failed: %v", url, err)
 	}
 
 	// Stop the server to prove the second call does not need another probe.
 	stopServer()
 
-	if err := AddToKnownHosts(url); err != nil {
+	if err := AddToKnownHosts(t.Context(), url); err != nil {
 		t.Fatalf("second AddToKnownHosts(%q) should not re-probe known endpoint, got: %v", url, err)
 	}
 }
@@ -200,7 +201,7 @@ func TestRefreshKnownHost_ReplacesEndpointEntry(t *testing.T) {
 		t.Fatalf("failed to seed known_hosts: %v", err)
 	}
 
-	fetchHostPublicKeyFn = func(gotEndpoint sshEndpoint) (ssh.PublicKey, error) {
+	fetchHostPublicKeyFn = func(_ context.Context, gotEndpoint sshEndpoint) (ssh.PublicKey, error) {
 		if gotEndpoint != endpoint {
 			t.Fatalf("fetchHostPublicKey called with unexpected endpoint: %+v", gotEndpoint)
 		}
@@ -208,7 +209,7 @@ func TestRefreshKnownHost_ReplacesEndpointEntry(t *testing.T) {
 		return newKey, nil
 	}
 
-	if err := RefreshKnownHost("ssh://git@example.com:2222/admin/test.git"); err != nil {
+	if err := RefreshKnownHost(t.Context(), "ssh://git@example.com:2222/admin/test.git"); err != nil {
 		t.Fatalf("RefreshKnownHost failed: %v", err)
 	}
 

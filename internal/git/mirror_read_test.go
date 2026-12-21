@@ -53,7 +53,7 @@ func fetchNewCommitIntoMirror(t *testing.T, originPath, mirrorPath string, conte
 		t.Fatalf("open mirror: %v", err)
 	}
 
-	if err := FetchRepositoryReference(mirrorRepo, originPath, MainBranch, false, transport.ProxyOptions{}, nil, 0); err != nil {
+	if err := FetchRepositoryReference(t.Context(), mirrorRepo, originPath, MainBranch, false, transport.ProxyOptions{}, nil, 0); err != nil {
 		t.Fatalf("fetch into mirror: %v", err)
 	}
 

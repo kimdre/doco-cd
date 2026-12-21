@@ -189,7 +189,7 @@ func TestFetchRepository_UsesPathLock(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- FetchRepository(repo, originPath, false, transport.ProxyOptions{}, nil, 0)
+		done <- FetchRepository(t.Context(), repo, originPath, false, transport.ProxyOptions{}, nil, 0)
 	}()
 
 	select {

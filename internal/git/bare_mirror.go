@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,6 +30,7 @@ import (
 // the mirror underneath it. Readers that outlive this call take the mirror's
 // shared lock and open a fresh handle instead (see WithMirrorRead).
 func CloneOrUpdateBareMirror(
+	ctx context.Context,
 	log *slog.Logger,
 	cloneURL, ref, path string,
 	private bool,
@@ -55,7 +57,14 @@ func CloneOrUpdateBareMirror(
 	unlock := AcquireExclusiveMirrorLock(path)
 	defer unlock()
 
-	repo, err := cloneOrFetchBareMirrorLocked(log, cloneURL, ref, path, skipTLSVerify, proxyOpts, auth, depth)
+	ctx, cancel := context.WithTimeout(ctx, syncSettings.Load().timeout)
+	defer cancel()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	repo, err := cloneOrFetchBareMirrorLocked(ctx, log, cloneURL, ref, path, skipTLSVerify, proxyOpts, auth, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +88,7 @@ func CloneOrUpdateBareMirror(
 // cloneOrFetchBareMirrorLocked clones the bare mirror at path, or fetches ref
 // into it if it already exists, while the caller holds path's exclusive lock.
 func cloneOrFetchBareMirrorLocked(
+	ctx context.Context,
 	log *slog.Logger,
 	cloneURL, ref, path string,
 	skipTLSVerify bool, proxyOpts transport.ProxyOptions,
@@ -104,7 +114,7 @@ func cloneOrFetchBareMirrorLocked(
 			slog.String("reference", ref),
 			slog.String("path", path))
 
-		return cloneBareMirrorLocked(path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
+		return cloneBareMirrorLocked(ctx, path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
 	case err != nil:
 		return nil, fmt.Errorf("failed to open bare mirror at %s: %w", path, err)
 	}
@@ -118,17 +128,21 @@ func cloneOrFetchBareMirrorLocked(
 			return nil, fmt.Errorf("failed to remove bare mirror for re-clone: %w", err)
 		}
 
-		return cloneBareMirrorLocked(path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
+		return cloneBareMirrorLocked(ctx, path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
 	}
 
 	if err := updateRemoteURL(repo, cloneURL); err != nil {
 		return nil, err
 	}
 
-	if err := fetchRepositoryLocked(repo, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth); err != nil {
+	if err := fetchRepositoryLocked(ctx, repo, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth); err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrFetchFailed, ctx.Err())
+		}
+
 		if !isRefNamespaceError(err) {
 			if reason := corruptionReason(err); reason != CorruptionReasonUnknown {
-				return repairBareMirrorLocked(log, err, reason, path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
+				return repairBareMirrorLocked(ctx, log, err, reason, path, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth)
 			}
 		}
 
@@ -141,7 +155,7 @@ func cloneOrFetchBareMirrorLocked(
 			return nil, fmt.Errorf("%w: %w: %s", ErrFetchFailed, ErrInvalidReference, ref)
 		}
 
-		if deepenErr := deepenBareMirror(repo, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth); deepenErr != nil {
+		if deepenErr := deepenBareMirror(ctx, repo, cloneURL, ref, skipTLSVerify, proxyOpts, auth, depth); deepenErr != nil {
 			return nil, deepenErr
 		}
 	}
@@ -159,7 +173,7 @@ func legacyCheckoutExists(mirrorPath string) bool {
 }
 
 // cloneBareMirrorLocked clones a bare mirror while the caller holds path's lock.
-func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) (*git.Repository, error) {
+func cloneBareMirrorLocked(ctx context.Context, path, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, depth int) (*git.Repository, error) {
 	path = filepath.Clean(path)
 
 	if err := os.MkdirAll(path, filesystem.PermDir); err != nil {
@@ -175,8 +189,8 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 	}
 
 	if IsSSH(url) {
-		err := retrier().Do(func() error {
-			return ssh.AddToKnownHosts(url)
+		err := retrier(ctx).Do(func() error {
+			return ssh.AddToKnownHosts(ctx, url)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to add host to known_hosts: %w", err)
@@ -191,14 +205,14 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 		}
 	}
 
-	repo, err := cloneBareWithRetry(path, opts)
+	repo, err := cloneBareWithRetry(ctx, path, opts)
 	if err != nil && IsSSH(url) && ssh.IsHostKeyMismatchError(err) {
-		if refreshErr := ssh.RefreshKnownHost(url); refreshErr != nil {
+		if refreshErr := ssh.RefreshKnownHost(ctx, url); refreshErr != nil {
 			if !errors.Is(refreshErr, ssh.ErrKnownHostsUserManaged) {
 				return nil, fmt.Errorf("failed to refresh host key after mismatch: %w", refreshErr)
 			}
 		} else {
-			repo, err = cloneBareWithRetry(path, opts)
+			repo, err = cloneBareWithRetry(ctx, path, opts)
 		}
 	}
 
@@ -214,7 +228,7 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 			return nil, fmt.Errorf("failed to recreate directory %s: %w", path, mkdirErr)
 		}
 
-		repo, err = cloneBareWithRetry(path, opts)
+		repo, err = cloneBareWithRetry(ctx, path, opts)
 	}
 
 	if err != nil {
@@ -223,7 +237,7 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 
 	// A clone brings only branches and tags; a pinned commit may be reachable from neither.
 	if plumbing.IsHash(ref) {
-		if err := fetchRepositoryLocked(repo, url, ref, skipTLSVerify, proxyOpts, auth, depth); err != nil {
+		if err := fetchRepositoryLocked(ctx, repo, url, ref, skipTLSVerify, proxyOpts, auth, depth); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
 		}
 	}
@@ -231,7 +245,7 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 	exists, existsErr := fetchedReferenceExistsAfterFetch(repo, ref)
 	if existsErr == nil && !exists {
 		if depth > 0 {
-			if deepenErr := deepenBareMirror(repo, url, ref, skipTLSVerify, proxyOpts, auth, depth); deepenErr != nil {
+			if deepenErr := deepenBareMirror(ctx, repo, url, ref, skipTLSVerify, proxyOpts, auth, depth); deepenErr != nil {
 				return nil, deepenErr
 			}
 
@@ -245,17 +259,21 @@ func cloneBareMirrorLocked(path, url, ref string, skipTLSVerify bool, proxyOpts 
 }
 
 // cloneBareWithRetry attempts a bare clone, retrying on transient errors.
-func cloneBareWithRetry(path string, opts *git.CloneOptions) (*git.Repository, error) {
+func cloneBareWithRetry(ctx context.Context, path string, opts *git.CloneOptions) (*git.Repository, error) {
 	var repo *git.Repository
 
-	err := retrier().Do(func() error {
+	err := retrier(ctx).Do(func() error {
 		var err error
 
-		repo, err = git.PlainClone(path, true, opts)
+		repo, err = git.PlainCloneContext(ctx, path, true, opts)
 
 		return err
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
 		return nil, err
 	}
 
@@ -264,6 +282,7 @@ func cloneBareWithRetry(path string, opts *git.CloneOptions) (*git.Repository, e
 
 // repairBareMirrorLocked re-clones a bare mirror after its fetch reported corruption.
 func repairBareMirrorLocked(
+	ctx context.Context,
 	log *slog.Logger, cause error,
 	reason, path, url, ref string,
 	skipTLSVerify bool, proxyOpts transport.ProxyOptions,
@@ -284,7 +303,7 @@ func repairBareMirrorLocked(
 	// Count deletions, not successful clones. A failed re-clone still counts.
 	notifyMirrorRepairObserver(repository, reason)
 
-	repo, err := cloneBareMirrorLocked(path, url, ref, skipTLSVerify, proxyOpts, auth, depth)
+	repo, err := cloneBareMirrorLocked(ctx, path, url, ref, skipTLSVerify, proxyOpts, auth, depth)
 	if err != nil {
 		return nil, fmt.Errorf("failed to re-clone bare mirror during repair: %w", err)
 	}
@@ -295,11 +314,15 @@ func repairBareMirrorLocked(
 // deepenBareMirror incrementally deepens a shallow bare mirror to resolve an
 // unreachable ref, trying depth×2, depth×4, then a full fetch (depth 0).
 // It mirrors deepenAndCheckout's step sequence without the checkout step.
-func deepenBareMirror(repo *git.Repository, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, currentDepth int) error {
+func deepenBareMirror(ctx context.Context, repo *git.Repository, url, ref string, skipTLSVerify bool, proxyOpts transport.ProxyOptions, auth transport.AuthMethod, currentDepth int) error {
 	steps := []int{currentDepth * 2, currentDepth * 4, 0}
 
 	for _, newDepth := range steps {
-		if err := fetchRepositoryLocked(repo, url, ref, skipTLSVerify, proxyOpts, auth, newDepth); err != nil {
+		if err := fetchRepositoryLocked(ctx, repo, url, ref, skipTLSVerify, proxyOpts, auth, newDepth); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
 			if isRefNamespaceError(err) || isNonRecoverableError(err) {
 				return fmt.Errorf("non-recoverable error during deepen: %w", err)
 			}

@@ -212,7 +212,7 @@ func run() error {
 	}
 
 	configureGitAuth(log.Logger, c)
-	git.SetRetryConfig(c.GitRetryAttempts, c.GitRetryDelay)
+	git.SetSyncConfig(c.GitRetryAttempts, c.GitRetryDelay, c.GitSyncTimeout)
 
 	if err = ssh.ConfigureKnownHostsFile(c.SSHKnownHostsFile); err != nil {
 		return fmt.Errorf("failed to configure SSH known_hosts: %w", err)

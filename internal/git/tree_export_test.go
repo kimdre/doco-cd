@@ -96,7 +96,7 @@ func TestExportTree_FilesDirsAndExecutableBit(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if err := git.ExportTree(dir, repo, head.Hash(), git.ExportOptions{}); err != nil {
+	if err := git.ExportTree(t.Context(), dir, repo, head.Hash(), git.ExportOptions{}); err != nil {
 		t.Fatalf("ExportTree() error = %v", err)
 	}
 
@@ -147,7 +147,7 @@ func TestExportTree_Symlink(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if err := git.ExportTree(dir, repo, head.Hash(), git.ExportOptions{}); err != nil {
+	if err := git.ExportTree(t.Context(), dir, repo, head.Hash(), git.ExportOptions{}); err != nil {
 		t.Fatalf("ExportTree() error = %v", err)
 	}
 
@@ -197,7 +197,7 @@ func TestExportTree_RejectsSymlinkEscapingRootViaTraversal(t *testing.T) {
 
 	dir := t.TempDir()
 
-	err = git.ExportTree(dir, repo, head.Hash(), git.ExportOptions{})
+	err = git.ExportTree(t.Context(), dir, repo, head.Hash(), git.ExportOptions{})
 	if err == nil {
 		t.Fatal("ExportTree() error = nil, want a path traversal error")
 	}
@@ -222,7 +222,7 @@ func TestExportTree_SkipsAbsoluteSymlinkTarget(t *testing.T) {
 	}
 
 	strictDir := t.TempDir()
-	if err := git.ExportTree(strictDir, repo, head.Hash(), git.ExportOptions{}); !errors.Is(err, filesystem.ErrPathTraversal) {
+	if err := git.ExportTree(t.Context(), strictDir, repo, head.Hash(), git.ExportOptions{}); !errors.Is(err, filesystem.ErrPathTraversal) {
 		t.Fatalf("ExportTree() error = %v, want path traversal error by default", err)
 	}
 
@@ -234,7 +234,7 @@ func TestExportTree_SkipsAbsoluteSymlinkTarget(t *testing.T) {
 
 	var logBuf bytes.Buffer
 
-	err = git.ExportTree(dir, repo, head.Hash(), git.ExportOptions{
+	err = git.ExportTree(t.Context(), dir, repo, head.Hash(), git.ExportOptions{
 		Log:                  slog.New(slog.NewTextHandler(&logBuf, nil)),
 		SkipAbsoluteSymlinks: true,
 	})
@@ -284,7 +284,7 @@ func TestExportTree_RejectsSymlinkEscapingRootViaChainedSymlinks(t *testing.T) {
 
 	dir := t.TempDir()
 
-	if err = git.ExportTree(dir, repo, head.Hash(), git.ExportOptions{}); err == nil {
+	if err = git.ExportTree(t.Context(), dir, repo, head.Hash(), git.ExportOptions{}); err == nil {
 		t.Fatal("ExportTree() error = nil, want a path traversal error for chained symlinks")
 	}
 }
@@ -304,7 +304,7 @@ func TestExportTree_AllowsDanglingSymlinkInsideRoot(t *testing.T) {
 
 	dir := t.TempDir()
 
-	if err = git.ExportTree(dir, repo, head.Hash(), git.ExportOptions{}); err != nil {
+	if err = git.ExportTree(t.Context(), dir, repo, head.Hash(), git.ExportOptions{}); err != nil {
 		t.Fatalf("ExportTree() error = %v, want nil for a dangling symlink inside the export directory", err)
 	}
 

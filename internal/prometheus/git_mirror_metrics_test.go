@@ -66,7 +66,7 @@ func setupMetricsMirror(t *testing.T) (string, string) {
 
 	// The first call clones; only the second one fetches into the mirror.
 	for range 2 {
-		if _, err := gitInternal.CloneOrUpdateBareMirror(nil, cloneURL, gitInternal.MainBranch, mirrorPath,
+		if _, err := gitInternal.CloneOrUpdateBareMirror(t.Context(), nil, cloneURL, gitInternal.MainBranch, mirrorPath,
 			false, "", "", false, transport.ProxyOptions{}, 0); err != nil {
 			t.Fatalf("CloneOrUpdateBareMirror() error = %v", err)
 		}
@@ -117,7 +117,7 @@ func TestGitMirrorPacksReportedAfterCloneAndFetch(t *testing.T) {
 		GitMirrorPacks.DeleteLabelValues(gitInternal.GetRepoName(cloneURL))
 		GitMirrorSizeBytes.DeleteLabelValues(gitInternal.GetRepoName(cloneURL))
 
-		if _, err := gitInternal.CloneOrUpdateBareMirror(nil, cloneURL, gitInternal.MainBranch, mirrorPath,
+		if _, err := gitInternal.CloneOrUpdateBareMirror(t.Context(), nil, cloneURL, gitInternal.MainBranch, mirrorPath,
 			false, "", "", false, transport.ProxyOptions{}, 0); err != nil {
 			t.Fatalf("%s: CloneOrUpdateBareMirror() error = %v", operation, err)
 		}

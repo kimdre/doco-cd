@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -72,7 +73,7 @@ type ExportOptions struct {
 // a prior CloneOrUpdateBareMirror call for the reference that named it);
 // ExportTree never fetches to make the top-level commit reachable, only -
 // optionally - to make a submodule's pinned commit reachable in its own mirror.
-func ExportTree(dir string, repo *git.Repository, commit plumbing.Hash, opts ExportOptions) error {
+func ExportTree(jobCtx context.Context, dir string, repo *git.Repository, commit plumbing.Hash, opts ExportOptions) error {
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
@@ -105,7 +106,7 @@ func ExportTree(dir string, repo *git.Repository, commit plumbing.Hash, opts Exp
 		submodules = readGitmodules(tree)
 	}
 
-	if err := exportTree(exportCtx{
+	if err := exportTree(jobCtx, exportCtx{
 		absRoot:         absDir,
 		repo:            repo,
 		parentRemoteURL: parentRemoteURL,
@@ -237,7 +238,7 @@ type exportCtx struct {
 
 // exportTree exports every entry of tree, whose logical location within
 // absRoot is relPath (slash-separated, "" for the root).
-func exportTree(ctx exportCtx, tree *object.Tree, relPath string) error {
+func exportTree(jobCtx context.Context, ctx exportCtx, tree *object.Tree, relPath string) error {
 	for _, entry := range tree.Entries {
 		if err := validateEntryName(entry.Name); err != nil {
 			return fmt.Errorf("tree entry %q: %w", path.Join(relPath, entry.Name), err)
@@ -257,7 +258,7 @@ func exportTree(ctx exportCtx, tree *object.Tree, relPath string) error {
 				return fmt.Errorf("create directory %s: %w", entryRelPath, err)
 			}
 
-			if err := exportTree(ctx, subtree, entryRelPath); err != nil {
+			if err := exportTree(jobCtx, ctx, subtree, entryRelPath); err != nil {
 				return err
 			}
 		case filemode.Submodule:
@@ -292,7 +293,7 @@ func exportTree(ctx exportCtx, tree *object.Tree, relPath string) error {
 				continue
 			}
 
-			if err := exportSubmodule(ctx, target, entry, cfg); err != nil {
+			if err := exportSubmodule(jobCtx, ctx, target, entry, cfg); err != nil {
 				return fmt.Errorf("export submodule %s: %w", entryRelPath, err)
 			}
 		case filemode.Symlink:
@@ -441,7 +442,7 @@ func readGitmodules(tree *object.Tree) map[string]*gitconfig.Submodule {
 
 // exportSubmodule recursively exports the submodule pinned at entry.Hash into
 // target from its own cache mirror, fetching the commit into it if needed.
-func exportSubmodule(ctx exportCtx, target string, entry object.TreeEntry, cfg *gitconfig.Submodule) error {
+func exportSubmodule(jobCtx context.Context, ctx exportCtx, target string, entry object.TreeEntry, cfg *gitconfig.Submodule) error {
 	if cfg == nil || strings.TrimSpace(cfg.URL) == "" {
 		// No (usable) .gitmodules entry for this gitlink - nothing tells us
 		// where to fetch it from, so it stays an empty directory.
@@ -465,7 +466,7 @@ func exportSubmodule(ctx exportCtx, target string, entry object.TreeEntry, cfg *
 	// to the submodule's remote for every new revision of the parent. Only when
 	// the export fails before writing anything, e.g. because the mirror or the
 	// commit is missing, is the mirror fetched and the export retried.
-	nested, started, err := exportSubmoduleTree(ctx, mirrorDir, target, entry, GetRepoName(resolvedURL))
+	nested, started, err := exportSubmoduleTree(jobCtx, ctx, mirrorDir, target, entry, GetRepoName(resolvedURL))
 	if err != nil && !started {
 		// A bare mirror is all this needs: the submodule's tree is read from
 		// its object database (subRepo.CommitObject(...).Tree()) and exported
@@ -477,7 +478,7 @@ func exportSubmodule(ctx exportCtx, target string, entry object.TreeEntry, cfg *
 		// which GitHub App tokens cannot access) must still be fetchable
 		// anonymously from a private parent, and a private one without
 		// credentials is rejected by its remote instead.
-		if _, fetchErr := CloneOrUpdateBareMirror(ctx.opts.Log,
+		if _, fetchErr := CloneOrUpdateBareMirror(jobCtx, ctx.opts.Log,
 			resolvedURL, entry.Hash.String(), mirrorDir,
 			false, ctx.opts.SSHPrivateKey, ctx.opts.SSHPrivateKeyPassphrase,
 			ctx.opts.SkipTLSVerify, ctx.opts.ProxyOptions, ctx.opts.Depth); fetchErr != nil {
@@ -485,7 +486,7 @@ func exportSubmodule(ctx exportCtx, target string, entry object.TreeEntry, cfg *
 		}
 
 		// The fetch already reported the mirror's packfiles.
-		nested, _, err = exportSubmoduleTree(ctx, mirrorDir, target, entry, "")
+		nested, _, err = exportSubmoduleTree(jobCtx, ctx, mirrorDir, target, entry, "")
 	} else if err == nil {
 		ctx.opts.Log.Debug("submodule commit already in mirror, skipped fetch",
 			slog.String("url", resolvedURL),
@@ -497,7 +498,7 @@ func exportSubmodule(ctx exportCtx, target string, entry object.TreeEntry, cfg *
 	}
 
 	for _, sub := range nested {
-		if err := exportSubmodule(sub.ctx, sub.target, sub.entry, sub.cfg); err != nil {
+		if err := exportSubmodule(jobCtx, sub.ctx, sub.target, sub.entry, sub.cfg); err != nil {
 			return fmt.Errorf("export submodule %s: %w", sub.relPath, err)
 		}
 	}
@@ -520,7 +521,7 @@ func exportSubmodule(ctx exportCtx, target string, entry object.TreeEntry, cfg *
 // never holds more than one submodule mirror lock. Nesting them would deadlock
 // on a submodule that references itself, and on submodules that reference each
 // other while exported from two parents at once.
-func exportSubmoduleTree(ctx exportCtx, mirrorDir, target string, entry object.TreeEntry, repository string) ([]deferredSubmodule, bool, error) {
+func exportSubmoduleTree(jobCtx context.Context, ctx exportCtx, mirrorDir, target string, entry object.TreeEntry, repository string) ([]deferredSubmodule, bool, error) {
 	var (
 		nested  []deferredSubmodule
 		started bool
@@ -554,7 +555,7 @@ func exportSubmoduleTree(ctx exportCtx, mirrorDir, target string, entry object.T
 
 		started = true
 
-		if err := exportTree(subCtx, subTree, ""); err != nil {
+		if err := exportTree(jobCtx, subCtx, subTree, ""); err != nil {
 			return err
 		}
 
