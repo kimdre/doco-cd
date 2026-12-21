@@ -248,7 +248,7 @@ func TestGetLatestServiceStatus_IgnoresHookMetadata(t *testing.T) {
 
 			inventory := getServiceStatusFromContainerStatus(project, tt.containers)
 
-			got := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", project)
+			got := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", "", project)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("deployment status = %#v, want %#v", got, tt.want)
 			}
@@ -272,7 +272,7 @@ func TestServiceInventory_IgnoresContainersWithoutServiceLabel(t *testing.T) {
 	}
 
 	inventory := getServiceStatusFromContainerStatus(project, containers)
-	status := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", project)
+	status := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", "", project)
 
 	want := map[Service]ServiceStatus{"app": {Labels: appLabels, Replicas: 1, Containers: 1}}
 	if !reflect.DeepEqual(status.DeployedStatus, want) {
@@ -361,7 +361,7 @@ func TestServiceInventory_IgnoresOneOffContainers(t *testing.T) {
 			t.Parallel()
 
 			inventory := getServiceStatusFromContainerStatus(project, tt.containers)
-			status := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", project)
+			status := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", "", project)
 
 			if !reflect.DeepEqual(status.DeployedStatus, wantStatus) {
 				t.Fatalf("deployed status = %#v, want %#v", status.DeployedStatus, wantStatus)
@@ -455,7 +455,7 @@ func TestGetServiceStatusFromContainerStatus_ExcludesEngineJobRuns(t *testing.T)
 
 	for _, containers := range [][]container.Summary{{engineRun, app}, {app, engineRun}} {
 		inventory := getServiceStatusFromContainerStatus(project, containers)
-		status := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", project)
+		status := getLatestServiceStatus(&sync.Map{}, inventory, "https://github.com/owner/repo.git", "", project)
 
 		want := map[Service]ServiceStatus{"app": {Labels: appLabels, Replicas: 1, Containers: 1}}
 		if !reflect.DeepEqual(status.DeployedStatus, want) {
@@ -496,7 +496,7 @@ func Test_getLatestServiceState(t *testing.T) {
 	t.Parallel()
 
 	cache := &sync.Map{}
-	cache.Store(getDeployStatusCacheKey("github.com/owner/repo", "cache"), deployStatus{
+	cache.Store(getDeployStatusCacheKey("github.com/owner/repo", "", "cache"), deployStatus{
 		ComposeHash: "cache_compose_hash",
 		CommitSHA:   "cache_commit_sha",
 	})
@@ -943,7 +943,7 @@ func Test_getLatestServiceState(t *testing.T) {
 				cache = tt.cache
 			}
 
-			got := getLatestServiceStatus(cache, tt.serviceStatus, tt.repoName, tt.deployName)
+			got := getLatestServiceStatus(cache, tt.serviceStatus, tt.repoName, "", tt.deployName)
 
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("GetLatestServiceState() = %v, want %v", got, tt.want)
@@ -1015,7 +1015,7 @@ services:
 		}),
 	)
 
-	latest, err := GetLatestDeployStatus(ctx, stack.Client, resolveTestSwarmMode(ctx, t, stack.Client), repoName, stackName)
+	latest, err := GetLatestDeployStatus(ctx, stack.Client, resolveTestSwarmMode(ctx, t, stack.Client), repoName, "", stackName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1144,7 +1144,7 @@ services:
 
 	dockerClient := dockerCli.Client()
 
-	latest, err := GetLatestDeployStatus(ctx, dockerClient, resolveTestSwarmMode(ctx, t, dockerClient), repoName, stackName)
+	latest, err := GetLatestDeployStatus(ctx, dockerClient, resolveTestSwarmMode(ctx, t, dockerClient), repoName, "", stackName)
 	if err != nil {
 		t.Fatal(err)
 	}

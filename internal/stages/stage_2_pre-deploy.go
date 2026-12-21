@@ -325,7 +325,7 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 	}
 
 	deployedState, err := measurePreDeployOperation(stageLog, "deployed_state_lookup", func() (docker.LatestServiceStatus, error) {
-		return docker.GetLatestDeployStatus(ctx, s.Docker.Cmd.Client(), s.Docker.SwarmMode, s.Repository.Name, s.DeployConfig.Name)
+		return docker.GetLatestDeployStatus(ctx, s.Docker.Cmd.Client(), s.Docker.SwarmMode, s.Repository.Name, s.DeployConfig.Context, s.DeployConfig.Name)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to get latest state from deployed services: %w", err)

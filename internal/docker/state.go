@@ -17,16 +17,18 @@ type deployStatus struct {
 // so we need to the cache the deployment status after successful deployment
 // https://github.com/kimdre/doco-cd/issues/1262
 
-// map[repoName:deployName]deployStatus
+// map[repoName:contextName:deployName]deployStatus
 // repoName should use git.RepoName() function to get host/owner/repo, e.g., github.com/kimdre/doco-cd.
 var deployStatusCache sync.Map
 
-func getDeployStatusCacheKey(repoName string, deployName string) string {
-	return strings.Join([]string{repoName, deployName}, ":")
+// getDeployStatusCacheKey keys the cache per Docker context as well, because
+// stacks with the same name may be deployed to different contexts.
+func getDeployStatusCacheKey(repoName, contextName, deployName string) string {
+	return strings.Join([]string{repoName, NormalizeContextName(contextName), deployName}, ":")
 }
 
-func getDeployStatusFromCache(cacheMap *sync.Map, repoName string, deployName string) (deployStatus, bool) {
-	if value, ok := cacheMap.Load(getDeployStatusCacheKey(repoName, deployName)); ok {
+func getDeployStatusFromCache(cacheMap *sync.Map, repoName, contextName, deployName string) (deployStatus, bool) {
+	if value, ok := cacheMap.Load(getDeployStatusCacheKey(repoName, contextName, deployName)); ok {
 		if status, valid := value.(deployStatus); valid {
 			return status, true
 		}
@@ -37,14 +39,14 @@ func getDeployStatusFromCache(cacheMap *sync.Map, repoName string, deployName st
 
 // RecordDeployStatus lets a successor record the deploy status of a handover it
 // finished on behalf of the process that started it.
-func RecordDeployStatus(repoName, stack, commitSHA, composeHash string) {
+func RecordDeployStatus(repoName, contextName, stack, commitSHA, composeHash string) {
 	if repoName == "" || stack == "" {
 		return
 	}
 
-	setDeployStatusToCache(repoName, stack, deployStatus{CommitSHA: commitSHA, ComposeHash: composeHash})
+	setDeployStatusToCache(repoName, contextName, stack, deployStatus{CommitSHA: commitSHA, ComposeHash: composeHash})
 }
 
-func setDeployStatusToCache(repoName string, deployName string, status deployStatus) {
-	deployStatusCache.Store(getDeployStatusCacheKey(repoName, deployName), status)
+func setDeployStatusToCache(repoName, contextName, deployName string, status deployStatus) {
+	deployStatusCache.Store(getDeployStatusCacheKey(repoName, contextName, deployName), status)
 }

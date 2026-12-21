@@ -303,7 +303,7 @@ func finalizeAsSuccessor(
 		return fmt.Errorf("%w: %w", errSelfUpdateReportPending, err)
 	}
 
-	docker.RecordDeployStatus(record.Source.RepoName, record.Stack, record.Source.CommitSHA, record.Source.ProjectHash)
+	docker.RecordDeployStatus(record.Source.RepoName, record.Context, record.Stack, record.Source.CommitSHA, record.Source.ProjectHash)
 
 	if err := store.ClearPoison(record.Context, record.Stack); err != nil {
 		log.Warn("self-update: failed to clear the poison entry", logger.ErrAttr(err))
