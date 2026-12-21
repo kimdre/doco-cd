@@ -731,6 +731,10 @@ func TestRetryOCIAndMissingResourcePreDeployAreGated(t *testing.T) {
 				t.Fatalf("original attempt: %v", err)
 			}
 
+			if got := sm.DeployState.Decision; got.Action != DecisionDeploy || !slices.Equal(got.Reasons, []DeploymentReason{{Code: ReasonInitialDeployment}}) {
+				t.Fatalf("unexpected initial decision: %+v", got)
+			}
+
 			sm.retryAttempt.Start()
 			sm.recordDeploymentFailure(StageDeploy, errors.New("broken"))
 			sm.Docker.Project = nil
@@ -739,6 +743,10 @@ func TestRetryOCIAndMissingResourcePreDeployAreGated(t *testing.T) {
 			err = sm.RunPreDeployStage(t.Context(), sm.Log, stack)
 			if !errors.Is(err, ErrRetrySuppressed) {
 				t.Fatalf("%s with no runtime resources bypassed retry gate: %v", source, err)
+			}
+
+			if got := sm.DeployState.Decision; got.Action != DecisionSkip || !slices.Equal(got.Reasons, []DeploymentReason{{Code: ReasonRetrySuppressed}}) {
+				t.Fatalf("suppression retained the previous deployment decision: %+v", got)
 			}
 		})
 	}
@@ -842,6 +850,13 @@ func TestRetryReadinessPreDeployConvergesUnchangedSource(t *testing.T) {
 					sm.Docker.ProjectHash = ""
 					if err := sm.RunPreDeployStage(t.Context(), sm.Log, stack); err != nil {
 						t.Fatalf("unchanged failed %s deployment was skipped or suppressed: %v", source, err)
+					}
+
+					got := sm.DeployState.Decision
+					if got.Action != DecisionDeploy || !slices.Contains(got.Reasons, DeploymentReason{Code: ReasonPreviousDeploymentFailed}) ||
+						slices.Contains(got.Reasons, DeploymentReason{Code: ReasonForceRecreate}) != tc.force ||
+						slices.Contains(got.Reasons, DeploymentReason{Code: ReasonAutoDiscoveryChanged, Service: "web"}) != tc.configDrift {
+						t.Fatalf("unexpected retry decision: %+v", got)
 					}
 
 					if !slices.EqualFunc(sm.DeployState.changedServices, tc.wantChanges, func(a, b docker.Change) bool {

@@ -42,7 +42,7 @@ func TestWaitingWebhookDoesNotHoldDeploymentSlots(t *testing.T) {
 		done := make(chan error, 1)
 
 		go func() {
-			_, err := manager.handleOneDeploy(ctx, req, req.Logger, cli, false, dc, nil, nil, nil)
+			_, err := manager.handleOneDeploy(ctx, req, req.Logger, cli, false, &stackResult{config: dc}, nil, nil, nil)
 			done <- err
 		}()
 
@@ -64,7 +64,7 @@ func TestWaitingWebhookDoesNotHoldDeploymentSlots(t *testing.T) {
 		pollCtx, cancelPoll := context.WithTimeout(t.Context(), time.Second)
 		defer cancelPoll()
 
-		if _, err := manager.handleOneDeploy(pollCtx, poll, poll.Logger, cli, false, dc, nil, nil, nil); !errors.Is(err, stages.ErrStackLocked) {
+		if _, err := manager.handleOneDeploy(pollCtx, poll, poll.Logger, cli, false, &stackResult{config: dc}, nil, nil, nil); !errors.Is(err, stages.ErrStackLocked) {
 			t.Fatalf("poll returned %v, want ErrStackLocked", err)
 		}
 

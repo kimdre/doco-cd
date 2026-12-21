@@ -363,6 +363,10 @@ func TestPauseSkipsUnavailableContextAndDestructionBeforeDocker(t *testing.T) {
 	if !errors.Is(err, stages.ErrDeploymentPaused) || len(results) != 1 {
 		t.Fatalf("paused request attempted Docker work: results=%v, err=%v", results, err)
 	}
+
+	if got := results[0].decision; got.Action != stages.DecisionSkip || len(got.Reasons) != 1 || got.Reasons[0].Code != stages.ReasonPaused {
+		t.Fatalf("unexpected pause decision: %+v", got)
+	}
 }
 
 func TestPauseEmptyDiscoveryRootDoesNotResolveDocker(t *testing.T) {

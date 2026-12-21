@@ -226,6 +226,11 @@ func hasChangedBuildFiles(pathChanged func(string) bool, project *types.Project,
 // from, because it was removed or published again since.
 const ChangeTypeStaleArtifact = "stale_artifact"
 
+const (
+	ChangeTypeConfigs = string(changeScopeConfigs)
+	ChangeTypeSecrets = string(changeScopeSecrets)
+)
+
 type Change struct {
 	Type     string
 	Services []string

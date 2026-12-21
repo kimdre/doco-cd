@@ -27,6 +27,8 @@ import (
 	sourcecache "github.com/kimdre/doco-cd/internal/source/cache"
 )
 
+const autoDiscoveryLabelChange = "auto_discovery_config_label"
+
 // shouldSkipDeployment reports whether a deployment can be skipped because nothing changed.
 //
 // Changes that are excluded from recreation with recreate.ignore still require a deployment in
@@ -115,21 +117,25 @@ func autoDiscoveryConfigLabelDriftServices(deployedStatus map[docker.Service]doc
 	return affected, firstObserved
 }
 
-func shouldSkipOCIDeployment(forceRecreate bool, deployedDigest, resolvedDigest, deployedProjectHash, resolvedProjectHash string) bool {
-	if forceRecreate {
-		return false
-	}
+type ociComparison struct {
+	digestChanged, projectChanged, missingMetadata bool
+}
 
+func compareOCI(deployedDigest, resolvedDigest, deployedProjectHash, resolvedProjectHash string) ociComparison {
 	deployedDigest = strings.TrimSpace(deployedDigest)
 	resolvedDigest = strings.TrimSpace(resolvedDigest)
 	deployedProjectHash = strings.TrimSpace(deployedProjectHash)
 	resolvedProjectHash = strings.TrimSpace(resolvedProjectHash)
 
-	if deployedDigest == "" || resolvedDigest == "" || deployedProjectHash == "" || resolvedProjectHash == "" {
-		return false
+	return ociComparison{
+		digestChanged:   deployedDigest != resolvedDigest,
+		projectChanged:  deployedProjectHash != resolvedProjectHash,
+		missingMetadata: deployedDigest == "" || resolvedDigest == "" || deployedProjectHash == "" || resolvedProjectHash == "",
 	}
+}
 
-	return deployedDigest == resolvedDigest && deployedProjectHash == resolvedProjectHash
+func (c ociComparison) canSkip(forceRecreate bool) bool {
+	return !forceRecreate && !c.missingMetadata && !c.digestChanged && !c.projectChanged
 }
 
 // shouldRecoverFromMissingDeployedCommit checks if the error indicates that the deployed commit is no longer reachable
@@ -254,11 +260,20 @@ func measurePreDeployOperation[T any](
 	return value, err
 }
 
-func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Logger, stack *docker.LockedStack) error {
+func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Logger, stack *docker.LockedStack) (result error) {
 	s.Stages.PreDeploy.StartedAt = time.Now()
+
+	var decision DeploymentDecision
 
 	defer func() {
 		s.Stages.PreDeploy.FinishedAt = time.Now()
+		if result != nil {
+			s.DeployState.Decision = SkipDecision(result)
+			return
+		}
+
+		decision.finalize()
+		s.DeployState.Decision = decision
 	}()
 
 	if s.Docker.SwarmMode {
@@ -412,6 +427,27 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 		return skipDeployment(SkipReasonNoChanges, "")
 	}
 
+	if s.DeployState.modeMigrationNeeded {
+		decision.add(ReasonDeploymentModeChanged)
+	}
+
+	if s.DeployConfig.ForceRecreate {
+		decision.add(ReasonForceRecreate)
+	}
+
+	if retryAfterFailure {
+		decision.add(ReasonPreviousDeploymentFailed)
+	}
+
+	if strings.TrimSpace(deployedState.GetDeploymentCommitSHA()) == "" {
+		switch {
+		case len(deployedState.DeployedStatus) > 0:
+			decision.add(ReasonMissingMetadata)
+		case !s.DeployState.modeMigrationNeeded && !retryAfterFailure:
+			decision.add(ReasonInitialDeployment)
+		}
+	}
+
 	if s.Repository.Source == config.SourceTypeOCI {
 		deployedDigest := deployedState.GetDeploymentCommitSHA()
 		resolvedDigest := s.Repository.Revision
@@ -424,8 +460,9 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			return err
 		}
 
+		comparison := compareOCI(deployedDigest, resolvedDigest, deployedProjectHash, resolvedProjectHash)
 		if !s.DeployState.modeMigrationNeeded &&
-			shouldSkipOCIDeployment(s.DeployConfig.ForceRecreate, deployedDigest, resolvedDigest, deployedProjectHash, resolvedProjectHash) &&
+			comparison.canSkip(s.DeployConfig.ForceRecreate) &&
 			!autoDiscoveryConfigChanged &&
 			!retryAfterFailure &&
 			len(staleArtifacts) == 0 {
@@ -446,13 +483,25 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			slog.String("resolved_digest", strings.TrimSpace(resolvedDigest)),
 			slog.String("deployed_project_hash", strings.TrimSpace(deployedProjectHash)),
 			slog.String("resolved_project_hash", strings.TrimSpace(resolvedProjectHash)),
-			slog.Bool("digest_changed", strings.TrimSpace(deployedDigest) != strings.TrimSpace(resolvedDigest)),
-			slog.Bool("project_changed", strings.TrimSpace(deployedProjectHash) != strings.TrimSpace(resolvedProjectHash)),
+			slog.Bool("digest_changed", comparison.digestChanged),
+			slog.Bool("project_changed", comparison.projectChanged),
 		)
+
+		if strings.TrimSpace(deployedDigest) != "" {
+			if comparison.digestChanged && strings.TrimSpace(resolvedDigest) != "" {
+				decision.add(ReasonArtifactDigestChanged)
+			}
+
+			if comparison.missingMetadata {
+				decision.add(ReasonMissingMetadata)
+			} else if comparison.projectChanged {
+				decision.add(ReasonProjectChanged)
+			}
+		}
 
 		if autoDiscoveryConfigChanged {
 			s.DeployState.changedServices = append(s.DeployState.changedServices, docker.Change{
-				Type:     "auto_discovery_config_label",
+				Type:     autoDiscoveryLabelChange,
 				Services: autoDiscoveryDriftServices,
 			})
 		}
@@ -467,6 +516,8 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 		if len(staleArtifacts) > 0 {
 			s.DeployState.changedServices = append(s.DeployState.changedServices, staleArtifactChange(staleArtifacts))
 		}
+
+		decision.recordChanges(s.DeployState.changedServices, docker.IgnoredInfo{}, s.Docker.SwarmMode, nil)
 
 		return s.prepareDeploymentRetry(ctx, stageLog)
 	}
@@ -528,6 +579,7 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			imagesChanged = len(imageChangedServices) > 0
 
 			if imagesChanged {
+				decision.add(ReasonImageDigestChanged, imageChangedServices...)
 				stageLog.Debug("deployed image digests differ from registry, proceeding with deployment",
 					slog.Any("services", imageChangedServices))
 			} else {
@@ -539,6 +591,12 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 
 		composeChanged := newHash != curProjectHash
 		if composeChanged {
+			if curProjectHash == "" {
+				decision.add(ReasonMissingMetadata)
+			} else {
+				decision.add(ReasonProjectChanged)
+			}
+
 			stageLog.Debug("compose project has changed, proceeding with deployment", slog.String("new_hash", newHash), slog.String("old_hash", curProjectHash))
 		}
 
@@ -591,6 +649,8 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 						slog.String("reason", err.Error()),
 					)
 
+					decision.add(ReasonMissingCommit)
+
 					composeChanged = true
 
 					return nil
@@ -633,7 +693,7 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 
 		if autoDiscoveryConfigChanged {
 			changedServices = append(changedServices, docker.Change{
-				Type:     "auto_discovery_config_label",
+				Type:     autoDiscoveryLabelChange,
 				Services: autoDiscoveryDriftServices,
 			})
 		}
@@ -687,6 +747,8 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 
 			return skipDeployment(SkipReasonNoChanges, "")
 		}
+
+		decision.recordChanges(changedServices, ignoredInfo, s.Docker.SwarmMode, mismatchServices)
 
 		// The digest comparison above only runs under force_image_pull, but a tag bump in
 		// the deploy config moves images too and its services are knowable without any
