@@ -40,10 +40,6 @@ type v4ListResponse struct {
 	Imports []v4Import `json:"imports"`
 }
 
-type v4RetrieveResponse struct {
-	Secret v4Secret `json:"secret"`
-}
-
 type v4ErrorResponse struct {
 	Message string `json:"message"`
 }
@@ -81,23 +77,33 @@ func (s v4Secret) toModel() models.Secret {
 	}
 }
 
-func mergeImportedSecrets(secrets []v4Secret, imports []v4Import) []models.Secret {
+// effectiveListedName returns the destination-relative name used to merge native and imported secrets.
+func effectiveListedName(folder string, recursive bool, secret v4Secret) string {
+	if sub, ok := relativeFolder(folder, secret.SecretPath); recursive && ok && sub != "" {
+		return sub + "/" + secret.SecretKey
+	}
+
+	return secret.SecretKey
+}
+
+func mergeImportedSecrets(folder string, recursive bool, secrets []v4Secret, imports []v4Import) []models.Secret {
 	out := make([]models.Secret, 0, len(secrets))
 	seen := make(map[string]struct{}, len(secrets))
 
 	for _, secret := range secrets {
 		out = append(out, secret.toModel())
-		seen[secret.SecretKey] = struct{}{}
+		seen[effectiveListedName(folder, recursive, secret)] = struct{}{}
 	}
 
 	for _, importBlock := range imports {
 		for _, secret := range importBlock.Secrets {
-			if _, exists := seen[secret.SecretKey]; exists {
+			name := effectiveListedName(folder, recursive, secret)
+			if _, exists := seen[name]; exists {
 				continue
 			}
 
 			out = append(out, secret.toModel())
-			seen[secret.SecretKey] = struct{}{}
+			seen[name] = struct{}{}
 		}
 	}
 
@@ -140,25 +146,23 @@ func (p *Provider) listSecretsV4(ctx context.Context, projectID, environment, se
 		return nil, err
 	}
 
-	return mergeImportedSecrets(payload.Secrets, payload.Imports), nil
+	return mergeImportedSecrets(secretPath, recursive, payload.Secrets, payload.Imports), nil
 }
 
+// getSecretV4 reads one secret through the v4 list API so imported references use relative expansion.
 func (p *Provider) getSecretV4(ctx context.Context, projectID, environment, secretPath, secretName string) (models.Secret, error) {
-	query := url.Values{}
-	query.Set("projectId", projectID)
-	query.Set("environment", environment)
-	query.Set("secretPath", secretPath)
-	query.Set("type", "shared")
-	query.Set("expandSecretReferences", "true")
-	query.Set("includeImports", "true")
-	query.Set("viewSecretValue", "true")
-
-	var payload v4RetrieveResponse
-	if err := p.doV4(ctx, "/v4/secrets/"+url.PathEscape(secretName), query, &payload); err != nil {
+	secrets, err := p.listSecretsV4(ctx, projectID, environment, secretPath, false)
+	if err != nil {
 		return models.Secret{}, err
 	}
 
-	return payload.Secret.toModel(), nil
+	for _, secret := range secrets {
+		if secret.SecretKey == secretName {
+			return secret, nil
+		}
+	}
+
+	return models.Secret{}, fmt.Errorf("infisical secret %q not found", secretName)
 }
 
 func (p *Provider) doV4(ctx context.Context, path string, query url.Values, dest any) error {
@@ -200,7 +204,7 @@ func (p *Provider) doV4(ctx context.Context, path string, query url.Values, dest
 		return errors.New("infisical v4 response exceeds size limit")
 	}
 
-	if resp.StatusCode == http.StatusNotFound && isV4RouteMissing(body) {
+	if resp.StatusCode == http.StatusNotFound && isV4RouteMissing(body, req.URL.Path) {
 		return errV4Unavailable
 	}
 
@@ -215,10 +219,11 @@ func (p *Provider) doV4(ctx context.Context, path string, query url.Values, dest
 	return nil
 }
 
-func isV4RouteMissing(body []byte) bool {
-	lower := strings.ToLower(string(body))
+func isV4RouteMissing(body []byte, requestPath string) bool {
+	message := strings.ToLower(v4ErrorMessage(body))
+	want := "route get:" + strings.ToLower(requestPath) + " not found"
 
-	return strings.Contains(lower, "route") && strings.Contains(lower, "not found")
+	return strings.Contains(message, want)
 }
 
 func v4ErrorMessage(body []byte) string {

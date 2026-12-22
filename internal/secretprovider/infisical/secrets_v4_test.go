@@ -31,18 +31,22 @@ type fakeSecrets struct {
 	listResult     infisical.ListSecretsResult
 	listErr        error
 	listOptions    infisical.ListSecretsOptions
+	listCalls      int
 	retrieveSecret models.Secret
 	retrieveErr    error
 	retrieveOpts   infisical.RetrieveSecretOptions
+	retrieveCalls  int
 }
 
 func (f *fakeSecrets) ListSecrets(options infisical.ListSecretsOptions) (infisical.ListSecretsResult, error) {
+	f.listCalls++
 	f.listOptions = options
 
 	return f.listResult, f.listErr
 }
 
 func (f *fakeSecrets) Retrieve(options infisical.RetrieveSecretOptions) (models.Secret, error) {
+	f.retrieveCalls++
 	f.retrieveOpts = options
 
 	return f.retrieveSecret, f.retrieveErr
@@ -87,6 +91,46 @@ func TestNormalizeAPIURL(t *testing.T) {
 
 			if got := normalizeAPIURL(tt.in); got != tt.want {
 				t.Errorf("normalizeAPIURL(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsV4RouteMissing(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		body        string
+		requestPath string
+		want        bool
+	}{
+		{
+			name:        "missing list route",
+			body:        `{"message":"Route GET:/api/v4/secrets not found","error":"Not Found","statusCode":404}`,
+			requestPath: "/api/v4/secrets",
+			want:        true,
+		},
+		{
+			name:        "missing secret named ROUTE",
+			body:        `{"message":"Secret with name 'ROUTE' not found"}`,
+			requestPath: "/api/v4/secrets",
+			want:        false,
+		},
+		{
+			name:        "different endpoint",
+			body:        `{"message":"Route GET:/api/v4/secrets/ROUTE not found"}`,
+			requestPath: "/api/v4/secrets",
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isV4RouteMissing([]byte(tt.body), tt.requestPath); got != tt.want {
+				t.Errorf("isV4RouteMissing() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -221,6 +265,41 @@ func TestProvider_GetSecretsByPath_Recursive(t *testing.T) {
 	}
 }
 
+func TestProvider_GetSecretsByPath_RecursiveKeepsImportedKey(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertV4ListRequest(t, r, "/apps", true)
+
+		writeJSON(t, w, v4ListResponse{
+			Secrets: []v4Secret{
+				{SecretKey: "DB_HOST", SecretValue: "sub-host", SecretPath: "/apps/sub"},
+			},
+			Imports: []v4Import{{
+				Secrets: []v4Secret{
+					{SecretKey: "DB_HOST", SecretValue: "imported-host", SecretPath: "/shared"},
+				},
+			}},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	provider := newTestProvider(server.URL, &fakeClient{auth: &fakeAuth{token: testAccessToken}})
+
+	got, err := provider.GetSecretsByPath(t.Context(), "proj:prod:/apps/", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := map[string]string{
+		"sub/DB_HOST": "sub-host",
+		"DB_HOST":     "imported-host",
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("GetSecretsByPath() = %v, want %v", got, want)
+	}
+}
+
 func TestProvider_GetSecretsByPath_FallbackToSDK(t *testing.T) {
 	t.Parallel()
 
@@ -253,6 +332,37 @@ func TestProvider_GetSecretsByPath_FallbackToSDK(t *testing.T) {
 	}
 }
 
+func TestProvider_GetSecretsByPath_MissingRouteNamedSecret(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Secret with name 'ROUTE' not found"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	fake := &fakeSecrets{listResult: infisical.ListSecretsResult{Secrets: []models.Secret{
+		{SecretKey: "ROUTE", SecretValue: "sdk-value", SecretPath: "/apps"},
+	}}}
+	provider := newTestProvider(server.URL, &fakeClient{
+		auth:    &fakeAuth{token: testAccessToken},
+		secrets: fake,
+	})
+
+	_, err := provider.GetSecretsByPath(t.Context(), "proj:prod:/apps", false)
+	if err == nil {
+		t.Fatal("expected missing secret error")
+	}
+
+	if !strings.Contains(err.Error(), "Secret with name 'ROUTE' not found") {
+		t.Errorf("error = %v, want missing ROUTE secret", err)
+	}
+
+	if fake.listCalls != 0 {
+		t.Errorf("SDK ListSecrets calls = %d, want 0", fake.listCalls)
+	}
+}
+
 func TestProvider_GetSecretsByPath_ListError(t *testing.T) {
 	t.Parallel()
 
@@ -278,25 +388,17 @@ func TestProvider_GetSecret_V4(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v4/secrets/IMPORTED" {
-			t.Errorf("path = %q", r.URL.Path)
-		}
+		assertV4ListRequest(t, r, "/apps", false)
 
-		if got := r.Header.Get("Authorization"); got != "Bearer "+testAccessToken {
-			t.Errorf("Authorization = %q", got)
-		}
-
-		query := r.URL.Query()
-		if query.Get("projectId") != "proj" || query.Get("environment") != "prod" || query.Get("secretPath") != "/apps" {
-			t.Errorf("unexpected query: %s", r.URL.RawQuery)
-		}
-
-		if query.Get("expandSecretReferences") != "true" || query.Get("includeImports") != "true" || query.Get("viewSecretValue") != "true" || query.Get("type") != "shared" {
-			t.Errorf("unexpected expansion flags: %s", r.URL.RawQuery)
-		}
-
-		writeJSON(t, w, v4RetrieveResponse{
-			Secret: v4Secret{SecretKey: "IMPORTED", SecretValue: "expanded", SecretPath: "/apps"},
+		writeJSON(t, w, v4ListResponse{
+			Secrets: []v4Secret{
+				{SecretKey: "SOURCE", SecretValue: "dest-host", SecretPath: "/apps"},
+			},
+			Imports: []v4Import{{
+				Secrets: []v4Secret{
+					{SecretKey: "IMPORTED", SecretValue: "dest-host", SecretPath: "/shared"},
+				},
+			}},
 		})
 	}))
 	t.Cleanup(server.Close)
@@ -308,8 +410,80 @@ func TestProvider_GetSecret_V4(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if got != "expanded" {
-		t.Errorf("GetSecret() = %q, want expanded", got)
+	if got != "dest-host" {
+		t.Errorf("GetSecret() = %q, want dest-host", got)
+	}
+
+	listed, err := provider.GetSecretsByPath(t.Context(), "proj:prod:/apps", false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if listed["IMPORTED"] != got {
+		t.Errorf("GetSecretsByPath()[IMPORTED] = %q, GetSecret() = %q", listed["IMPORTED"], got)
+	}
+}
+
+func TestProvider_GetSecret_MissingKey(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertV4ListRequest(t, r, "/apps", false)
+
+		writeJSON(t, w, v4ListResponse{
+			Secrets: []v4Secret{
+				{SecretKey: "SOURCE", SecretValue: "dest-host", SecretPath: "/apps"},
+			},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	fake := &fakeSecrets{retrieveSecret: models.Secret{SecretKey: "ROUTE", SecretValue: "sdk-value"}}
+	provider := newTestProvider(server.URL, &fakeClient{
+		auth:    &fakeAuth{token: testAccessToken},
+		secrets: fake,
+	})
+
+	_, err := provider.GetSecret(t.Context(), "proj:prod:/apps/ROUTE")
+	if err == nil {
+		t.Fatal("expected missing secret error")
+	}
+
+	if !strings.Contains(err.Error(), `infisical secret "ROUTE" not found`) {
+		t.Errorf("error = %v, want missing ROUTE secret", err)
+	}
+
+	if fake.retrieveCalls != 0 {
+		t.Errorf("SDK Retrieve calls = %d, want 0", fake.retrieveCalls)
+	}
+}
+
+func TestProvider_GetSecret_MissingRouteNamedSecret(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Secret with name 'ROUTE' not found"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	fake := &fakeSecrets{retrieveSecret: models.Secret{SecretKey: "ROUTE", SecretValue: "sdk-value"}}
+	provider := newTestProvider(server.URL, &fakeClient{
+		auth:    &fakeAuth{token: testAccessToken},
+		secrets: fake,
+	})
+
+	_, err := provider.GetSecret(t.Context(), "proj:prod:/apps/ROUTE")
+	if err == nil {
+		t.Fatal("expected missing secret error")
+	}
+
+	if !strings.Contains(err.Error(), "Secret with name 'ROUTE' not found") {
+		t.Errorf("error = %v, want missing ROUTE secret", err)
+	}
+
+	if fake.retrieveCalls != 0 {
+		t.Errorf("SDK Retrieve calls = %d, want 0", fake.retrieveCalls)
 	}
 }
 
@@ -318,7 +492,7 @@ func TestProvider_GetSecret_FallbackToSDK(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"message":"Route GET:/api/v4/secrets/DB_PASSWORD not found"}`))
+		_, _ = w.Write([]byte(`{"message":"Route GET:/api/v4/secrets not found"}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -346,9 +520,15 @@ func TestProvider_GetSecret_FallbackToSDK(t *testing.T) {
 func TestProvider_GetSecret_UnresolvedReference(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(t, w, v4RetrieveResponse{
-			Secret: v4Secret{SecretKey: "IMPORTED", SecretValue: "${SOURCE}"},
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertV4ListRequest(t, r, "/apps", false)
+
+		writeJSON(t, w, v4ListResponse{
+			Imports: []v4Import{{
+				Secrets: []v4Secret{
+					{SecretKey: "IMPORTED", SecretValue: "${SOURCE}", SecretPath: "/shared"},
+				},
+			}},
 		})
 	}))
 	t.Cleanup(server.Close)
