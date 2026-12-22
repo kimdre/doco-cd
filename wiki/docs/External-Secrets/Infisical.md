@@ -60,7 +60,7 @@ external_secrets_paths:
 
 - Without a folder, the root folder (`/`) of the environment is used.
 - With `recursive: true`, secrets in sub folders are included. Their variable names contain the sub folder name, for example `MYAPP_SUB_KEY` for the secret `KEY` in `/myapp/sub/`.
-- [Infisical secret references][infisical-secret-reference-docs] in values are expanded by Infisical. If a value still contains a reference expression afterwards, the deployment fails, as described [below](#infisical-secret-references).
+- [Infisical secret references][infisical-secret-reference-docs] in values are expanded by Infisical. Imported local references such as `${DB_HOST}` resolve against the destination folder first, matching the Infisical UI. If a value still contains a reference expression afterwards, the deployment fails, as described [below](#infisical-secret-references).
 - The machine identity needs read access to the folder and to the secrets in it.
 
 ## Infisical secret references
@@ -82,7 +82,9 @@ external_secrets:
   DATABASE_URL: 0db45926-c97c-40d4-a3aa-fefd5d5fb492:prod:DATABASE_URL
 ```
 
-Infisical resolves `${DB_HOST}`server-side before doco-cd injects `DATABASE_URL` into the Compose project.
+Infisical resolves `${DB_HOST}` server-side before doco-cd injects `DATABASE_URL` into the Compose project.
+When a folder imports secrets from another environment, a local reference such as `${DB_HOST}` is resolved against the destination folder first and only then against the import source.
+This is the same relative resolution the Infisical UI uses.
 
 !!! warning "Validate reference permissions"
     Infisical secret-reference expansion requires access to every secret in the reference chain. 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -38,7 +39,9 @@ var ErrUnresolvedSecretReference = errors.New("secret value contains an unresolv
 var secretReferencePattern = regexp.MustCompile(`\$\{[A-Za-z0-9\-_.@]+}`)
 
 type Provider struct {
-	Client infisical.InfisicalClientInterface
+	Client     infisical.InfisicalClientInterface
+	siteURL    string
+	httpClient *http.Client
 }
 
 // Name returns the name of the secret provider.
@@ -53,7 +56,11 @@ func NewProvider(ctx context.Context, siteUrl, clientId, clientSecret string) (*
 		AutoTokenRefresh: new(true),
 	})
 
-	provider := &Provider{Client: client}
+	provider := &Provider{
+		Client:     client,
+		siteURL:    normalizeAPIURL(siteUrl),
+		httpClient: newHTTPClient(),
+	}
 
 	// Perform login with the provided access token
 	_, err := client.Auth().UniversalAuthLogin(clientId, clientSecret)
@@ -65,20 +72,13 @@ func NewProvider(ctx context.Context, siteUrl, clientId, clientSecret string) (*
 }
 
 // GetSecret retrieves a secret value from the Secrets Manager using the provided secret ID.
-func (p *Provider) GetSecret(_ context.Context, ref string) (string, error) {
+func (p *Provider) GetSecret(ctx context.Context, ref string) (string, error) {
 	projectId, env, key, path, err := parseSecretReference(ref)
 	if err != nil {
 		return "", err
 	}
 
-	secret, err := p.Client.Secrets().Retrieve(infisical.RetrieveSecretOptions{
-		SecretKey:              key,
-		Environment:            env,
-		ProjectID:              projectId,
-		SecretPath:             path,
-		ExpandSecretReferences: true,
-		IncludeImports:         true,
-	})
+	secret, err := p.retrieveSecret(ctx, projectId, env, path, key)
 	if err != nil {
 		return "", err
 	}
@@ -88,6 +88,30 @@ func (p *Provider) GetSecret(_ context.Context, ref string) (string, error) {
 	}
 
 	return secret.SecretValue, nil
+}
+
+func (p *Provider) retrieveSecret(ctx context.Context, projectID, environment, secretPath, secretName string) (models.Secret, error) {
+	secret, err := p.getSecretV4(ctx, projectID, environment, secretPath, secretName)
+	if err == nil {
+		return secret, nil
+	}
+
+	if !errors.Is(err, errV4Unavailable) {
+		return models.Secret{}, err
+	}
+
+	if p.Client == nil {
+		return models.Secret{}, err
+	}
+
+	return p.Client.Secrets().Retrieve(infisical.RetrieveSecretOptions{
+		SecretKey:              secretName,
+		Environment:            environment,
+		ProjectID:              projectID,
+		SecretPath:             secretPath,
+		ExpandSecretReferences: true,
+		IncludeImports:         true,
+	})
 }
 
 // GetSecrets retrieves multiple secrets from Secrets Manager using the provided list of secret IDs.
@@ -143,15 +167,37 @@ func (p *Provider) GetSecrets(ctx context.Context, refs []string) (map[string]st
 // The path format is "projectId:env:[/some/path/]". Without a folder, the root folder is used.
 // With recursive set, secrets of all sub folders are included and their names contain the
 // relative folder path (for example "sub/KEY").
-func (p *Provider) GetSecretsByPath(_ context.Context, path string, recursive bool) (map[string]string, error) {
+func (p *Provider) GetSecretsByPath(ctx context.Context, path string, recursive bool) (map[string]string, error) {
 	projectId, env, folder, err := parseSecretPath(path)
 	if err != nil {
 		return nil, err
 	}
 
+	secrets, err := p.listSecrets(ctx, projectId, env, folder, recursive)
+	if err != nil {
+		return nil, err
+	}
+
+	return secretsToMap(folder, recursive, secrets)
+}
+
+func (p *Provider) listSecrets(ctx context.Context, projectID, environment, folder string, recursive bool) ([]models.Secret, error) {
+	secrets, err := p.listSecretsV4(ctx, projectID, environment, folder, recursive)
+	if err == nil {
+		return secrets, nil
+	}
+
+	if !errors.Is(err, errV4Unavailable) {
+		return nil, err
+	}
+
+	if p.Client == nil {
+		return nil, err
+	}
+
 	result, err := p.Client.Secrets().ListSecrets(infisical.ListSecretsOptions{
-		Environment:            env,
-		ProjectID:              projectId,
+		Environment:            environment,
+		ProjectID:              projectID,
 		SecretPath:             folder,
 		Recursive:              recursive,
 		ExpandSecretReferences: true,
@@ -162,7 +208,7 @@ func (p *Provider) GetSecretsByPath(_ context.Context, path string, recursive bo
 		return nil, err
 	}
 
-	return secretsToMap(folder, recursive, result.Secrets)
+	return result.Secrets, nil
 }
 
 // secretsToMap converts listed secrets to a map of relative name to value.

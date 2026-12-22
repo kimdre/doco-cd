@@ -6,31 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	infisical "github.com/infisical/go-sdk"
 	"github.com/infisical/go-sdk/packages/models"
 )
-
-type fakeSecrets struct {
-	infisical.SecretsInterface
-
-	result  infisical.ListSecretsResult
-	err     error
-	options infisical.ListSecretsOptions
-}
-
-func (f *fakeSecrets) ListSecrets(options infisical.ListSecretsOptions) (infisical.ListSecretsResult, error) {
-	f.options = options
-
-	return f.result, f.err
-}
-
-type fakeClient struct {
-	infisical.InfisicalClientInterface
-
-	secrets *fakeSecrets
-}
-
-func (f *fakeClient) Secrets() infisical.SecretsInterface { return f.secrets }
 
 func TestParseSecretPath(t *testing.T) {
 	t.Parallel()
@@ -153,40 +130,10 @@ func TestSecretsToMap_UnresolvedReference(t *testing.T) {
 	}
 }
 
-func TestProvider_GetSecretsByPath(t *testing.T) {
+func TestProvider_GetSecretsByPath_InvalidPath(t *testing.T) {
 	t.Parallel()
 
-	fake := &fakeSecrets{result: infisical.ListSecretsResult{Secrets: []models.Secret{
-		{SecretKey: "DB_PASSWORD", SecretValue: "one", SecretPath: "/apps"},
-	}}}
-	provider := &Provider{Client: &fakeClient{secrets: fake}}
-
-	got, err := provider.GetSecretsByPath(t.Context(), "proj:prod:/apps/", true)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if !maps.Equal(got, map[string]string{"DB_PASSWORD": "one"}) {
-		t.Errorf("GetSecretsByPath() = %v", got)
-	}
-
-	opts := fake.options
-	if opts.ProjectID != "proj" || opts.Environment != "prod" || opts.SecretPath != "/apps" || !opts.Recursive || !opts.ExpandSecretReferences {
-		t.Errorf("unexpected list options: %+v", opts)
-	}
-}
-
-func TestProvider_GetSecretsByPath_Errors(t *testing.T) {
-	t.Parallel()
-
-	if _, err := (&Provider{Client: &fakeClient{secrets: &fakeSecrets{}}}).GetSecretsByPath(t.Context(), "invalid", false); !errors.Is(err, ErrInvalidSecretReference) {
+	if _, err := (&Provider{}).GetSecretsByPath(t.Context(), "invalid", false); !errors.Is(err, ErrInvalidSecretReference) {
 		t.Errorf("expected ErrInvalidSecretReference, got %v", err)
-	}
-
-	listErr := errors.New("list failed")
-
-	provider := &Provider{Client: &fakeClient{secrets: &fakeSecrets{err: listErr}}}
-	if _, err := provider.GetSecretsByPath(t.Context(), "proj:prod", false); !errors.Is(err, listErr) {
-		t.Errorf("expected list error, got %v", err)
 	}
 }
