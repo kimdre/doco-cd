@@ -27,6 +27,93 @@ const (
 	scheduledOneOffAppService         = "app"
 )
 
+func TestSchedulerInstanceMigration(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		mode, scenario, stack, job string
+	}{
+		{"compose", "scheduled-one-off-status", "e2e-scheduled-one-off-status", "e2e-scheduled-one-off-status-backup-1"},
+		{"swarm", "swarm-scheduled-job-skip", "e2e-swarm-job-skip", "e2e-swarm-job-skip_job"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+
+			h := NewHarness(t, tc.scenario)
+			if tc.mode == "swarm" {
+				h.EnableRemoteSwarmContext()
+			} else {
+				h.EnableRemoteContext()
+			}
+
+			h.EnableAPI("e2e-scheduled-job-api-key")
+			h.SetPollInterval(time.Minute)
+			h.Start()
+			h.WaitForLog(deployCompletedLog, 2*time.Minute)
+
+			remote := h.remoteDockerClient()
+			checkJob := func(instance string) string {
+				t.Helper()
+
+				var (
+					labels   map[string]string
+					revision string
+				)
+
+				if tc.mode == "swarm" {
+					result, err := remote.ServiceInspect(h.ctx, tc.job, client.ServiceInspectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					labels = result.Service.Spec.TaskTemplate.ContainerSpec.Labels
+					revision = result.Service.Spec.Labels[docker.DocoCDLabels.Deployment.Timestamp]
+				} else {
+					result, err := remote.ContainerInspect(h.ctx, tc.job, client.ContainerInspectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					labels = result.Container.Config.Labels
+					revision = result.Container.ID
+				}
+
+				if got, ok := labels[docker.DocoCDJobLabels.JobInstance]; got != instance || ok != (instance != "") {
+					t.Fatalf("instance label = (%q, %t), want %q", got, ok, instance)
+				}
+
+				job := getScheduledJobByName(t, h, "remote", tc.stack, tc.job)
+				if !job.Enabled || !job.Valid || job.NextRunAt == nil || job.LastRun != nil {
+					t.Fatalf("expected an idle scheduled job for instance %q, got %#v", instance, job)
+				}
+
+				return revision
+			}
+
+			previous := checkJob("")
+			owner := ""
+
+			for _, id := range []string{"", "primary", "primary", "secondary", ""} {
+				h.SetEnv("SCHEDULER_INSTANCE_ID", id)
+				h.KillAndRestartDaemon()
+
+				if id == owner {
+					h.WaitForLog("no changes detected, skipping deployment", 2*time.Minute)
+				} else {
+					h.WaitForLog(deployCompletedLog, 2*time.Minute)
+				}
+
+				current := checkJob(id)
+				if (current == previous) != (owner == id) {
+					t.Fatalf("instance %q -> %q: unexpected job revision %q -> %q", owner, id, previous, current)
+				}
+
+				owner, previous = id, current
+			}
+		})
+	}
+}
+
 func TestScheduledOneOff_ManualRunBeforeFirstSchedule(t *testing.T) {
 	requireStandaloneSuite(t)
 	t.Parallel()
@@ -442,6 +529,17 @@ func TestScheduledOneOff_RecoversAfterForcedDaemonTermination(t *testing.T) {
 	requireStandaloneSuite(t)
 	t.Parallel()
 
+	for _, instance := range []string{"", "primary"} {
+		t.Run("replacement="+instance, func(t *testing.T) {
+			t.Parallel()
+			assertScheduledOneOffRecovery(t, instance)
+		})
+	}
+}
+
+func assertScheduledOneOffRecovery(t *testing.T, instance string) {
+	t.Helper()
+
 	h := NewHarness(t, "scheduled-one-off-recovery")
 	h.EnableRemoteContext()
 	h.EnableAPI("e2e-scheduled-job-api-key")
@@ -472,18 +570,22 @@ func TestScheduledOneOff_RecoversAfterForcedDaemonTermination(t *testing.T) {
 		return h.RemoteComposeContainerID(scheduledOneOffRecoveryStack, scheduledOneOffAppService) == ""
 	})
 
+	h.SetEnv("SCHEDULER_INSTANCE_ID", instance)
 	h.KillAndRestartDaemon()
 
 	h.WaitFor(30*time.Second, "replacement daemon retains running one-off job", func() bool {
 		return h.RemoteOneOffContainerID(scheduledOneOffRecoveryStack, scheduledOneOffJobService) == oneOffID &&
 			h.RemoteContainerRunning(oneOffID)
 	})
-	h.WaitFor(30*time.Second, "replacement daemon restores the original tracked run ID", func() bool {
-		job = getScheduledOneOffJob(t, h, "remote", scheduledOneOffRecoveryStack)
+	// With a new ID the old source stays hidden until the stack can redeploy.
+	if instance == "" {
+		h.WaitFor(30*time.Second, "replacement daemon restores the original tracked run ID", func() bool {
+			job = getScheduledOneOffJob(t, h, "remote", scheduledOneOffRecoveryStack)
 
-		return job.LastRun != nil && job.LastRun.JobID == runID && job.LastRun.StartedAt != nil &&
-			job.LastRun.StartedAt.Equal(*startedAt)
-	})
+			return job.LastRun != nil && job.LastRun.JobID == runID && job.LastRun.StartedAt != nil &&
+				job.LastRun.StartedAt.Equal(*startedAt)
+		})
+	}
 
 	h.WaitFor(2*time.Minute, "recovered one-off job artifact cleanup", func() bool {
 		return h.RemoteOneOffContainerID(scheduledOneOffRecoveryStack, scheduledOneOffJobService) == ""

@@ -19,6 +19,10 @@ import (
 	"github.com/kimdre/doco-cd/internal/docker/swarm"
 )
 
+func (job scheduledJob) instanceID() string {
+	return strings.TrimSpace(job.labels[docker.DocoCDJobLabels.JobInstance])
+}
+
 func (s *scheduler) discoverJobs(ctx context.Context, warnUnassigned bool) ([]scheduledJob, error) {
 	jobs, err := s.discoverJobSources(ctx)
 	if err != nil {
@@ -28,7 +32,7 @@ func (s *scheduler) discoverJobs(ctx context.Context, warnUnassigned bool) ([]sc
 	instanceID := s.composeOptions.ComposeLoad.SchedulerInstanceID
 
 	return slices.DeleteFunc(jobs, func(job scheduledJob) bool {
-		instance := strings.TrimSpace(job.labels[docker.DocoCDJobLabels.JobInstance])
+		instance := job.instanceID()
 		if instance == instanceID {
 			return false
 		}
@@ -89,29 +93,30 @@ func (s *scheduler) discoverJobSources(ctx context.Context) ([]scheduledJob, err
 		}
 
 		for _, svc := range ephemeralServices {
+			labels := docker.SwarmJobLabels(svc)
+			sourceID := strings.TrimSpace(labels[docker.DocoCDJobLabels.JobSourceServiceID])
+
+			index, ok := jobIndexByServiceID[sourceID]
+			if !ok {
+				sourceName := strings.TrimSpace(svc.Spec.Name)
+				if suffix := strings.LastIndex(sourceName, "-doco-job-"); suffix > 0 {
+					sourceName = sourceName[:suffix]
+				}
+
+				index, ok = jobIndexByServiceName[sourceName]
+			}
+
+			// A run started before migration can still carry the old instance ID.
+			if !ok || result[index].instanceID() != s.composeOptions.ComposeLoad.SchedulerInstanceID {
+				continue
+			}
+
 			active, taskErr := isActiveSwarmEphemeralService(ctx, s.dockerCli.Client(), svc.ID)
 			if taskErr != nil {
 				return nil, fmt.Errorf("list tasks for ephemeral service %s: %w", svc.Spec.Name, taskErr)
 			}
 
-			if !active {
-				continue
-			}
-
-			labels := docker.SwarmJobLabels(svc)
-
-			sourceID := strings.TrimSpace(labels[docker.DocoCDJobLabels.JobSourceServiceID])
-			if index, ok := jobIndexByServiceID[sourceID]; ok {
-				result[index].running = true
-				continue
-			}
-
-			sourceName := strings.TrimSpace(svc.Spec.Name)
-			if index := strings.LastIndex(sourceName, "-doco-job-"); index > 0 {
-				sourceName = sourceName[:index]
-			}
-
-			if index, ok := jobIndexByServiceName[sourceName]; ok {
+			if active {
 				result[index].running = true
 			}
 		}
