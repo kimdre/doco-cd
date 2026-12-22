@@ -457,6 +457,7 @@ func TestGetConfig_SchedulerEnabled(t *testing.T) {
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("WEBHOOK_SECRET", "secret")
 	t.Setenv("SCHEDULER_ENABLED", "false")
+	t.Setenv("SCHEDULER_INSTANCE_ID", " production ")
 
 	cfg, err := GetConfig()
 	if err != nil {
@@ -465,6 +466,10 @@ func TestGetConfig_SchedulerEnabled(t *testing.T) {
 
 	if cfg.SchedulerEnabled {
 		t.Fatal("expected SchedulerEnabled to be false")
+	}
+
+	if cfg.SchedulerInstanceID != "production" {
+		t.Fatalf("unexpected scheduler instance ID: %q", cfg.SchedulerInstanceID)
 	}
 }
 

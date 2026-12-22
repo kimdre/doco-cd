@@ -58,17 +58,17 @@ type scheduler struct {
 	// mode is the runtime this worker manages jobs for. A Swarm manager hosts
 	// both Compose projects and Swarm stacks, so it runs one worker per mode
 	// using the capability supplied by ContextRegistry.
-	mode            scheduledJobMode
-	secretProvider  secretprovider.SecretProvider
-	notifier        notification.Sender
-	stopHoldTracker ServiceStopHoldTracker
-	log             *slog.Logger
-	wg              *sync.WaitGroup
-	startedAt       time.Time
-	runtime         *runtimeStore
-	executions      *executionStore
-	runReporter     RunReporter
-	runs            sync.WaitGroup
+	mode                 scheduledJobMode
+	secretProvider       secretprovider.SecretProvider
+	notifier             notification.Sender
+	stopHoldTracker      ServiceStopHoldTracker
+	log                  *slog.Logger
+	wg                   *sync.WaitGroup
+	initialDiscoveryDone bool
+	runtime              *runtimeStore
+	executions           *executionStore
+	runReporter          RunReporter
+	runs                 sync.WaitGroup
 	// composeOptions bundles the Docker-owned settings needed to reload the compose project for
 	// a scheduled run (see docker.ScheduledComposeOptions), resolved explicitly by the caller
 	// instead of being read from the application configuration deep inside the Docker package.
@@ -161,7 +161,6 @@ func newSchedulerForMode(cc docker.ContextClient, mode scheduledJobMode, log *sl
 		stopHoldTracker: stopHoldTracker,
 		log:             log.With(slog.String("component", "scheduler"), slog.String("context", docker.DisplayContextName(contextName))),
 		wg:              wg,
-		startedAt:       schedulerNow(),
 		runtime:         runtime,
 		executions:      newExecutionStore(composeOptions.ComposeLoad.DataMountPath),
 		composeOptions:  composeOptions,

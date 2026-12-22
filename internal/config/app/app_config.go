@@ -90,6 +90,7 @@ type Config struct {
 	DockerQuietDeploy                 bool                   `env:"DOCKER_QUIET_DEPLOY,notEmpty" envDefault:"true"`                                          // DockerQuietDeploy suppresses the status output of dockerCli in deployments (e.g. pull, create, start)
 	VersionCheckEnabled               bool                   `env:"VERSION_CHECK_ENABLED,notEmpty" envDefault:"true"`                                        // VersionCheckEnabled controls the startup release lookup and new-version announcement.
 	SchedulerEnabled                  bool                   `env:"SCHEDULER_ENABLED,notEmpty" envDefault:"true"`                                            // SchedulerEnabled controls whether the built-in scheduled job runner is started in this doco-cd instance
+	SchedulerInstanceID               string                 `env:"SCHEDULER_INSTANCE_ID"`                                                                   // SchedulerInstanceID selects jobs with a matching cd.doco.job.instance label.
 	McpEnabled                        bool                   `env:"MCP_ENABLED,notEmpty" envDefault:"false"`                                                 // McpEnabled enables the built-in MCP server and requires API keys.
 	OpenAPIEnabled                    bool                   `env:"OPENAPI_ENABLED,notEmpty" envDefault:"false"`                                             // OpenAPIEnabled exposes the runtime OpenAPI document and Swagger UI.
 	DockerSwarmFeatures               bool                   `env:"DOCKER_SWARM_FEATURES,notEmpty" envDefault:"true"`                                        // DockerSwarmFeatures enables the usage Docker Swarm features in the application if it has detected that it is running in a Docker Swarm environment
@@ -280,6 +281,7 @@ func GetConfig() (*Config, error) {
 		}
 	}
 
+	cfg.SchedulerInstanceID = strings.TrimSpace(cfg.SchedulerInstanceID)
 	cfg.HttpTLSCertFile = strings.TrimSpace(cfg.HttpTLSCertFile)
 	cfg.HttpTLSKeyFile = strings.TrimSpace(cfg.HttpTLSKeyFile)
 

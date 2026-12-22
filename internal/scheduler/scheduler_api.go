@@ -21,7 +21,7 @@ import (
 func (s *scheduler) listJobs(ctx context.Context, stackName string) ([]JobInfo, error) {
 	discoveredAt := time.Now()
 
-	jobs, err := s.discoverJobs(ctx)
+	jobs, err := s.discoverJobs(ctx, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to discover scheduled jobs: %w", err)
 	}
@@ -128,7 +128,7 @@ func (s *scheduler) triggerNow(ctx context.Context, runID, jobName, stackName st
 		return "", errors.New("job name is required")
 	}
 
-	jobs, err := s.discoverJobs(ctx)
+	jobs, err := s.discoverJobs(ctx, false)
 	if err != nil {
 		return "", fmt.Errorf("failed to discover scheduled jobs: %w", err)
 	}
@@ -282,7 +282,7 @@ func triggerNowForModes(ctx context.Context, modes []scheduledJobMode, cc docker
 		worker := newSchedulerForMode(cc, mode, log, nil, secretProvider, notifier, stopHoldTracker, runtime, composeOptions)
 		worker.runReporter = reporter
 
-		discovered, err := worker.discoverJobs(ctx)
+		discovered, err := worker.discoverJobs(ctx, false)
 		if err != nil {
 			return "", fmt.Errorf("failed to discover scheduled jobs: %w", err)
 		}

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,7 +19,40 @@ import (
 	"github.com/kimdre/doco-cd/internal/docker/swarm"
 )
 
-func (s *scheduler) discoverJobs(ctx context.Context) ([]scheduledJob, error) {
+func (job scheduledJob) instanceID() string {
+	return strings.TrimSpace(job.labels[docker.DocoCDJobLabels.JobInstance])
+}
+
+func (s *scheduler) discoverJobs(ctx context.Context, warnUnassigned bool) ([]scheduledJob, error) {
+	jobs, err := s.discoverJobSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	instanceID := s.composeOptions.ComposeLoad.SchedulerInstanceID
+
+	return slices.DeleteFunc(jobs, func(job scheduledJob) bool {
+		instance := job.instanceID()
+		if instance == instanceID {
+			return false
+		}
+
+		if warnUnassigned && instance == "" {
+			enabled, err := strconv.ParseBool(strings.TrimSpace(job.labels[docker.DocoCDJobLabels.JobEnabled]))
+			if err == nil && enabled {
+				s.log.Warn("skipping unassigned job: redeploy with the intended scheduler instance or set cd.doco.job.instance explicitly",
+					slog.String("job", job.name),
+					slog.String("stack", getJobStackName(job)),
+					slog.String("mode", string(job.mode)),
+					slog.String("instance_id", instanceID))
+			}
+		}
+
+		return true
+	}), nil
+}
+
+func (s *scheduler) discoverJobSources(ctx context.Context) ([]scheduledJob, error) {
 	if s.dockerCli == nil {
 		return nil, nil
 	}
@@ -59,29 +93,30 @@ func (s *scheduler) discoverJobs(ctx context.Context) ([]scheduledJob, error) {
 		}
 
 		for _, svc := range ephemeralServices {
+			labels := docker.SwarmJobLabels(svc)
+			sourceID := strings.TrimSpace(labels[docker.DocoCDJobLabels.JobSourceServiceID])
+
+			index, ok := jobIndexByServiceID[sourceID]
+			if !ok {
+				sourceName := strings.TrimSpace(svc.Spec.Name)
+				if suffix := strings.LastIndex(sourceName, "-doco-job-"); suffix > 0 {
+					sourceName = sourceName[:suffix]
+				}
+
+				index, ok = jobIndexByServiceName[sourceName]
+			}
+
+			// A run started before migration can still carry the old instance ID.
+			if !ok || result[index].instanceID() != s.composeOptions.ComposeLoad.SchedulerInstanceID {
+				continue
+			}
+
 			active, taskErr := isActiveSwarmEphemeralService(ctx, s.dockerCli.Client(), svc.ID)
 			if taskErr != nil {
 				return nil, fmt.Errorf("list tasks for ephemeral service %s: %w", svc.Spec.Name, taskErr)
 			}
 
-			if !active {
-				continue
-			}
-
-			labels := docker.SwarmJobLabels(svc)
-
-			sourceID := strings.TrimSpace(labels[docker.DocoCDJobLabels.JobSourceServiceID])
-			if index, ok := jobIndexByServiceID[sourceID]; ok {
-				result[index].running = true
-				continue
-			}
-
-			sourceName := strings.TrimSpace(svc.Spec.Name)
-			if index := strings.LastIndex(sourceName, "-doco-job-"); index > 0 {
-				sourceName = sourceName[:index]
-			}
-
-			if index, ok := jobIndexByServiceName[sourceName]; ok {
+			if active {
 				result[index].running = true
 			}
 		}

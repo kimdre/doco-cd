@@ -109,6 +109,7 @@ const jobLabelPrefix = "cd.doco.job."
 
 var docoCDJobLabelNames = struct {
 	JobEnabled             string // Enable scheduling for a service/container
+	JobInstance            string // Scheduler instance assigned to this job
 	JobSchedule            string // Schedule of the job in 5-field cron format or @every duration
 	JobWaitRunning         string // Override if deployment waits for this running job based on wait_running_jobs
 	JobSkipRunning         string // Skip a schedule trigger when a previous run is still in progress
@@ -128,6 +129,7 @@ var docoCDJobLabelNames = struct {
 	JobTimeout             string // Maximum runtime of one scheduled run as a Go duration
 }{
 	JobEnabled:             "cd.doco.job.enabled",
+	JobInstance:            "cd.doco.job.instance",
 	JobSchedule:            "cd.doco.job.schedule",
 	JobWaitRunning:         "cd.doco.job.wait_running_jobs",
 	JobSkipRunning:         "cd.doco.job.skip_running",

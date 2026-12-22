@@ -64,16 +64,13 @@ func (s *scheduler) run(ctx context.Context) {
 }
 
 func (s *scheduler) refreshJobs(ctx context.Context, now time.Time) (time.Time, bool) {
-	if s.startedAt.IsZero() {
-		s.startedAt = now
-	}
-
-	jobs, err := s.discoverJobs(ctx)
+	jobs, err := s.discoverJobs(ctx, !s.initialDiscoveryDone)
 	if err != nil {
 		s.log.Error("failed to discover scheduled jobs", logger.ErrAttr(err))
 		return now.Add(schedulerRefreshRetryDelay), true
 	}
 
+	s.initialDiscoveryDone = true
 	s.runtime.pruneLatestRuns(s.contextName, s.mode, jobs, now)
 
 	active := set.New[string]()

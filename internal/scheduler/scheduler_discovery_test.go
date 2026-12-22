@@ -1,7 +1,10 @@
 package scheduler
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"maps"
 	"net/http"
 	"strconv"
@@ -16,6 +19,144 @@ import (
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/docker/swarm"
 )
+
+func TestSchedulerInstanceDiscovery(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []scheduledJobMode{scheduledJobModeContainer, scheduledJobModeSwarm} {
+		for _, tc := range []struct {
+			instance, owner string
+			want            bool
+		}{
+			{"", "", true},
+			{"", "production", false},
+			{"production", "", false},
+			{"production", " production ", true},
+			{"production", "Production", false},
+		} {
+			t.Run(string(mode)+"/"+tc.instance+"/"+tc.owner, func(t *testing.T) {
+				t.Parallel()
+
+				labels := map[string]string{
+					docker.DocoCDJobLabels.JobEnabled:  "true",
+					docker.DocoCDJobLabels.JobSchedule: "@every 2h",
+				}
+				if tc.owner != "" {
+					labels[docker.DocoCDJobLabels.JobInstance] = tc.owner
+				}
+
+				worker, _ := newRunTestWorker(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+
+					var result any
+
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/containers/json"):
+						result = []container.Summary{{ID: "source", Names: []string{"/backup"}, Labels: labels}}
+					case strings.HasSuffix(r.URL.Path, "/services"):
+						service := swarmTypes.Service{ID: "source"}
+						service.Spec.Name = "backup"
+						service.Spec.TaskTemplate.ContainerSpec = &swarmTypes.ContainerSpec{Labels: labels}
+						result = []swarmTypes.Service{service}
+					default:
+						t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL)
+						w.WriteHeader(http.StatusNotFound)
+
+						return
+					}
+
+					if err := json.NewEncoder(w).Encode(result); err != nil {
+						t.Error(err)
+					}
+				})
+				worker.mode = mode
+				worker.composeOptions.ComposeLoad.SchedulerInstanceID = tc.instance
+
+				var logs bytes.Buffer
+
+				worker.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+				_, scheduled := worker.refreshJobs(t.Context(), time.Now())
+				if scheduled != tc.want {
+					t.Fatalf("scheduled = %v, want %v", scheduled, tc.want)
+				}
+
+				jobs, err := worker.listJobs(t.Context(), "")
+				if err != nil || (len(jobs) == 1) != tc.want {
+					t.Fatalf("listed jobs = %v, err = %v", jobs, err)
+				}
+
+				if !tc.want {
+					_, err := worker.triggerNow(t.Context(), "", "backup", "")
+					if !errors.Is(err, ErrScheduledJobNotFound) {
+						t.Fatalf("manual trigger: got %v, want job not found", err)
+					}
+
+					worker.refreshJobs(t.Context(), time.Now())
+
+					wantWarnings := 0
+					if tc.instance != "" && tc.owner == "" {
+						wantWarnings = 1
+					}
+
+					if strings.Count(logs.String(), "level=WARN") != wantWarnings {
+						t.Fatalf("want %d startup warnings, got logs: %s", wantWarnings, logs.String())
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSwarmInstanceMigrationKeepsActiveRun(t *testing.T) {
+	t.Parallel()
+
+	source := func(id, owner string) swarmTypes.Service {
+		svc := swarmTypes.Service{ID: id}
+		svc.Spec.Name = id
+		svc.Spec.TaskTemplate.ContainerSpec = &swarmTypes.ContainerSpec{Labels: map[string]string{
+			docker.DocoCDJobLabels.JobEnabled:  "true",
+			docker.DocoCDJobLabels.JobSchedule: "@hourly",
+			docker.DocoCDJobLabels.JobInstance: owner,
+		}}
+
+		return svc
+	}
+	run := func(id string) swarmTypes.Service {
+		svc := source(id+"-doco-job-run", "")
+		labels := svc.Spec.TaskTemplate.ContainerSpec.Labels
+		delete(labels, docker.DocoCDJobLabels.JobInstance)
+		labels[docker.DocoCDJobLabels.JobEphemeral] = "true"
+		labels[docker.DocoCDJobLabels.JobSourceServiceID] = id
+
+		return svc
+	}
+
+	worker, _ := newRunTestWorker(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/services"):
+			if err := json.NewEncoder(w).Encode([]swarmTypes.Service{
+				run("backup"), source("backup", "primary"), source("other", "secondary"), run("other"),
+			}); err != nil {
+				t.Error(err)
+			}
+		case strings.HasSuffix(r.URL.Path, "/tasks") && strings.Contains(r.URL.Query().Get("filters"), "backup-doco-job-run"):
+			_, _ = w.Write([]byte(`[{"Status":{"State":"running"}}]`))
+		default:
+			t.Errorf("unexpected Docker request: %s", r.URL)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	})
+	worker.mode = scheduledJobModeSwarm
+	worker.composeOptions.ComposeLoad.SchedulerInstanceID = "primary"
+
+	jobs, err := worker.discoverJobs(t.Context(), false)
+	if err != nil || len(jobs) != 1 || jobs[0].name != "backup" || !jobs[0].running {
+		t.Fatalf("expected only the active backup job, got %#v, err = %v", jobs, err)
+	}
+}
 
 func TestDiscoverJobs_IgnoresHookContainers(t *testing.T) {
 	t.Parallel()
@@ -78,7 +219,7 @@ func TestDiscoverJobs_IgnoresHookContainers(t *testing.T) {
 						}
 					})
 
-					jobs, err := worker.discoverJobs(t.Context())
+					jobs, err := worker.discoverJobs(t.Context(), false)
 					if err != nil {
 						t.Fatalf("discover scheduled jobs: %v", err)
 					}
