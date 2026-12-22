@@ -154,6 +154,11 @@ func desiredVolumeConfigsByName(stackName string, project *types.Project) map[st
 	}
 
 	for key, cfg := range project.Volumes {
+		// External volumes are managed outside the project and omit driver options.
+		if bool(cfg.External) {
+			continue
+		}
+
 		desiredVolumes[key] = cfg
 
 		if cfg.Name != "" {

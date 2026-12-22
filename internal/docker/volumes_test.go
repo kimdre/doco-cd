@@ -240,6 +240,57 @@ func TestIsRecreatableVolumeType(t *testing.T) {
 	}
 }
 
+func TestRemoveMismatchedRecreatableVolumes_SkipsExternalVolumes(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/volumes"):
+			_ = json.NewEncoder(w).Encode(volume.ListResponse{
+				Volumes: []volume.Volume{{
+					Name:    "shared-data",
+					Driver:  "local",
+					Labels:  map[string]string{api.ProjectLabel: "stack-a"},
+					Options: map[string]string{"type": "cifs"},
+				}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"Id":     "container-1",
+				"State":  "running",
+				"Labels": map[string]string{api.ProjectLabel: "stack-a"},
+				"Mounts": []map[string]any{{"Name": "shared-data"}},
+			}})
+		case r.Method == http.MethodPost || r.Method == http.MethodDelete:
+			t.Errorf("unexpected %s %s for external volume", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	cli, err := client.New(
+		client.WithHost(server.URL),
+		client.WithHTTPClient(server.Client()),
+		client.WithAPIVersion("1.52"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = cli.Close() })
+
+	project := &types.Project{Volumes: types.Volumes{
+		"data": {Name: "shared-data", External: true},
+	}}
+	if err := removeMismatchedRecreatableVolumes(t.Context(), cli, "stack-a", project); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoveMismatchedRecreatableVolumes_RemovesWhenExistingTypeIsRecreatable(t *testing.T) {
 	t.Parallel()
 
