@@ -220,10 +220,21 @@ func (p *Provider) doV4(ctx context.Context, path string, query url.Values, dest
 }
 
 func isV4RouteMissing(body []byte, requestPath string) bool {
-	message := strings.ToLower(v4ErrorMessage(body))
-	want := "route get:" + strings.ToLower(requestPath) + " not found"
+	message := v4ErrorMessage(body)
 
-	return strings.Contains(message, want)
+	const (
+		prefix = "Route GET:"
+		suffix = " not found"
+	)
+
+	if !strings.HasPrefix(message, prefix) || !strings.HasSuffix(message, suffix) {
+		return false
+	}
+
+	rawURL := strings.TrimSuffix(strings.TrimPrefix(message, prefix), suffix)
+	path, _, _ := strings.Cut(rawURL, "?")
+
+	return path == requestPath
 }
 
 func v4ErrorMessage(body []byte) string {

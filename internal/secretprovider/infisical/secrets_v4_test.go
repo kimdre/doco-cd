@@ -112,6 +112,12 @@ func TestIsV4RouteMissing(t *testing.T) {
 			want:        true,
 		},
 		{
+			name:        "missing list route with query string",
+			body:        `{"message":"Route GET:/api/v4/secrets?environment=prod&projectId=proj not found","error":"Not Found","statusCode":404}`,
+			requestPath: "/api/v4/secrets",
+			want:        true,
+		},
+		{
 			name:        "missing secret named ROUTE",
 			body:        `{"message":"Secret with name 'ROUTE' not found"}`,
 			requestPath: "/api/v4/secrets",
@@ -303,9 +309,13 @@ func TestProvider_GetSecretsByPath_RecursiveKeepsImportedKey(t *testing.T) {
 func TestProvider_GetSecretsByPath_FallbackToSDK(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"message":"Route GET:/api/v4/secrets not found","error":"Not Found","statusCode":404}`))
+		writeJSON(t, w, map[string]any{
+			"message":    "Route GET:" + r.RequestURI + " not found",
+			"error":      "Not Found",
+			"statusCode": http.StatusNotFound,
+		})
 	}))
 	t.Cleanup(server.Close)
 
@@ -324,6 +334,10 @@ func TestProvider_GetSecretsByPath_FallbackToSDK(t *testing.T) {
 
 	if !maps.Equal(got, map[string]string{"DB_PASSWORD": "one"}) {
 		t.Errorf("GetSecretsByPath() = %v", got)
+	}
+
+	if fake.listCalls != 1 {
+		t.Errorf("SDK ListSecrets calls = %d, want 1", fake.listCalls)
 	}
 
 	opts := fake.listOptions
@@ -490,9 +504,13 @@ func TestProvider_GetSecret_MissingRouteNamedSecret(t *testing.T) {
 func TestProvider_GetSecret_FallbackToSDK(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"message":"Route GET:/api/v4/secrets not found"}`))
+		writeJSON(t, w, map[string]any{
+			"message":    "Route GET:" + r.RequestURI + " not found",
+			"error":      "Not Found",
+			"statusCode": http.StatusNotFound,
+		})
 	}))
 	t.Cleanup(server.Close)
 
@@ -509,6 +527,10 @@ func TestProvider_GetSecret_FallbackToSDK(t *testing.T) {
 
 	if got != "one" {
 		t.Errorf("GetSecret() = %q, want one", got)
+	}
+
+	if fake.retrieveCalls != 1 {
+		t.Errorf("SDK Retrieve calls = %d, want 1", fake.retrieveCalls)
 	}
 
 	opts := fake.retrieveOpts
