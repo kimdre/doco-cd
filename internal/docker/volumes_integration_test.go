@@ -63,8 +63,10 @@ volumes:
 		t.Fatalf("writing marker failed with exit code %d", code)
 	}
 
+	// Reuse the original key for a new volume while keeping the old one external.
 	project := &types.Project{Volumes: types.Volumes{
-		"data": {Name: volumeName, External: true},
+		"data": {Name: stack.Name + "_new-data"},
+		"old":  {Name: volumeName, External: true},
 	}}
 	if err := removeMismatchedRecreatableVolumes(ctx, stack.Client, stack.Name, project); err != nil {
 		t.Errorf("preparing external volume: %v", err)

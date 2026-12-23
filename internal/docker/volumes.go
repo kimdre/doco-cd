@@ -174,6 +174,13 @@ func desiredVolumeConfigsByName(stackName string, project *types.Project) map[st
 		}
 	}
 
+	// Remove external names after indexing so managed aliases cannot shadow them.
+	for _, cfg := range project.Volumes {
+		if bool(cfg.External) {
+			delete(desiredVolumes, cfg.Name)
+		}
+	}
+
 	return desiredVolumes
 }
 
@@ -215,7 +222,7 @@ func removeMismatchedRecreatableVolumes(ctx context.Context, apiClient client.AP
 	for existingName, existingCfg := range existingVolumesByName {
 		desired, exists := desiredVolumes[existingName]
 		if !exists {
-			continue // Volume not in new config, will be handled by RemoveOrphans
+			continue
 		}
 
 		existingIsRecreatable := isRecreatableVolumeType(&existingCfg)

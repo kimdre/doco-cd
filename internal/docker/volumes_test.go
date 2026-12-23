@@ -243,6 +243,32 @@ func TestIsRecreatableVolumeType(t *testing.T) {
 func TestRemoveMismatchedRecreatableVolumes_SkipsExternalVolumes(t *testing.T) {
 	t.Parallel()
 
+	for _, tt := range []struct {
+		name         string
+		externalName string
+	}{
+		{name: "distinct name", externalName: "shared-data"},
+		{name: "managed key", externalName: "data"},
+		{name: "stack-prefixed managed key", externalName: "stack-a_data"},
+		{name: "stack-prefixed managed name", externalName: "stack-a_new-data"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := newExternalVolumeClient(t, tt.externalName)
+
+			project := &types.Project{Volumes: types.Volumes{
+				"data": {Name: "new-data"},
+				"old":  {Name: tt.externalName, External: true},
+			}}
+			if err := removeMismatchedRecreatableVolumes(t.Context(), cli, "stack-a", project); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func newExternalVolumeClient(t *testing.T, volumeName string) *client.Client {
+	t.Helper()
+
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
@@ -250,7 +276,7 @@ func TestRemoveMismatchedRecreatableVolumes_SkipsExternalVolumes(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/volumes"):
 			_ = json.NewEncoder(w).Encode(volume.ListResponse{
 				Volumes: []volume.Volume{{
-					Name:    "shared-data",
+					Name:    volumeName,
 					Driver:  "local",
 					Labels:  map[string]string{api.ProjectLabel: "stack-a"},
 					Options: map[string]string{"type": "cifs"},
@@ -261,7 +287,7 @@ func TestRemoveMismatchedRecreatableVolumes_SkipsExternalVolumes(t *testing.T) {
 				"Id":     "container-1",
 				"State":  "running",
 				"Labels": map[string]string{api.ProjectLabel: "stack-a"},
-				"Mounts": []map[string]any{{"Name": "shared-data"}},
+				"Mounts": []map[string]any{{"Name": volumeName}},
 			}})
 		case r.Method == http.MethodPost || r.Method == http.MethodDelete:
 			t.Errorf("unexpected %s %s for external volume", r.Method, r.URL.Path)
@@ -283,12 +309,7 @@ func TestRemoveMismatchedRecreatableVolumes_SkipsExternalVolumes(t *testing.T) {
 
 	t.Cleanup(func() { _ = cli.Close() })
 
-	project := &types.Project{Volumes: types.Volumes{
-		"data": {Name: "shared-data", External: true},
-	}}
-	if err := removeMismatchedRecreatableVolumes(t.Context(), cli, "stack-a", project); err != nil {
-		t.Fatal(err)
-	}
+	return cli
 }
 
 func TestRemoveMismatchedRecreatableVolumes_RemovesWhenExistingTypeIsRecreatable(t *testing.T) {
