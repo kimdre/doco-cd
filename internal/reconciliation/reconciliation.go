@@ -14,12 +14,10 @@ import (
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/events"
-	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/common/id"
 	"github.com/kimdre/doco-cd/internal/common/lifecycle"
 
-	"github.com/kimdre/doco-cd/internal/config/app"
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 
 	"github.com/kimdre/doco-cd/internal/docker"
@@ -146,12 +144,6 @@ func (j *job) run(ctx context.Context) {
 
 	j.initContextCLIs(ctx)
 
-	// Wait for all event-listener goroutines to exit before closing their Docker
-	// CLIs, so we never close a client that a listener is still using.
-	var listenerWG sync.WaitGroup
-
-	defer listenerWG.Wait()
-
 	// Startup recovery: run for every configured context in parallel.
 	// Run both checks concurrently per context, then wait for all to finish
 	// before subscribing to Docker events so startup healing happens against
@@ -198,54 +190,31 @@ func (j *job) run(ctx context.Context) {
 
 	startupRecoveryWG.Wait()
 
-	// Fan-in Docker events from all contexts into a single channel processed serially.
-	// The buffer absorbs short bursts from multiple daemons without backpressure.
-	mergedCh := make(chan contextualEvent, 256)
-	listenerReadyCh := make(chan struct{}, len(j.contextCLIs))
-	expectedListeners := 0
+	// Fan-in Docker events from all contexts into a single inbox processed serially.
+	inbox := newEventInbox()
+	streams := j.manager.eventStreams.attach(ctx, j, j.eventSubscriptions(), inbox)
 
-	for ctxName, entry := range j.contextCLIs {
-		for swarmMode, configs := range groupDeployConfigsByMode(j.deployConfigsForContext(ctxName), entry.swarmMode) {
-			if len(configs) == 0 {
-				continue
-			}
-
-			expectedListeners++
-
-			listenerWG.Add(1)
-
-			go func(ctxName string, entry contextCLIEntry, swarmMode bool, configs []*deployConfig.Config) {
-				defer listenerWG.Done()
-				defer func() {
-					if recovered := recover(); recovered != nil {
-						logger.LogRecoveredPanic(jobLog, "context event listener", recovered)
-					}
-				}()
-
-				j.runContextEventListener(ctx, jobLog, ctxName, entry, swarmMode, configs, mergedCh, listenerReadyCh)
-			}(ctxName, entry, swarmMode, configs)
+	defer func() {
+		for _, stream := range streams {
+			stream.detach(inbox)
 		}
-	}
+	}()
 
-	if expectedListeners == 0 {
-		j.signalReady()
-	} else {
-		go func() {
-			ready := 0
-			for ready < expectedListeners {
-				select {
-				case <-ctx.Done():
-					return
-				case <-j.closeChan:
-					return
-				case <-listenerReadyCh:
-					ready++
-				}
+	go func() {
+		for _, stream := range streams {
+			select {
+			case <-ctx.Done():
+				return
+			case <-j.closeChan:
+				return
+			case <-stream.started:
 			}
+		}
 
+		if !j.isClosed() {
 			j.signalReady()
-		}()
-	}
+		}
+	}()
 
 	for {
 		select {
@@ -253,9 +222,13 @@ func (j *job) run(ctx context.Context) {
 			return
 		case <-j.closeChan:
 			return
-		case ce, ok := <-mergedCh:
+		case <-inbox.notify:
+		}
+
+		for ctx.Err() == nil && !j.isClosed() {
+			ce, ok := inbox.pop()
 			if !ok {
-				return
+				break
 			}
 
 			j.handleEvent(ctx, jobLog, ce.event, ce.contextName, ce.swarmMode)
@@ -263,141 +236,32 @@ func (j *job) run(ctx context.Context) {
 	}
 }
 
-// runContextEventListener connects to the Docker daemon for entry, listens for relevant events,
-// forwards them (tagged with contextName) to out, and automatically reconnects on disconnection.
-func (j *job) runContextEventListener(ctx context.Context, jobLog *slog.Logger, contextName string, entry contextCLIEntry, swarmMode bool, contextDCs []*deployConfig.Config, out chan<- contextualEvent, ready chan<- struct{}) {
-	repositoryLabelValue := gitInternal.GetFullName(j.info.Repository.SourceUrl)
+// eventSubscriptions returns one event stream per Docker context and mode that has recoverable deploy configs.
+func (j *job) eventSubscriptions() []eventSubscription {
+	repository := gitInternal.GetFullName(j.info.Repository.SourceUrl)
 	if j.info.Payload != nil && strings.TrimSpace(j.info.Payload.FullName) != "" {
-		repositoryLabelValue = j.info.Payload.FullName
+		repository = j.info.Payload.FullName
 	}
 
-	contextGroupByEvent := j.manager.recoveryGroupByEvent(j.info, contextDCs)
+	var subscriptions []eventSubscription
 
-	if len(contextGroupByEvent) == 0 {
-		return
+	for ctxName, entry := range j.contextCLIs {
+		for swarmMode, configs := range groupDeployConfigsByMode(j.deployConfigsForContext(ctxName), entry.swarmMode) {
+			groupByEvent := j.manager.recoveryGroupByEvent(j.info, configs)
+			if len(groupByEvent) == 0 {
+				continue
+			}
+
+			subscriptions = append(subscriptions, eventSubscription{
+				key: newEventStreamKey(entry.cli.Client(), ctxName, swarmMode, repository, mapsKeys(groupByEvent)),
+				// An SSH connection has no short keepalive, so a dead one can stay
+				// unnoticed for hours. A new connection per job repairs it.
+				reusable: !strings.HasPrefix(entry.cli.DockerEndpoint().Host, "ssh://"),
+			})
+		}
 	}
 
-	filterArgs := make(client.Filters)
-	filterArgs.Add("type", dockerEventTypeForMode(swarmMode))
-
-	if !swarmMode {
-		filterArgs.Add("label", docker.DocoCDLabels.Metadata.Manager+"="+app.Name)
-		filterArgs.Add("label", docker.DocoCDLabels.Source.Name+"="+repositoryLabelValue)
-	}
-
-	for _, eventFilter := range dockerEventFiltersForActions(mapsKeys(contextGroupByEvent), swarmMode) {
-		filterArgs.Add("event", eventFilter)
-	}
-
-	eventSinceCursor := time.Now().UTC().Add(-reconciliationSinceSafetySkew)
-	readySignaled := false
-
-	const reconnectDelay = 5 * time.Second
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-j.closeChan:
-			return
-		default:
-		}
-
-		listenerCtx, cancel := context.WithCancel(ctx)
-
-		eventResult := entry.cli.Client().Events(listenerCtx, client.EventsListOptions{
-			Filters: filterArgs,
-			Since:   dockerEventsSinceValue(eventSinceCursor),
-		})
-
-		if !readySignaled {
-			readySignaled = true
-
-			ready <- struct{}{}
-		}
-
-		reconnect, newestEventTime := j.forwardEvents(ctx, jobLog, eventResult.Messages, eventResult.Err, contextName, swarmMode, out)
-
-		if !newestEventTime.IsZero() {
-			nextCursor := newestEventTime.UTC().Add(-reconciliationSinceSafetySkew)
-			if nextCursor.After(eventSinceCursor) {
-				eventSinceCursor = nextCursor
-			}
-		}
-
-		cancel()
-
-		if !reconnect {
-			return
-		}
-
-		if contextName == "" {
-			jobLog.Debug("docker event listener disconnected, reconnecting", slog.Duration("delay", reconnectDelay))
-		} else {
-			jobLog.Debug("docker event listener disconnected, reconnecting",
-				slog.String("context", contextName),
-				slog.Duration("delay", reconnectDelay),
-			)
-		}
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-j.closeChan:
-			return
-		case <-time.After(reconnectDelay):
-		}
-	}
-}
-
-// forwardEvents reads events from the Docker streaming API and sends them (tagged with contextName)
-// to out. Returns (reconnect bool, newestEventTime).
-func (j *job) forwardEvents(ctx context.Context, jobLog *slog.Logger, eventCh <-chan events.Message, errCh <-chan error, contextName string, swarmMode bool, out chan<- contextualEvent) (bool, time.Time) {
-	var newestEventTime time.Time
-
-	for {
-		select {
-		case <-ctx.Done():
-			return false, newestEventTime
-		case <-j.closeChan:
-			return false, newestEventTime
-		case err, ok := <-errCh:
-			if !ok {
-				jobLog.Debug("docker events error channel closed", slog.String("context", contextName))
-				return true, newestEventTime // reconnect
-			}
-
-			if err != nil && !errors.Is(err, context.Canceled) {
-				if isFatalConnectionError(err) {
-					jobLog.Error("docker event listener stopped: unrecoverable connection error", slog.String("context", contextName), logger.ErrAttr(err))
-
-					return false, newestEventTime // do not retry
-				}
-
-				jobLog.Error("docker event listener failed", slog.String("context", contextName), logger.ErrAttr(err))
-
-				return true, newestEventTime // reconnect after error
-			}
-		case event, ok := <-eventCh:
-			if !ok {
-				jobLog.Debug("docker events channel closed", slog.String("context", contextName))
-				return true, newestEventTime // reconnect
-			}
-
-			eventTime := dockerEventTime(event)
-			if eventTime.After(newestEventTime) {
-				newestEventTime = eventTime
-			}
-
-			select {
-			case out <- contextualEvent{event: event, contextName: contextName, swarmMode: swarmMode}:
-			case <-ctx.Done():
-				return false, newestEventTime
-			case <-j.closeChan:
-				return false, newestEventTime
-			}
-		}
-	}
+	return subscriptions
 }
 
 // dockerEventsSinceValue returns a string representation of the given time to be used as the "since" parameter for the Docker events API.
