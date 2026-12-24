@@ -847,6 +847,12 @@ See [Go Regular Expressions](https://pkg.go.dev/regexp/syntax) for more informat
 
             E.g. `refs/heads/main` (without `^` and `$`) also allows `refs/heads/main-something`
 
+### External volumes
+
+During deployment, doco-cd can recreate NFS, CIFS and tmpfs volumes when their configuration changes.
+It skips this check for volumes declared [external](https://docs.docker.com/reference/compose-file/volumes/#external)
+in the Compose file, even if they still carry the project's labels. Create these volumes before deploying.
+
 ### Preserve a service's running state
 
 Docker Compose services are started automatically after they are created or updated. 
