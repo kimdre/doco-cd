@@ -65,6 +65,9 @@ func toCosignIdentity(identity config.OciKeylessIdentity) cosign.Identity {
 func verifyCosignEntity(ctx context.Context, ref name.Reference, opts *cosign.CheckOpts, maxWorkers uint) error {
 	classicOpts := *opts
 	classicOpts.MaxWorkers = normalizeVerifyMaxWorkers(maxWorkers)
+	// Without a claim verifier, Cosign does not compare the signed digest with the
+	// artifact digest. A signature copied from another artifact would then be accepted.
+	classicOpts.ClaimVerifier = cosign.SimpleClaimVerifier
 
 	_, valid, err := cosign.VerifyImageSignatures(ctx, ref, &classicOpts)
 	if err == nil && valid {
@@ -77,6 +80,7 @@ func verifyCosignEntity(ctx context.Context, ref name.Reference, opts *cosign.Ch
 
 	bundleOpts := classicOpts
 	bundleOpts.NewBundleFormat = true
+	bundleOpts.ClaimVerifier = cosign.IntotoSubjectClaimVerifier
 
 	_, _, bundleErr := cosign.VerifyImageAttestations(ctx, ref, &bundleOpts)
 	if bundleErr == nil {
