@@ -251,3 +251,15 @@ The most common causes are:
 | `DISTRIBUTION`     | Image update detection falls back or fails                             |
 | `POST`             | Nothing can be created; deployments fail immediately                   |
 | `DELETE`           | Container recreation, config/secret rotation and `destroy` fail        |
+
+### Connections stay in `CLOSE-WAIT`
+
+doco-cd keeps a filtered request to `/events` open for [reconciliation](../Deploy-Settings.md#reconciliation-settings).
+When doco-cd closes this request, older HAProxy versions do not notice it until the Docker daemon sends the next matching event.
+Until then, the proxy keeps the connection in the `CLOSE-WAIT` state, and too many of them can exhaust its connection limit.
+
+If the number of `CLOSE-WAIT` connections in the proxy container grows:
+
+- Update doco-cd. Older versions reopen the `/events` request on every poll.
+- Update `tecnativa/docker-socket-proxy` to `v0.5.0` or later.
+- If you cannot update the proxy, add `option abortonclose` to the `defaults` section of its HAProxy configuration.

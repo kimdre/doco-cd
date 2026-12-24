@@ -82,6 +82,7 @@ func (dockerRuntimeQueries) ListManagedRepositoryServices(ctx context.Context, a
 type Manager struct {
 	cleanupRetries   cleanupRetryState
 	jobs             jobRegistry
+	eventStreams     eventStreamRegistry
 	deployments      deploymentTracker
 	schedulerHolds   schedulerHoldRegistry
 	limiter          *DeployerLimiter
@@ -200,7 +201,7 @@ type job struct {
 	readyOnce                sync.Once
 	closeOnce                sync.Once
 	// contextCLIs maps context name (empty string = default) to its Docker CLI and metadata.
-	// Populated at the start of run() and closed when the job exits.
+	// Populated at the start of run(). The context registry owns and closes the CLIs.
 	contextCLIs map[string]contextCLIEntry
 	// carried maps deploy configs taken over from a previous job to the
 	// request they were deployed with. The newer revision was skipped, so
@@ -264,6 +265,16 @@ func (j *job) close() {
 
 		close(j.closeChan)
 	})
+}
+
+// isClosed returns whether the job was replaced or stopped.
+func (j *job) isClosed() bool {
+	select {
+	case <-j.closeChan:
+		return true
+	default:
+		return false
+	}
 }
 
 func (j *job) signalReady() {
@@ -333,6 +344,7 @@ func (m *Manager) Close() {
 			job.close()
 		}
 
+		m.eventStreams.close()
 		m.jobWG.Wait()
 
 		m.deployments.clear()
@@ -716,8 +728,10 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 			delete(m.jobs.jobs, req.key())
 		}
 
-		m.jobs.mu.Unlock()
+		// Close the streams before the next job can register, so its streams stay open.
 		old.close()
+		m.eventStreams.closeJob(req.key())
+		m.jobs.mu.Unlock()
 		newJob.signalReady()
 
 		return
@@ -728,9 +742,10 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 
 	m.jobWG.Add(1)
 	m.jobs.jobs[req.key()] = newJob
-	m.jobs.mu.Unlock()
-
+	// Close the old job before the next job can register. A closed job can no
+	// longer attach to event streams, so it cannot take them from its successors.
 	old.close()
+	m.jobs.mu.Unlock()
 
 	jobLog := req.Logger
 
