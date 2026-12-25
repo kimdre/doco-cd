@@ -51,14 +51,14 @@ func ResolveReferenceCommit(repo *git.Repository, ref string) (plumbing.Hash, er
 	}
 
 	remoteHash := refSet.RemoteHash
-	if remoteHash == plumbing.ZeroHash {
+	if remoteHash.IsZero() {
 		if rRef, rErr := repo.Reference(refSet.RemoteRef, true); rErr == nil {
 			remoteHash = rRef.Hash()
 		}
 	}
 
 	if strings.HasPrefix(string(desiredLocal), BranchPrefix) {
-		if remoteHash != plumbing.ZeroHash {
+		if !remoteHash.IsZero() {
 			return resolveCheckoutCommitHash(repo, remoteHash)
 		}
 

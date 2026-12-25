@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
@@ -49,7 +50,29 @@ func (l *localRepoLoader) Load(ep *transport.Endpoint) (storer.Storer, error) {
 		return nil, err
 	}
 
-	return gitfs.NewStorage(gitDir, cache.NewObjectLRUDefault()), nil
+	storage := gitfs.NewStorage(gitDir, cache.NewObjectLRUDefault())
+	if usesSHA256(storage) {
+		return nil, ErrUnsupportedObjectFormat
+	}
+
+	return storage, nil
+}
+
+// usesSHA256 reports whether the repository config selects the SHA-256 object format.
+// go-git only checks repository extensions in git.Open, which this transport does not use.
+// An unreadable config returns false, so the transfer itself reports the problem.
+func usesSHA256(storage storer.Storer) bool {
+	configStorer, ok := storage.(config.ConfigStorer)
+	if !ok {
+		return false
+	}
+
+	cfg, err := configStorer.Config()
+	if err != nil || !cfg.Raw.HasSection("extensions") {
+		return false
+	}
+
+	return strings.EqualFold(cfg.Raw.Section("extensions").Option("objectformat"), "sha256")
 }
 
 // resolveGitDir returns the filesystem holding the git directory for a repository path.

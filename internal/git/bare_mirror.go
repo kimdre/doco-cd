@@ -267,7 +267,7 @@ func cloneBareWithRetry(ctx context.Context, path string, opts *git.CloneOptions
 
 		repo, err = git.PlainCloneContext(ctx, path, true, opts)
 
-		return err
+		return wrapObjectFormatError(err)
 	})
 	if err != nil {
 		if ctx.Err() != nil {

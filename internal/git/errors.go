@@ -1,13 +1,16 @@
 package git
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 
 	"github.com/kimdre/doco-cd/internal/common/errdecode"
@@ -28,6 +31,7 @@ var (
 	ErrCredentialHostMismatch     = errors.New("git credentials were resolved for a different host")
 	ErrInvalidRepositoryHost      = errors.New("repository URL has no valid host")
 	ErrInvalidAuthDomain          = errors.New("invalid GIT_AUTH_DOMAINS domain pattern")
+	ErrUnsupportedObjectFormat    = errors.New("repository uses the SHA-256 object format, which is not supported yet; use a SHA-1 repository instead")
 )
 
 // IsRefUnreachableError returns true when the error indicates the requested ref
@@ -51,7 +55,20 @@ func IsRefUnreachableError(err error) bool {
 		strings.Contains(msg, "reference not found")
 }
 
-// isNonRecoverableError returns true for auth, network, or proxy errors that
+// sha256Capability is the capability a Git server advertises for a SHA-256 repository.
+var sha256Capability = []byte("object-format=sha256")
+
+// wrapObjectFormatError adds ErrUnsupportedObjectFormat to the decode error that go-git v5
+// returns for the advertisement of a SHA-256 repository. Other errors are returned unchanged.
+func wrapObjectFormatError(err error) error {
+	if unexpected, ok := errors.AsType[*packp.ErrUnexpectedData](err); ok && bytes.Contains(unexpected.Data, sha256Capability) {
+		return fmt.Errorf("%w: %w", ErrUnsupportedObjectFormat, err)
+	}
+
+	return err
+}
+
+// isNonRecoverableError returns true for auth, network, proxy, or object format errors that
 // should NOT trigger a deepen attempt.
 func isNonRecoverableError(err error) bool {
 	if err == nil {
@@ -60,7 +77,8 @@ func isNonRecoverableError(err error) bool {
 
 	if errors.Is(err, transport.ErrAuthenticationRequired) ||
 		errors.Is(err, transport.ErrAuthorizationFailed) ||
-		errors.Is(err, transport.ErrInvalidAuthMethod) {
+		errors.Is(err, transport.ErrInvalidAuthMethod) ||
+		errors.Is(err, ErrUnsupportedObjectFormat) {
 		return true
 	}
 

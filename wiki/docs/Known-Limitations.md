@@ -26,6 +26,15 @@ In Swarm mode, the `jobs:` element is ignored and doco-cd logs a warning.
 
 To run scheduled jobs today, use the [service labels](Advanced/Job-Scheduling.md#configuration) of the built-in job scheduler.
 
+## SHA-256 Git repositories
+
+Doco-CD currently can only read Git repositories that use the SHA-1 object format, which is the default in Git. 
+Repositories created with `git init --object-format=sha256` are not supported yet until `go-git v6` is available.
+Doco-CD stops the deployment with the error `repository uses the SHA-256 object format, which is not supported yet`.
+
+Create the repository with `git init --object-format=sha1` instead, or select SHA-1 when your Git hosting service asks for the object format.
+See [issue #2373](https://github.com/kimdre/doco-cd/issues/2373) for the progress on SHA-256 support.
+
 ## Running pre- and post-deployment scripts
 
 Doco-CD does not provide a shell environment for security reasons. Therefore, running shell scripts inside the Doco-CD container is not supported.
