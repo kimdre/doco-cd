@@ -11,6 +11,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/secretprovider/bitwardensecretsmanager"
 	"github.com/kimdre/doco-cd/internal/secretprovider/infisical"
 	"github.com/kimdre/doco-cd/internal/secretprovider/openbao"
+	"github.com/kimdre/doco-cd/internal/secretprovider/scalewaysecretmanager"
 	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
 	"github.com/kimdre/doco-cd/internal/secretprovider/webhook"
 )
@@ -124,6 +125,18 @@ func Initialize(ctx context.Context, provider, version string) (SecretProvider, 
 		}
 
 		p, err = openbao.NewProviderWithConfig(ctx, cfg)
+	case scalewaysecretmanager.Name:
+		cfg, cfgErr := scalewaysecretmanager.GetConfig()
+		if cfgErr != nil {
+			return nil, cfgErr
+		}
+
+		prov, provErr := scalewaysecretmanager.NewValueProvider(cfg)
+		if provErr != nil {
+			return nil, provErr
+		}
+
+		p = AdaptSecretValueProvider(scalewaysecretmanager.Name, prov)
 	case webhook.Name:
 		cfg, cfgErr := webhook.GetConfig()
 		if cfgErr != nil {
