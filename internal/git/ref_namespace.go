@@ -20,6 +20,9 @@ import (
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 )
 
+// maxLooseRefSize is the size of a loose reference file with a SHA-256 hash and a CRLF line ending.
+const maxLooseRefSize = 66
+
 // refNamespaceError prevents a failed local repair from selecting a tag or re-cloning.
 type refNamespaceError struct {
 	cause error
@@ -129,7 +132,7 @@ func repairRefNamespace(repo *git.Repository, specs []config.RefSpec, fetchErr e
 		}
 
 		cleanup.live[ref.Name()] = true
-		if ref.Type() != plumbing.HashReference || ref.Hash() == plumbing.ZeroHash {
+		if ref.Type() != plumbing.HashReference || ref.Hash().IsZero() {
 			continue
 		}
 
@@ -436,7 +439,7 @@ func (c *refNamespaceCleanup) inspectLooseBlocker(name plumbing.ReferenceName) e
 		return fmt.Errorf("read blocking reference %s: %w", name, err)
 	}
 
-	content, readErr := io.ReadAll(io.LimitReader(file, 43))
+	content, readErr := io.ReadAll(io.LimitReader(file, maxLooseRefSize+1))
 
 	closeErr := file.Close()
 	if err := errors.Join(readErr, closeErr); err != nil {
@@ -444,7 +447,7 @@ func (c *refNamespaceCleanup) inspectLooseBlocker(name plumbing.ReferenceName) e
 	}
 
 	hash := strings.TrimSpace(string(content))
-	if len(content) > 42 || !plumbing.IsHash(hash) || plumbing.NewHash(hash) == plumbing.ZeroHash {
+	if len(content) > maxLooseRefSize || !plumbing.IsHash(hash) || plumbing.NewHash(hash).IsZero() {
 		return fmt.Errorf("blocking file %s is not a hash reference", name)
 	}
 
@@ -525,7 +528,7 @@ func readNamespacePackedRefs(fs billy.Filesystem) (_ []*plumbing.Reference, err 
 		hash, name, ok := strings.Cut(line, " ")
 
 		ref := plumbing.ReferenceName(name)
-		if !ok || !plumbing.IsHash(hash) || plumbing.NewHash(hash) == plumbing.ZeroHash || !ref.IsSafe() || ref.Validate() != nil {
+		if !ok || !plumbing.IsHash(hash) || plumbing.NewHash(hash).IsZero() || !ref.IsSafe() || ref.Validate() != nil {
 			return nil, errors.New("malformed packed reference during namespace repair")
 		}
 

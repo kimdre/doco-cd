@@ -77,7 +77,7 @@ type ParsedPayload struct {
 // CommitSHAString returns the CommitSHA as a string.
 // If the CommitSHA is empty, it returns an empty string.
 func (p ParsedPayload) CommitSHAString() string {
-	if p.CommitSHA == plumbing.ZeroHash {
+	if p.CommitSHA.IsZero() {
 		return ""
 	}
 

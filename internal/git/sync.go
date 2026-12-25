@@ -360,7 +360,7 @@ func fetchRepositoryLocked(ctx context.Context, repo *git.Repository, url, ref s
 					return nil
 				}
 
-				return err
+				return wrapObjectFormatError(err)
 			})
 		}, func() ([]*plumbing.Reference, error) {
 			remote := git.NewRemote(repo.Storer, &config.RemoteConfig{Name: opts.RemoteName, URLs: []string{opts.RemoteURL}})
@@ -376,7 +376,7 @@ func fetchRepositoryLocked(ctx context.Context, repo *git.Repository, url, ref s
 					CABundle: opts.CABundle, ProxyOptions: opts.ProxyOptions,
 				})
 
-				return err
+				return wrapObjectFormatError(err)
 			})
 
 			return refs, err

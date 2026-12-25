@@ -53,6 +53,17 @@ func TestIsBranchOrTagDeletionEvent(t *testing.T) {
 			expectedError:  false,
 		},
 		{
+			name:        "GitHub push event with zero SHA-256 (branch deletion)",
+			provider:    Github,
+			eventHeader: "push",
+			payload: ParsedPayload{
+				Before: plumbing.NewHash(strings.Repeat("1", 64)),
+				After:  plumbing.NewHash(strings.Repeat("0", 64)),
+			},
+			expectedResult: true,
+			expectedError:  false,
+		},
+		{
 			name:        "GitHub push event (not a deletion)",
 			provider:    Github,
 			eventHeader: "push",

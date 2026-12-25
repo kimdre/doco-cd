@@ -13,7 +13,6 @@ import (
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/cli/cli/command"
 	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/moby/moby/api/types/container"
 
 	types2 "github.com/kimdre/doco-cd/internal/config"
@@ -713,7 +712,7 @@ func (s *StageManager) resolveCommitSHA() string {
 
 	if s.Payload != nil {
 		sha := strings.TrimSpace(s.Payload.CommitSHAString())
-		if sha != "" && s.Payload.CommitSHA != plumbing.ZeroHash {
+		if sha != "" && !s.Payload.CommitSHA.IsZero() {
 			return sha
 		}
 	}

@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-
-	"github.com/go-git/go-git/v5/plumbing"
 )
 
 var ErrUnknownProvider = errors.New("unknown SCM provider")
@@ -29,7 +27,7 @@ func IsBranchOrTagDeletionEvent(r *http.Request, payload ParsedPayload, provider
 
 	switch provider {
 	case Github, Gitea, Gogs, Forgejo:
-		if payload.Before != plumbing.ZeroHash && payload.After == plumbing.ZeroHash {
+		if !payload.Before.IsZero() && payload.After.IsZero() {
 			return true, nil
 		}
 
@@ -43,11 +41,11 @@ func IsBranchOrTagDeletionEvent(r *http.Request, payload ParsedPayload, provider
 			return false, nil
 		}
 
-		if payload.After != plumbing.ZeroHash {
+		if !payload.After.IsZero() {
 			return false, nil
 		}
 		// Also verify checkout_sha is null for deletion events
-		return payload.CommitSHA == plumbing.ZeroHash, nil
+		return payload.CommitSHA.IsZero(), nil
 	case OCIRegistry:
 		// OCI events do not encode branch/tag deletion semantics.
 		return false, nil
