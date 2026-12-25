@@ -50,6 +50,7 @@ nav = [
       { "1Password Connect" = "External-Secrets/1Password-Connect.md" },
       { Infisical = "External-Secrets/Infisical.md" },
       { OpenBao = "External-Secrets/Openbao.md" },
+      { "Scaleway Secret Manager" = "External-Secrets/Scaleway-Secret-Manager.md" },
       { Webhook = "External-Secrets/Webhook.md" }] },
     { "Job Scheduling / Cron Jobs" = "Advanced/Job-Scheduling.md" },
     { "Local Filesystem Polling" = "Advanced/Local-Filesystem-Polling.md" },
