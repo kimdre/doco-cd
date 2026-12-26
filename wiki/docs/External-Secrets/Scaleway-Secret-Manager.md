@@ -63,5 +63,5 @@ external_secrets_paths:
 
 - With the path above, the secret `db-password` in the folder `/myapp` becomes `MYAPP_DB_PASSWORD`.
 - With `recursive: true`, secrets in sub folders are included. Their variable names contain the sub folder name, for example `MYAPP_DB_PASSWORD` for the secret `password` in `/myapp/db`.
-- The latest enabled revision of each secret is used. Secrets without an enabled revision are skipped.
+- The latest enabled revision of each secret is used. Secrets without an enabled revision are skipped and a warning with their name is logged.
 - The IAM application needs the `SecretManagerReadOnly` permission set to list the secrets, in addition to `SecretManagerSecretAccess`.

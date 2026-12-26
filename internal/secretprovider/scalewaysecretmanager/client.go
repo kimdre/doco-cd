@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -70,7 +71,7 @@ func (p *ValueProvider) GetSecret(ctx context.Context, ref string) (string, erro
 // GetSecretsByPath retrieves the latest enabled revision of all secrets in a folder of the project.
 // The path "/" selects the root folder. With recursive set, secrets of all sub folders are
 // included and their names contain the relative folder (for example "sub/name").
-// Secrets without an enabled revision are skipped.
+// Secrets without an enabled revision are skipped with a warning.
 func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recursive bool) (map[string]string, error) {
 	folder := "/" + strings.Trim(path, "/")
 
@@ -101,6 +102,8 @@ func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recur
 			Revision: latestEnabled,
 		}, scw.WithContext(ctx))
 		if _, notFound := errors.AsType[*scw.ResourceNotFoundError](err); notFound {
+			slog.Warn("skipping secret without an enabled revision", slog.String("secret", fullName))
+
 			continue
 		}
 
