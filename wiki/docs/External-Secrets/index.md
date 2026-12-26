@@ -21,6 +21,7 @@ This allows you to keep your secrets out of your Git repository and manage them 
 | [1Password](1Password.md)                                       | https://1password.com                                                                           |
 | [Infisical](Infisical.md)                                       | https://infisical.com/                                                                          |
 | [OpenBao](Openbao.md)                                           | https://openbao.org/                                                                            |
+| [Scaleway Secret Manager](Scaleway-Secret-Manager.md)           | https://www.scaleway.com/en/secret-manager/                                                     |
 | [Webhook](Webhook.md)                                           | Fetch secrets from any remote service via HTTP requests with a flexible configuration           |
 
 !!! tip
@@ -206,7 +207,8 @@ A name that starts with a digit gets an underscore in front. With the example ab
 !!! note "Supported providers"
     Bulk fetching is available for [Infisical](Infisical.md#fetching-all-secrets-of-a-path), [OpenBao](Openbao.md#fetching-all-secrets-of-a-path) (KV v2),
     [AWS Secrets Manager](AWS-Secrets-Manager.md#fetching-all-secrets-of-a-path), [Azure Key Vault](Azure-Key-Vault.md#fetching-all-secrets-of-a-path),
-    [Bitwarden Secrets Manager](Bitwarden-Secrets-Manager.md#fetching-all-secrets-of-a-path)
+    [Bitwarden Secrets Manager](Bitwarden-Secrets-Manager.md#fetching-all-secrets-of-a-path),
+    [Scaleway Secret Manager](Scaleway-Secret-Manager.md#fetching-all-secrets-of-a-path)
     and [1Password](1Password.md#fetching-all-secrets-of-a-path) (Environments and vault items. [1Password Connect](1Password-Connect.md) supports vault items only).
     The [Webhook](Webhook.md) provider does not support it. The deployment fails with an error if you use `external_secrets_paths` with it.
 
