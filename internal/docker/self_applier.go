@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
@@ -90,9 +91,13 @@ func applierName(containerName string) string {
 
 // selfUpdateStageApplier starts the clone that replaces this container. The
 // predecessor keeps serving until the applier stops it.
-func selfUpdateStageApplier(ctx context.Context, apiClient client.APIClient, record *selfupdate.Record, log *slog.Logger) error {
+func selfUpdateStageApplier(
+	ctx context.Context, apiClient client.APIClient, project *types.Project, record *selfupdate.Record, log *slog.Logger,
+) error {
 	opts := SelfUpdateConfig()
-	return stageSelfApplier(ctx, apiClient, opts.Store, opts.Identity.ContainerID, opts.DataMountPath, record, log)
+	targets := injectedFileTargets(project.Services[record.Service])
+
+	return stageSelfApplier(ctx, apiClient, opts.Store, opts.Identity.ContainerID, opts.DataMountPath, targets, record, log)
 }
 
 type selfApplierJournal interface {
@@ -101,12 +106,14 @@ type selfApplierJournal interface {
 }
 
 // stageSelfApplier creates and starts a recoverable clone, cleaning it up or
-// retaining its journal entry if any staging step fails.
+// retaining its journal entry if any staging step fails. fileTargets names
+// additional paths that may hold injected secrets or configs.
 func stageSelfApplier(
 	ctx context.Context,
 	apiClient client.APIClient,
 	store selfApplierJournal,
 	ownID, dataMountPath string,
+	fileTargets []string,
 	record *selfupdate.Record,
 	log *slog.Logger,
 ) error {
@@ -129,6 +136,17 @@ func stageSelfApplier(
 	}
 
 	record.Applier = selfupdate.ContainerRef{ID: created.ID, Name: createOpts.Name}
+
+	// The clone runs the predecessor's configuration, so it needs the
+	// predecessor's injected files to boot. A rollback later copies them back.
+	record.InjectedFiles, err = findInjectedFiles(ctx, apiClient, inspect.Container, fileTargets, log)
+	if err != nil {
+		return fmt.Errorf("find injected secrets and configs: %w", err)
+	}
+
+	if err = copyInjectedFiles(ctx, apiClient, ownID, created.ID, record.InjectedFiles); err != nil {
+		return fmt.Errorf("copy injected secrets and configs to the applier: %w", err)
+	}
 
 	// A clone that keeps the predecessor's network mode already joined that
 	// network on create; Docker rejects a second endpoint.

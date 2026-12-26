@@ -315,6 +315,13 @@ func restoreSelfDriftProject(
 
 			id = created.ID
 
+			// The applier only holds the injected files of the self service.
+			if old.ID == record.Predecessor.ID {
+				if err = copyInjectedFiles(ctx, apiClient, record.Applier.ID, id, record.InjectedFiles); err != nil {
+					return selfupdate.ContainerRef{}, fmt.Errorf("restore injected secrets and configs of %s: %w", opts.Name, err)
+				}
+			}
+
 			existing, inspectErr = apiClient.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 			if inspectErr != nil {
 				return selfupdate.ContainerRef{}, fmt.Errorf("inspect restored container %s: %w", id, inspectErr)

@@ -26,6 +26,12 @@ type stagingApplierClient struct {
 	startCalls  int
 	connections []string
 	connectErr  error
+
+	changes           []container.FilesystemChange
+	directories       []string
+	diffErr           error
+	copyErr           error
+	copiedBeforeStart []string
 }
 
 // ContainerInspect supplies the source container for clone staging tests.
@@ -150,7 +156,7 @@ func TestFailedApplierStageCleansOrRetainsClone(t *testing.T) {
 
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-			err := stageSelfApplier(t.Context(), fake, journal, "old", "", &record, log)
+			err := stageSelfApplier(t.Context(), fake, journal, "old", "", nil, &record, log)
 			if err == nil || record.Applier.ID != "clone" {
 				t.Fatalf("stage = %+v, %v; want clone ID retained on failure", record.Applier, err)
 			}
@@ -245,7 +251,7 @@ func TestStageSelfApplierNetworks(t *testing.T) {
 			fake := &stagingApplierClient{source: &source}
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-			if err := stageSelfApplier(t.Context(), fake, store, "old", "", &record, log); err != nil {
+			if err := stageSelfApplier(t.Context(), fake, store, "old", "", nil, &record, log); err != nil {
 				t.Fatal(err)
 			}
 
@@ -274,7 +280,7 @@ func TestFailedApplierStageDoesNotRemoveAdvancedJournal(t *testing.T) {
 	journal := stagingApplierJournal{store: store, updateErr: errors.New("failed to mark applying")}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	stageErr := stageSelfApplier(t.Context(), fake, journal, "old", "", &record, log)
+	stageErr := stageSelfApplier(t.Context(), fake, journal, "old", "", nil, &record, log)
 	if stageErr == nil {
 		t.Fatal("expected stage error")
 	}

@@ -366,6 +366,12 @@ func TestSelfUpdateRollback(t *testing.T) {
 
 					return len(running) == 1 && h.ContainerHealthy(running[0].ID)
 				})
+
+				// A clone that cannot boot also ends in a rollback, but before
+				// it replaces anything. A new ID proves the full path ran.
+				if h.SelfContainerID() == oldID {
+					t.Error("the applier failed before it replaced the previous container")
+				}
 			}
 
 			h.WaitFor(2*time.Minute, "exactly one self container is left", func() bool {
@@ -430,7 +436,8 @@ func TestSelfUpdateNetworkDrift(t *testing.T) {
 				}
 			})
 
-			if h.SelfContainerID() == "" {
+			oldID := h.SelfContainerID()
+			if oldID == "" {
 				t.Fatal("no running self container after bootstrap")
 			}
 
@@ -480,6 +487,10 @@ func TestSelfUpdateNetworkDrift(t *testing.T) {
 			})
 
 			selfID := h.SelfContainerID()
+			if selfID == oldID {
+				t.Error("the applier failed before it replaced the previous container")
+			}
+
 			if !h.RunsSelfImage(selfID, wantTag) {
 				t.Errorf("self container image = %q, want %s", h.ContainerImage(selfID), wantTag)
 			}

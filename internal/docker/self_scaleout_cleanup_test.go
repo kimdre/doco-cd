@@ -35,6 +35,20 @@ func (c *failedScaleOutClient) ContainerRemove(_ context.Context, id string, _ c
 	return client.ContainerRemoveResult{}, c.removeErr
 }
 
+func TestFindSelfSuccessorIgnoresAuxiliaryContainers(t *testing.T) {
+	fake := &failedScaleOutClient{containers: []container.Summary{
+		{ID: "old"},
+		{ID: "hook", Labels: map[string]string{api.HookLabel: "pre_start"}},
+		{ID: "job", Labels: map[string]string{api.OneoffLabel: "True"}},
+		{ID: "new"},
+	}}
+
+	got, err := findSelfSuccessor(t.Context(), fake, &selfTarget{Project: "stack", Service: "app"}, "old")
+	if err != nil || got.ID != "new" {
+		t.Fatalf("successor = %v, %v; want new", got, err)
+	}
+}
+
 // TestCleanupFailedScaleOutPreservesJournalForRetry keeps the journal when
 // cleanup cannot confirm the successor was removed.
 func TestCleanupFailedScaleOutPreservesJournalForRetry(t *testing.T) {

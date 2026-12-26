@@ -144,7 +144,7 @@ func (h *Harness) prepareSelfUpdateFixture() {
 	}
 
 	env := fmt.Sprintf(
-		"E2E_SELF_IMAGE_REPO=%s\nE2E_NETWORK=%s\nE2E_DATA_VOLUME=%s\nE2E_SCENARIO=%s\nE2E_POLL_INTERVAL=%s\n",
+		"E2E_SELF_IMAGE_REPO=%s\nE2E_NETWORK=%s\nE2E_DATA_VOLUME=%s\nE2E_SCENARIO=%s\nE2E_POLL_INTERVAL=%s\nE2E_WEBHOOK_SECRET=e2e-injected-secret\n",
 		h.selfImageRepo, h.net.Name, h.dataVolume, h.scenario, interval,
 	)
 

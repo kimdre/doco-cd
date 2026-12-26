@@ -383,7 +383,7 @@ func runSelfUpdate(
 			scaleOutAttempted = true
 			err = selfUpdateScaleOut(ctx, dockerCli, project, deployConfig, target, record, log)
 		case selfupdate.StrategyApplier:
-			err = selfUpdateStageApplier(ctx, apiClient, record, log)
+			err = selfUpdateStageApplier(ctx, apiClient, project, record, log)
 		default:
 			err = fmt.Errorf("%w: strategy %q", selfupdate.ErrUnsupported, strategy)
 		}
@@ -633,7 +633,7 @@ func selfUpdateScaleOut(
 		return fmt.Errorf("record successor: %w", err)
 	}
 
-	if _, err = apiClient.ContainerStart(ctx, successor.ID, client.ContainerStartOptions{}); err != nil {
+	if err = startSelfService(ctx, service, &scaleProject, target.Service); err != nil {
 		return removeSuccessorAndFail(ctx, apiClient, successor.ID, fmt.Errorf("start successor: %w", err), log)
 	}
 
@@ -713,7 +713,7 @@ func listSelfSuccessors(ctx context.Context, apiClient client.APIClient, target 
 	var found []selfupdate.ContainerRef
 
 	for _, c := range list.Items {
-		if c.ID != ownID {
+		if c.ID != ownID && !isAuxiliaryContainer(c.Labels) {
 			ref := selfupdate.ContainerRef{ID: c.ID}
 			if len(c.Names) > 0 {
 				ref.Name = c.Names[0]

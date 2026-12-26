@@ -103,6 +103,10 @@ func restoreSelfPredecessor(
 		return selfupdate.ContainerRef{}, fmt.Errorf("recreate the previous container: %w", err)
 	}
 
+	if err = copyInjectedFiles(restoreCtx, apiClient, record.Applier.ID, created.ID, record.InjectedFiles); err != nil {
+		return selfupdate.ContainerRef{}, fmt.Errorf("restore injected secrets and configs: %w", err)
+	}
+
 	if _, err = apiClient.ContainerStart(restoreCtx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return selfupdate.ContainerRef{}, fmt.Errorf("start the recreated previous container: %w", err)
 	}
