@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	secret "github.com/scaleway/scaleway-sdk-go/api/secret/v1beta1"
@@ -94,8 +95,8 @@ func TestValueProviderGetSecret(t *testing.T) {
 
 	client.accessErr = errors.New("access failed")
 
-	if _, err := provider.GetSecret(t.Context(), "token"); !errors.Is(err, client.accessErr) {
-		t.Fatalf("GetSecret() error = %v, want access error", err)
+	if _, err := provider.GetSecret(t.Context(), "/app/token"); !errors.Is(err, client.accessErr) || !strings.Contains(err.Error(), `"/app/token"`) {
+		t.Fatalf("GetSecret() error = %v, want access error that names the reference", err)
 	}
 }
 
@@ -146,10 +147,10 @@ func TestValueProviderGetSecretsByPathPropagatesErrors(t *testing.T) {
 	}
 
 	accessErr := errors.New("access failed")
-	client := &fakeSecretClient{secrets: []*secret.Secret{{ID: "one", Path: "/", Name: "token"}}, accessErr: accessErr}
+	client := &fakeSecretClient{secrets: []*secret.Secret{{ID: "one", Path: "/app", Name: "token"}}, accessErr: accessErr}
 
-	if _, err := (&ValueProvider{client: client}).GetSecretsByPath(t.Context(), "/", false); !errors.Is(err, accessErr) {
-		t.Fatalf("GetSecretsByPath() error = %v, want access error", err)
+	if _, err := (&ValueProvider{client: client}).GetSecretsByPath(t.Context(), "/app", false); !errors.Is(err, accessErr) || !strings.Contains(err.Error(), `"/app/token"`) {
+		t.Fatalf("GetSecretsByPath() error = %v, want access error that names the secret", err)
 	}
 }
 

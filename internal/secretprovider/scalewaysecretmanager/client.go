@@ -52,7 +52,7 @@ func NewValueProvider(cfg *Config) (*ValueProvider, error) {
 func (p *ValueProvider) GetSecret(ctx context.Context, ref string) (string, error) {
 	path, name, revision, err := parseSecretReference(ref)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("get secret %q: %w", ref, err)
 	}
 
 	version, err := p.client.AccessSecretVersionByPath(&secret.AccessSecretVersionByPathRequest{
@@ -61,7 +61,7 @@ func (p *ValueProvider) GetSecret(ctx context.Context, ref string) (string, erro
 		Revision:   revision,
 	}, scw.WithContext(ctx))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("get secret %q: %w", ref, err)
 	}
 
 	return string(version.Data), nil
@@ -89,7 +89,9 @@ func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recur
 	out := make(map[string]string)
 
 	for _, s := range list.Secrets {
-		name, ok := strings.CutPrefix(strings.TrimSuffix(s.Path, "/")+"/"+s.Name, prefix)
+		fullName := strings.TrimSuffix(s.Path, "/") + "/" + s.Name
+
+		name, ok := strings.CutPrefix(fullName, prefix)
 		if !ok {
 			continue
 		}
@@ -103,7 +105,7 @@ func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recur
 		}
 
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("get secret %q: %w", fullName, err)
 		}
 
 		out[name] = string(version.Data)
