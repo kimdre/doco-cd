@@ -38,6 +38,10 @@ A doco-cd stack must be defined in the deploy repository with the following rule
   self-updates do not use it.
 - Give the service a `healthcheck`. Without one doco-cd falls back to running
   `#!sh doco-cd healthcheck` inside the new container, which is slower.
+- Do not combine `#!yaml read_only: true` with secrets or configs that use an `environment` or `content` source.
+  Compose can only write them into a writable root filesystem and refuses to start the container. Use a `file` source instead.
+- Compose lifecycle hooks of the doco-cd service run during a self-update. `post_start` hooks run with both
+  [strategies](#strategies), `pre_start` hooks only with `applier`.
 
 !!! warning "Keep Docker socket proxies outside the self-updating project"
     If doco-cd accesses Docker through a socket proxy, run the proxy in a separate
@@ -145,6 +149,17 @@ The clone recreates the doco-cd service from outside, waits for health, and exit
 If the new version never becomes healthy, the clone restores the previous container 
 from a snapshot taken before the attempt. Whichever instance runs afterwards, the replacement or the restored one,
 sends the deployment notification and completes the check run or commit status.
+
+The clone and a restored doco-cd container use the previous values of secrets and configs from `environment` or `content` sources.
+For custom targets outside `/run/secrets`, keep the path in the new Compose definition or point a `*_FILE` setting in the running container at it.
+For this, a Docker socket proxy must allow `/containers/{id}/changes` (read) and `/containers/{id}/archive` (read and write).
+If the proxy denies the file listing and the running container has a content digest label, doco-cd stops the update before replacing it.
+Without that label, doco-cd logs a warning and continues without copying files.
+
+!!! warning "Other services after a failed network change"
+    If an update that recreates a project network fails, the clone also restores the other services attached to it.
+    A restored service does not get its secrets and configs with an `environment` or `content` source back.
+    Use a `file` source for them, or redeploy the stack after the rollback.
 
 Expect a brief interruption while the replacement starts and becomes healthy. 
 Webhook requests during the interruption may receive an 503 error. 

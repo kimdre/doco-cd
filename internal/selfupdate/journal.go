@@ -159,6 +159,9 @@ type Record struct {
 	CreatedAt    time.Time         `json:"created_at"`
 	UpdatedAt    time.Time         `json:"updated_at"`
 	History      []Transition      `json:"history"`
+
+	// The applier holds the file contents for rollback. Store only paths here.
+	InjectedFiles []string `json:"injected_files,omitempty"`
 }
 
 // Store persists handover records on the data volume.

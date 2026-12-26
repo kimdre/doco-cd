@@ -9,6 +9,7 @@ services:
       LOG_LEVEL: debug
       SELF_UPDATE_ENABLED: "true"
       E2E_GENERATION: "1"
+      WEBHOOK_SECRET_FILE: /run/secrets/webhook_secret
       POLL_CONFIG: |
         - url: http://gitserver/${E2E_SCENARIO}.git
           reference: refs/heads/main
@@ -16,12 +17,19 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - data:/data
+    secrets: [webhook_secret]
     healthcheck:
       test: ["CMD", "/doco-cd", "healthcheck"]
       interval: 2s
       timeout: 3s
       start_period: 5s
       retries: 3
+
+# Compose injects environment secrets into the container when it starts, so
+# every container of the handover must receive this file or doco-cd cannot boot.
+secrets:
+  webhook_secret:
+    environment: E2E_WEBHOOK_SECRET
 
 networks:
   default:

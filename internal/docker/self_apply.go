@@ -545,7 +545,7 @@ func applySelfService(
 		return err
 	}
 
-	if _, err = apiClient.ContainerStart(ctx, successor.ID, client.ContainerStartOptions{}); err != nil {
+	if err = startSelfService(ctx, service, project, record.Service); err != nil {
 		return fmt.Errorf("start the new container: %w", err)
 	}
 
