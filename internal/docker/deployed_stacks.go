@@ -81,8 +81,8 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient) ([]Dep
 			continue
 		}
 
-		ref, refErr := composeScheduledServiceRefFromLabels(cont.Labels)
-		if refErr != nil {
+		ref, metadataErr := composeScheduledServiceRefFromLabels(cont.Labels)
+		if metadataErr != nil {
 			continue
 		}
 
@@ -103,8 +103,8 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient) ([]Dep
 				continue
 			}
 
-			ref, refErr := composeScheduledServiceRefFromSwarmLabels(labels)
-			if refErr != nil {
+			ref, metadataErr := composeScheduledServiceRefFromSwarmLabels(labels)
+			if metadataErr != nil {
 				continue
 			}
 
