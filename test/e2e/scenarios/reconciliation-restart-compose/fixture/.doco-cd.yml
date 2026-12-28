@@ -1,0 +1,16 @@
+name: e2e-reconciliation-restart-compose
+working_dir: app
+swarm:
+  enabled: false
+reconciliation:
+  enabled: true
+  events: [die, destroy]
+---
+name: e2e-reconciliation-restart-compose-paused
+working_dir: paused
+pause: false
+swarm:
+  enabled: false
+reconciliation:
+  enabled: true
+  events: [die, destroy]

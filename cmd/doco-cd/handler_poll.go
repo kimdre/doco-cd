@@ -69,7 +69,14 @@ func StartPoll(ctx context.Context, h *orchestrationHandler, pollConfig poll.Con
 
 	h.log.Debug("Starting poll handler", "config", &pollConfig)
 
+	h.startupPolls.Add(1)
+
+	pollJob.OnStartup = sync.OnceFunc(h.startupPolls.Done)
+
 	wg.Go(func() {
+		// The handler can return before it reaches its loop, for example because of an invalid schedule.
+		defer pollJob.OnStartup()
+
 		h.PollHandler(ctx, pollJob)
 		h.log.Debug("PollJob handler stopped", "config", &pollConfig)
 	})
@@ -200,6 +207,10 @@ func (h *orchestrationHandler) PollHandler(ctx context.Context, pollJob *poll.Jo
 		logger.Info("waiting for next scheduled poll",
 			slog.String("schedule", pollJob.Config.Schedule),
 			slog.String("next_run", time.Unix(pollJob.NextRun, 0).Format(time.RFC3339)))
+	}
+
+	if pollJob.OnStartup != nil {
+		pollJob.OnStartup()
 	}
 
 	if pollJob.Config.RunOnce {
@@ -364,6 +375,21 @@ func pollError(
 	}
 }
 
+// pollSourceRef returns the source URL that a poll deploys from and reports whether a rewrite was applied.
+func pollSourceRef(pollConfig poll.Config, appConfig *app.Config) (string, bool) {
+	if config.NormalizeSourceType(pollConfig.Source) != config.SourceTypeGit {
+		return pollConfig.SourceUrl, false
+	}
+
+	if appConfig == nil {
+		return config.NormalizeGitURL(pollConfig.SourceUrl), false
+	}
+
+	rewritten, applied := rewriteSourceURL(pollConfig.SourceUrl, appConfig.SourceURLRewrites)
+
+	return config.NormalizeGitURL(rewritten), applied
+}
+
 // RunPoll deploys compose projects based on the provided configuration. triggerReason
 // identifies what caused this run (e.g. "poll" for interval/API-triggered runs, or
 // "poll-watch" when triggered by the local repository filesystem watcher) and is
@@ -373,18 +399,8 @@ func RunPoll(ctx context.Context, pollConfig poll.Config, appConfig *app.Config,
 ) error {
 	startTime := time.Now()
 	sourceType := config.NormalizeSourceType(pollConfig.Source)
-	sourceRef := pollConfig.SourceUrl
 	entity := source.EntityLabel(sourceType)
-	sourceURLRewriteApplied := false
-
-	if sourceType == config.SourceTypeGit && appConfig != nil {
-		var rewritten string
-
-		rewritten, sourceURLRewriteApplied = rewriteSourceURL(sourceRef, appConfig.SourceURLRewrites)
-		sourceRef = config.NormalizeGitURL(rewritten)
-	} else if sourceType == config.SourceTypeGit {
-		sourceRef = config.NormalizeGitURL(sourceRef)
-	}
+	sourceRef, sourceURLRewriteApplied := pollSourceRef(pollConfig, appConfig)
 
 	repoName := git.GetRepoName(sourceRef)
 	if sourceType == config.SourceTypeOCI {

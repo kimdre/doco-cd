@@ -938,3 +938,79 @@ func TestStartPollKeepsScheduledJobWithoutInterval(t *testing.T) {
 		t.Fatal("scheduled poll job did not stop after cancellation")
 	}
 }
+
+func TestStartPollSignalsFinishedStartup(t *testing.T) {
+	log := logger.New(logger.LevelCritical)
+	release := make(chan struct{})
+
+	h := &orchestrationHandler{
+		log: log,
+
+		controlPlaneRuns: newTestControlPlaneRuns(t, testControlPlaneRunsOptions{
+			log: log,
+			pollRunner: func(ctx context.Context, _ poll.Config, _ *app.Config, _ container.MountPoint,
+				_ command.Cli, _ *docker.ContextRegistry, _ *slog.Logger, _ notification.Metadata, _ secretprovider.SecretProvider,
+				_ string,
+			) error {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+
+				return nil
+			},
+		}),
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	var wg sync.WaitGroup
+
+	defer wg.Wait()
+	defer cancel()
+
+	started := func(cfg poll.Config) <-chan struct{} {
+		t.Helper()
+
+		cfg.SourceUrl = "https://github.com/kimdre/doco-cd_tests.git"
+		cfg.Reference = "main"
+
+		if err := StartPoll(ctx, h, cfg, &wg); err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{})
+
+		go func() {
+			h.startupPolls.Wait()
+			close(done)
+		}()
+
+		return done
+	}
+
+	requireDone := func(done <-chan struct{}) {
+		t.Helper()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("startup was not reported as finished")
+		}
+	}
+
+	// These jobs do not poll on startup.
+	requireDone(started(poll.Config{Schedule: "@yearly"}))
+	requireDone(started(poll.Config{Schedule: "invalid"}))
+
+	done := started(poll.Config{Interval: 3600})
+
+	select {
+	case <-done:
+		t.Fatal("startup was reported as finished during the startup poll")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	requireDone(done)
+}

@@ -1,0 +1,18 @@
+name: e2e-reconciliation-restart-swarm
+working_dir: app
+context: remote
+swarm:
+  enabled: true
+reconciliation:
+  enabled: true
+  events: [destroy]
+---
+name: e2e-reconciliation-restart-swarm-paused
+working_dir: paused
+context: remote
+pause: false
+swarm:
+  enabled: true
+reconciliation:
+  enabled: true
+  events: [destroy]

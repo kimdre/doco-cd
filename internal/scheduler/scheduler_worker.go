@@ -39,6 +39,10 @@ func (s *scheduler) run(ctx context.Context) {
 
 	s.recoverExecutions(ctx)
 
+	if s.recovered != nil {
+		close(s.recovered)
+	}
+
 	nextRun, hasNextRun := s.refreshJobs(ctx, schedulerNow())
 
 	for {

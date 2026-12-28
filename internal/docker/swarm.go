@@ -460,6 +460,11 @@ func addSwarmServiceLabels(stack *composetypes.Config, project *types.Project, d
 		DocoCDLabels.Source.ConfigWorkingDir:        deployConfig.Internal.ConfigSourceWorkingDir,
 	}
 
+	// Only a service-level label: a changed definition must not recreate the tasks.
+	if deployConfig.Internal.InlineFingerprint != "" {
+		sharedServiceSpecLabels[DocoCDLabels.Deployment.InlineFingerprint] = deployConfig.Internal.InlineFingerprint
+	}
+
 	maps.Copy(sharedServiceSpecLabels, stableLabels)
 
 	for i, s := range stack.Services {

@@ -560,6 +560,26 @@ func run() error {
 
 	logSyncWindows(log.Logger, c.SyncWindows, time.Now())
 
+	recovery, err := controlplane.NewRecovery(controlplane.RecoveryDependencies{
+		AppConfig:      c,
+		Logger:         log.Logger,
+		Contexts:       contexts,
+		Jobs:           reconciliationManager,
+		DataMountPoint: dataMountPoint,
+		PollSourceRef: func(pollConfig poll.Config) string {
+			sourceRef, _ := pollSourceRef(pollConfig, c)
+
+			return sourceRef
+		},
+	})
+	if err != nil {
+		log.Critical("failed to create reconciliation recovery", logger.ErrAttr(err))
+
+		return err
+	}
+
+	recovered := recovery.Register(workCtx)
+
 	if len(c.PollConfig) > 0 {
 		log.Info(
 			"poll configuration found, scheduling polling jobs",
@@ -583,6 +603,22 @@ func run() error {
 	} else {
 		log.Info("scheduler disabled by configuration")
 	}
+
+	graceful.SafeGo(&wg, log.Logger, func() {
+		startupPollsDone := make(chan struct{})
+
+		go func() {
+			h.startupPolls.Wait()
+			close(startupPollsDone)
+		}()
+
+		ready := []<-chan struct{}{startupPollsDone}
+		if c.SchedulerEnabled {
+			ready = append(ready, schedulerManager.HoldsRecovered())
+		}
+
+		recovery.Activate(workCtx, recovered, ready...)
+	})
 
 	if c.CertRotationEnabled {
 		if c.SecretProvider != openbao.Name {

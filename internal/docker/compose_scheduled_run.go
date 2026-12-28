@@ -611,8 +611,35 @@ func loadComposeScheduledDeployConfig(
 	secretProvider secretprovider.SecretProvider,
 	opts ScheduledComposeOptions,
 ) (*deploy.Config, string, error) {
+	deployConfig, configRepoPath, deploymentRepoPath, err := loadLabeledDeployConfig(ctx, ref, nil, opts)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if err = prepareComposeScheduledDeployConfig(ctx, deployConfig, configRepoPath, deploymentRepoPath, secretProvider, opts); err != nil {
+		return nil, "", err
+	}
+
+	deployConfig.Internal.Hash, err = deployConfig.Hash()
+	if err != nil {
+		return nil, "", fmt.Errorf("hash deploy config for scheduled service %s: %w", deployConfig.Name, err)
+	}
+
+	return deployConfig, deploymentRepoPath, nil
+}
+
+// loadLabeledDeployConfig reloads the deploy config that ref's labels describe. It reads only local source
+// artifacts. It does not load env files and does not resolve external secrets.
+// inlineDeployments replaces the repository config files for deployments defined in the app config.
+// It returns the config, the root of the source that contains the config, and the root of the deployed source.
+func loadLabeledDeployConfig(
+	ctx context.Context,
+	ref composeScheduledServiceRef,
+	inlineDeployments []*deploy.Config,
+	opts ScheduledComposeOptions,
+) (*deploy.Config, string, string, error) {
 	if strings.TrimSpace(ref.RepositoryURL) == "" || strings.TrimSpace(ref.DeploymentName) == "" {
-		return nil, "", fmt.Errorf("%w: missing deployment repository and/or name label",
+		return nil, "", "", fmt.Errorf("%w: missing deployment repository and/or name label",
 			ErrComposeScheduledMetadataUnavailable)
 	}
 
@@ -620,14 +647,14 @@ func loadComposeScheduledDeployConfig(
 
 	sourceRepoPath, _, err := resolveScheduledSourceRepo(ref, dataMountPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("resolve source repository path for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
+		return nil, "", "", fmt.Errorf("resolve source repository path for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
 	}
 
 	// deploy.GetConfigs would fail with a bare ENOENT here. Report the missing source as its own
 	// error instead so a deployment whose source has not been fetched yet is distinguishable from
 	// one whose config is genuinely broken.
 	if !filesystem.IsDir(sourceRepoPath) {
-		return nil, "", fmt.Errorf("%w: %s for scheduled service %s/%s",
+		return nil, "", "", fmt.Errorf("%w: %s for scheduled service %s/%s",
 			ErrComposeScheduledSourceUnavailable, sourceRepoPath, ref.Project, ref.Service)
 	}
 
@@ -644,11 +671,11 @@ func loadComposeScheduledDeployConfig(
 			sourceRepoPath,
 		)
 		if err != nil {
-			return nil, "", fmt.Errorf("resolve config artifact path for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
+			return nil, "", "", fmt.Errorf("resolve config artifact path for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
 		}
 
 		if !filesystem.IsDir(configRepoPath) {
-			return nil, "", fmt.Errorf("%w: config artifact %s for scheduled service %s/%s",
+			return nil, "", "", fmt.Errorf("%w: config artifact %s for scheduled service %s/%s",
 				ErrComposeScheduledSourceUnavailable, configRepoPath, ref.Project, ref.Service)
 		}
 
@@ -658,13 +685,13 @@ func loadComposeScheduledDeployConfig(
 	} else {
 		configRepoPath, primaryRevision, err = resolveScheduledComposeRepoRoot(ref.WorkingDir, dataMountPath, sourceRepoPath)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 
 		if filepath.Clean(configRepoPath) == filepath.Clean(sourceRepoPath) {
 			artifacts, listErr := store.ListArtifacts(sourceRepoPath)
 			if listErr != nil {
-				return nil, "", fmt.Errorf("list config source artifacts for scheduled service %s/%s: %w",
+				return nil, "", "", fmt.Errorf("list config source artifacts for scheduled service %s/%s: %w",
 					ref.Project, ref.Service, listErr)
 			}
 
@@ -704,7 +731,7 @@ func loadComposeScheduledDeployConfig(
 
 	if artifactRoot, deploymentStore, found := artifactAndStoreFromWorkingDir(ref.WorkingDir, dataMountPath); found {
 		if !filesystem.IsDir(artifactRoot) {
-			return nil, "", fmt.Errorf("%w: deployment artifact %s for scheduled service %s/%s",
+			return nil, "", "", fmt.Errorf("%w: deployment artifact %s for scheduled service %s/%s",
 				ErrComposeScheduledSourceUnavailable, artifactRoot, ref.Project, ref.Service)
 		}
 
@@ -715,7 +742,7 @@ func loadComposeScheduledDeployConfig(
 	} else {
 		legacyRoot, _, pathErr := resolveScheduledComposeRepoRoot(ref.WorkingDir, dataMountPath, configRepoPath)
 		if pathErr != nil {
-			return nil, "", pathErr
+			return nil, "", "", pathErr
 		}
 
 		if filepath.Clean(legacyRoot) != filepath.Clean(configRepoPath) {
@@ -727,15 +754,15 @@ func loadComposeScheduledDeployConfig(
 
 	gitOpts.DiscoverySnapshot = snapshot
 
-	configs, err := deploy.GetConfigs(ctx, configRepoPath, opts.DeployConfigBaseDir, ref.ConfigTarget, ref.Reference,
-		gitMirrorRoot, primaryRevision, gitOpts)
+	configs, err := deploy.ResolveConfigs(ctx, inlineDeployments, ref.ConfigTarget, ref.Reference, configRepoPath,
+		opts.DeployConfigBaseDir, gitMirrorRoot, primaryRevision, gitOpts)
 	if err != nil {
-		return nil, "", fmt.Errorf("load deploy config for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
+		return nil, "", "", fmt.Errorf("load deploy config for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
 	}
 
 	deployConfig, err := findComposeScheduledDeployConfig(configs, ref.DeploymentName)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
 	// deploy.GetConfigs never sets Internal.ConfigTarget on the returned config (that's normally
@@ -757,26 +784,17 @@ func loadComposeScheduledDeployConfig(
 			dataMountPath,
 		)
 		if pathErr != nil {
-			return nil, "", fmt.Errorf("resolve deployment repository path for scheduled service %s/%s: %w",
+			return nil, "", "", fmt.Errorf("resolve deployment repository path for scheduled service %s/%s: %w",
 				ref.Project, ref.Service, pathErr)
 		}
 
 		deploymentRepoPath, _, pathErr = resolveScheduledComposeRepoRoot(ref.WorkingDir, dataMountPath, deploymentStorePath)
 		if pathErr != nil {
-			return nil, "", pathErr
+			return nil, "", "", pathErr
 		}
 	}
 
-	if err = prepareComposeScheduledDeployConfig(ctx, deployConfig, configRepoPath, deploymentRepoPath, secretProvider, opts); err != nil {
-		return nil, "", err
-	}
-
-	deployConfig.Internal.Hash, err = deployConfig.Hash()
-	if err != nil {
-		return nil, "", fmt.Errorf("hash deploy config for scheduled service %s: %w", deployConfig.Name, err)
-	}
-
-	return deployConfig, deploymentRepoPath, nil
+	return deployConfig, configRepoPath, deploymentRepoPath, nil
 }
 
 // scheduledDiscoveryGitOptions returns the Git options auto-discovery uses while reloading a scheduled

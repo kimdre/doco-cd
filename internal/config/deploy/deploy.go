@@ -108,6 +108,7 @@ type Config struct {
 		ConfigSourceWorkingDir        string                                   `yaml:"-" json:"-"` // Host path to the config source artifact
 		AutoDiscoveryOrigin           *AutoDiscoveryOrigin                     `yaml:"-" json:"-"` // Auto-discovery config that discovered this config, nil if it was not discovered
 		ForceRecreateByReconciliation bool                                     `yaml:"-" json:"-"` // ForceRecreate only bypasses deployment skips, not container convergence.
+		InlineFingerprint             string                                   `yaml:"-" json:"-"` // Fingerprint of the inline definition that produced this config, empty for configs from repository files
 	} `json:"-"` // Internal holds internal configuration values that are not set by the user
 }
 
@@ -695,8 +696,16 @@ func ResolveConfigsWithOrigins(ctx context.Context, inlineDeployments []*Config,
 	if len(inlineDeployments) > 0 {
 		inlineDeployments = cloneConfigSlice(inlineDeployments)
 
-		// Apply reference to inline deployments if not already set
+		// Apply reference to inline deployments if not already set.
+		// The fingerprint covers the definition as the user wrote it. Discovered configs inherit it.
 		for _, d := range inlineDeployments {
+			fingerprint, err := d.Hash()
+			if err != nil {
+				return nil, fmt.Errorf("fingerprint inline deployment %q: %w", d.Name, err)
+			}
+
+			d.Internal.InlineFingerprint = fingerprint
+
 			if d.Reference == "" {
 				d.Reference = reference
 			}

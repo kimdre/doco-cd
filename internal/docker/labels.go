@@ -23,6 +23,7 @@ type docoCdLabelNamesDeployment struct {
 	Trigger              string // Poll or SHA of the commit that triggered the deployment
 	CommitSHA            string // SHA of the commit that is currently deployed
 	ConfigHash           string // SHA256 hash of the deploy-config used during deployment
+	InlineFingerprint    string // Fingerprint of the inline deployment definition in the app config, only set for inline deployments
 	AutoDiscovery        string // Whether the deployment was auto-discovered
 	AutoDiscoveryConfig  string // JSON-serialized AutoDiscoveryConfig settings
 	Autostart            string // Whether deployment should start the service automatically
@@ -80,6 +81,7 @@ var DocoCDLabels = docoCdLabelNames{
 		CommitSHA:            "cd.doco.deployment.target.sha",
 		Trigger:              "cd.doco.deployment.trigger",
 		ConfigHash:           "cd.doco.deployment.config.sha",
+		InlineFingerprint:    "cd.doco.deployment.config.inline.sha",
 		AutoDiscovery:        "cd.doco.deployment.auto_discovery",
 		AutoDiscoveryConfig:  "cd.doco.deployment.auto_discovery.config",
 		Autostart:            "cd.doco.deployment.autostart",

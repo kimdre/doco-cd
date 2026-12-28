@@ -558,8 +558,8 @@ reconciliation: false
 ```
 
 !!! note
-    doco-cd keeps the last-deployed state in memory. If doco-cd starts while a deployment is already paused,
-    it does not reconcile that deployment until it is resumed. Docker restart policies and Swarm healing still apply.
+    This also applies after a restart of doco-cd, if it can [recover the deployed state](#reconciliation-after-a-restart).
+    Otherwise, it does not reconcile the paused deployment until it is resumed. Docker restart policies and Swarm healing still apply.
 
 #### Triggers and operational boundaries
 
@@ -734,9 +734,6 @@ For Compose deployments, a redeploy restores missing containers without forcing 
 An explicit [`force_recreate`](#available-settings), detected changes, or other recovery requirements can still force recreation.
 Full redeploy reconciliation obeys the deployment's [retry policy](#retry-settings) but direct container restarts do not.
 
-!!! warning
-    The currently implemented state will be lost when doco-cd gets restarted and will be restored in the next poll or webhook event.
-
 `reconciliation` accepts either a boolean or a nested object in the deployment configuration file. Use `#!yaml reconciliation: true` to enable it with defaults, or use the object form below to customize the settings.
 
 The following settings can be used to configure reconciliation triggers.
@@ -815,6 +812,32 @@ The following events are supported as reconciliation triggers in Docker (Standal
         - destroy
         - unhealthy
     ```
+
+#### Reconciliation after a restart
+
+When doco-cd starts, it resumes reconciliation for the stacks it deployed before. It does not need a poll or webhook for this.
+doco-cd reads the deployed revision from the labels of the containers and services, and the deployment configuration
+from the source files in the [data mount](App-Settings.md#storage-settings). It does not fetch the source.
+Until the next deployment, reconciliation restores only the deployed revision, never a newer one.
+
+Reconciliation resumes after the startup polls. If the `die` or `destroy` event is configured, doco-cd then
+redeploys stacks that have stopped containers but no running one. This includes stacks that you stopped manually.
+
+A stack is not reconciled until its next deployment if:
+
+- all its containers or services were removed while doco-cd was not running.
+- the source files of the deployed revision are missing in the data mount, for example because the volume was deleted.
+- its Docker context was not reachable when doco-cd started.
+- it uses an [inline deployment](Poll-Settings.md#inline-deploy-configs) that was changed or removed while doco-cd was not running,
+  or that was last deployed by a doco-cd version without this feature.
+
+doco-cd logs a warning when it finds a stack or context that it cannot recover.
+
+!!! note
+    If only some containers or services of a stack failed while doco-cd was not running, doco-cd does not detect this at startup.
+    The next event of the stack or the next deployment repairs it.
+
+The restart counters for `restart_limit` are kept in memory and start again at zero.
 
 ### Webhook Filter
 

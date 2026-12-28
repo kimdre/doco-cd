@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kimdre/doco-cd/internal/commitstatus"
@@ -371,7 +372,8 @@ type orchestrationHandler struct {
 	secretProvider   secretprovider.SecretProvider
 	deployment       *controlplane.Deployment
 	notifier         notification.Sender
-	testName         string // Overwrites the deployConfig.Name to make test deployments unique and prevent conflicts between tests when running in parallel. Not used in production.
+	startupPolls     sync.WaitGroup // Counts poll jobs that have not finished their startup run.
+	testName         string         // Overwrites the deployConfig.Name to make test deployments unique and prevent conflicts between tests when running in parallel. Not used in production.
 }
 
 var errWebhookDeploymentPanicked = errors.New("webhook deployment panicked")
