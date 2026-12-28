@@ -20,17 +20,21 @@ type RecoveredStack struct {
 	Revision string
 }
 
-// RegisterRecovered creates reconciliation jobs for stacks that a previous process deployed.
-// It returns the number of registered stacks. Later calls can add stacks to a job that is not active yet.
-//
-// The jobs do not watch the stacks before ActivateRecovered is called. Until then a deployment can
-// replace a job, and it inherits the known revisions of the stacks that it defers.
-// A repository that already has a job from a deployment is skipped, because that job has newer information.
+// BeginRecovery keeps all listeners inactive until ActivateRecovered. Call it once before accepting deployments.
+func (m *Manager) BeginRecovery() {
+	m.jobs.mu.Lock()
+	defer m.jobs.mu.Unlock()
+
+	m.jobs.recovering = true
+}
+
+// RegisterRecovered records deployed revisions until ActivateRecovered starts the listeners.
+// If a poll has already run, only fill in missing revisions for stacks it deferred.
 func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 	m.jobs.mu.Lock()
 	defer m.jobs.mu.Unlock()
 
-	if m.jobs.closed || m.jobs.deferredRecovery == nil {
+	if m.jobs.closed || !m.jobs.recovering {
 		return 0
 	}
 
@@ -42,11 +46,6 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 		}
 
 		key := stack.Request.key()
-		if deferred, polled := m.jobs.deferredRecovery[key]; polled && !slices.ContainsFunc(deferred, func(dc *deployConfig.Config) bool {
-			return sameStack(dc, stack.Config)
-		}) {
-			continue
-		}
 
 		j := m.jobs.jobs[key]
 		if j == nil {
@@ -55,11 +54,8 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 			info.recoveryRevisions = nil
 			j = newJob(m, info, nil)
 			j.recovered = true
-			j.carried = make(map[*deployConfig.Config]*DeployRequest)
 			j.deployed = make(map[string]deployedStack)
 			m.jobs.jobs[key] = j
-		} else if !j.recovered {
-			continue
 		}
 
 		stackKey := lock.StackKey(stack.Config.Context, stack.Config.Name)
@@ -67,10 +63,25 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 			continue
 		}
 
+		if !j.recovered {
+			i := slices.IndexFunc(j.pinned, func(dc *deployConfig.Config) bool {
+				return sameStack(dc, stack.Config)
+			})
+			if i < 0 {
+				continue
+			}
+
+			j.pinned = slices.Delete(j.pinned, i, i+1)
+		}
+
 		// Stacks from the same repository can have different deployed revisions.
 		request := stack.Request
 		request.DeployConfigs = nil
 		request.recoveryRevisions = map[string]string{stackKey: stack.Revision}
+
+		if j.carried == nil {
+			j.carried = make(map[*deployConfig.Config]*DeployRequest)
+		}
 
 		j.info.DeployConfigs = append(j.info.DeployConfigs, stack.Config)
 		j.carried[stack.Config] = &request
@@ -81,28 +92,28 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 	return registered
 }
 
-// ActivateRecovered starts the recovered jobs that no deployment has replaced yet. It returns their number.
-// Call it after the startup polls, so that they can deploy a new revision first. The scheduler must also have
-// restored its holds. Otherwise a service that a scheduled job stopped on purpose is started again.
+// ActivateRecovered starts the latest job for each repository and returns the number started.
+// The scheduler must have restored its holds before any job scans for missing services.
 func (m *Manager) ActivateRecovered(ctx context.Context) int {
 	m.jobs.mu.Lock()
 	defer m.jobs.mu.Unlock()
 
-	if m.jobs.closed || ctx.Err() != nil || m.jobs.deferredRecovery == nil {
+	if m.jobs.closed || ctx.Err() != nil || !m.jobs.recovering {
 		return 0
 	}
 
-	m.jobs.deferredRecovery = nil
+	m.jobs.recovering = false
 	activated := 0
 
-	for _, j := range m.jobs.jobs {
-		if !j.recovered {
-			continue
-		}
-
-		// A job without events only keeps the deployed revisions for later deployments.
+	for key, j := range m.jobs.jobs {
 		j.deployConfigGroupByEvent = m.recoveryGroupByEvent(j.info, j.info.DeployConfigs)
 		if len(j.deployConfigGroupByEvent) == 0 {
+			if !j.recovered && !m.hasPause(j.cleanupRequest()) {
+				delete(m.jobs.jobs, key)
+			}
+
+			j.signalReady()
+
 			continue
 		}
 

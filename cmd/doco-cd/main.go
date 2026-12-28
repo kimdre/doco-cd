@@ -444,11 +444,19 @@ func run() error {
 		return err
 	}
 
+	schedulerManager := scheduler.NewManager(contexts, log.Logger, &wg, secretProvider, notifier, reconciliationManager, docker.NewScheduledComposeOptions(c))
+
+	var holdsRecovered <-chan struct{}
+	if c.SchedulerEnabled {
+		holdsRecovered = schedulerManager.HoldsRecovered()
+	}
+
 	deployment, err := controlplane.NewDeployment(controlplane.DeploymentDependencies{
 		SourcePreparer: sourcePreparer,
 		Reconciler:     reconciliationManager,
 		Contexts:       contexts,
 		DataMountPoint: dataMountPoint,
+		HoldsRecovered: holdsRecovered,
 	})
 	if err != nil {
 		log.Critical("failed to create deployment operation", logger.ErrAttr(err))
@@ -456,7 +464,6 @@ func run() error {
 		return err
 	}
 
-	schedulerManager := scheduler.NewManager(contexts, log.Logger, &wg, secretProvider, notifier, reconciliationManager, docker.NewScheduledComposeOptions(c))
 	controlPlaneRuns := controlplane.NewRuns(
 		ctx,
 		log.Logger,
@@ -612,12 +619,7 @@ func run() error {
 			close(startupPollsDone)
 		}()
 
-		ready := []<-chan struct{}{startupPollsDone}
-		if c.SchedulerEnabled {
-			ready = append(ready, schedulerManager.HoldsRecovered())
-		}
-
-		recovery.Activate(workCtx, recovered, ready...)
+		recovery.Activate(workCtx, recovered, holdsRecovered, startupPollsDone)
 	})
 
 	if c.CertRotationEnabled {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/docker/cli/cli/command"
 	contextstore "github.com/docker/cli/cli/context/store"
@@ -124,6 +126,37 @@ func TestContextRegistryListsAndCachesContexts(t *testing.T) {
 	if defaultClient.closed {
 		t.Fatal("default client must remain owned by the caller")
 	}
+}
+
+func TestContextRegistrySlowProbeDoesNotBlockOtherContexts(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		slow := &contextRegistryTestClient{}
+		registry := NewContextRegistry(contextRegistryTestCli{apiClient: slow}, ContextRegistryOptions{})
+		registry.listContexts = func() ([]contextstore.Metadata, error) {
+			return []contextstore.Metadata{{Name: "remote"}}, nil
+		}
+		registry.createCli = func(bool, string) (command.Cli, error) {
+			return contextRegistryTestCli{apiClient: &contextRegistryTestClient{}}, nil
+		}
+		registry.resolveSwarm = func(ctx context.Context, cli client.APIClient) (bool, error) {
+			if cli == slow {
+				<-ctx.Done()
+			}
+
+			return true, ctx.Err()
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		results, err := registry.List(ctx)
+		if err != nil || len(results) != 2 || !errors.Is(results[0].Err, context.DeadlineExceeded) ||
+			results[1].Name != "remote" || results[1].Err != nil || !results[1].SwarmMode {
+			t.Fatalf("got %v, %v, want only the default context to time out", results, err)
+		}
+	})
 }
 
 func TestContextRegistryIsolatesContextErrors(t *testing.T) {

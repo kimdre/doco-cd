@@ -6,9 +6,14 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/docker/compose/v5/pkg/api"
 	"github.com/google/uuid"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
+	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/webhook"
 )
@@ -30,6 +35,7 @@ func TestRegisterRecovered(t *testing.T) {
 	t.Parallel()
 
 	manager := newTestManagerWithDependencies(t, Dependencies{})
+	manager.BeginRecovery()
 
 	destroyed := recoveredTestStack("destroyed", "one", "die")
 	destroyed.Config.Destroy.Enabled = true
@@ -84,6 +90,7 @@ func TestActivateRecovered(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newEventStreamFixture(t, "tcp://proxy:2375")
+		fixture.manager.BeginRecovery()
 
 		// The activation redeploys the missing stack. Stack locks are global and cannot be shared
 		// between synctest bubbles, so the name must be unique.
@@ -119,26 +126,57 @@ func TestActivateRecovered(t *testing.T) {
 	})
 }
 
-func TestActivateRecoveredSkipsReplacedAndDisabledJobs(t *testing.T) {
+type heldStackQueries struct {
+	startupScanQueries
+	scans []bool
+}
+
+func (q *heldStackQueries) ListManagedRepositoryContainers(ctx context.Context, cli client.APIClient, repo string, all bool) ([]container.Summary, error) {
+	q.scans = append(q.scans, all)
+
+	return q.startupScanQueries.ListManagedRepositoryContainers(ctx, cli, repo, all)
+}
+
+func TestActivateRecoveredWaitsForHoldsAndStartsOnlyLatestJob(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newEventStreamFixture(t, "tcp://proxy:2375")
+		defer fixture.manager.Close()
+
+		queries := &heldStackQueries{}
+		queries.containers = []container.Summary{{ID: "db", Labels: map[string]string{
+			docker.DocoCDLabels.Deployment.Name: "app",
+			api.ProjectLabel:                    "app",
+			api.ServiceLabel:                    "db",
+		}}}
+		queries.stopped = map[string]bool{"db": true}
+		fixture.manager.runtimeQueries = queries
+		fixture.manager.BeginRecovery()
 
 		disabled := recoveredTestStack("disabled", "deployed")
 		disabled.Request.ConfigTarget = "disabled"
 
 		fixture.manager.RegisterRecovered([]RecoveredStack{recoveredTestStack("app", "deployed", "die"), disabled})
 		fixture.poll(t, deployedTestRequest(eventStreamRequest("die")))
-		fixture.requireCounts(t, 1, 0)
+		fixture.requireCounts(t, 0, 0)
 
-		if got := fixture.manager.ActivateRecovered(t.Context()); got != 0 {
-			t.Fatalf("activated %d jobs, want 0", got)
+		if len(queries.scans) != 0 {
+			t.Fatal("the poll started a missing-service scan before hold recovery")
+		}
+
+		fixture.manager.MarkSchedulerStopHeld("", "app", "db")
+
+		if got := fixture.manager.ActivateRecovered(t.Context()); got != 1 {
+			t.Fatalf("activated %d jobs, want only the poll job", got)
 		}
 
 		synctest.Wait()
 		fixture.requireCounts(t, 1, 0)
-		fixture.manager.Close()
+
+		if !slices.Equal(queries.scans, []bool{false, true}) {
+			t.Fatalf("container scans (all) = %v, want running containers then held containers", queries.scans)
+		}
 	})
 }
 
@@ -147,6 +185,8 @@ func TestLateRecoveryDoesNotRestoreRemovedStack(t *testing.T) {
 
 	manager := newTestManagerWithDependencies(t, Dependencies{})
 	defer manager.Close()
+
+	manager.BeginRecovery()
 
 	// The startup poll removed one stack and deferred the other while recovery waited for the source lock.
 	req := eventStreamRequest("die")
@@ -161,12 +201,72 @@ func TestLateRecoveryDoesNotRestoreRemovedStack(t *testing.T) {
 	}
 }
 
+func TestLateRecoveryFillsOnlyDeferredStacksOfStartupPoll(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newEventStreamFixture(t, "tcp://proxy:2375")
+
+		manager := fixture.manager
+		defer manager.Close()
+
+		manager.BeginRecovery()
+
+		req := eventStreamRequest("unhealthy")
+		req.Repository.Revision = "new"
+		paused := deployConfig.New("paused", "main")
+		paused.Pause = true
+		paused.Reconciliation.Enabled = true
+		req.DeployConfigs = append(req.DeployConfigs, paused)
+		req.pauseGeneration = manager.observePause(req)
+		fixture.poll(t, deployedTestRequest(req))
+
+		other := recoveredTestStack("paused", "wrong", "die")
+		other.Config.Context = "other"
+		late := recoveredTestStack("paused", "old", "unhealthy")
+		late.Config.Context = "default"
+		late.Request.Payload = &webhook.ParsedPayload{FullName: "webhook/name"}
+
+		got := manager.RegisterRecovered([]RecoveredStack{
+			other, recoveredTestStack("removed", "old", "die"), recoveredTestStack("app", "old", "die"), late, late,
+		})
+		if got != 1 {
+			t.Fatalf("registered %d stacks, want only the paused stack", got)
+		}
+
+		j := manager.jobs.jobs[req.key()]
+		key := lock.StackKey("", "paused")
+
+		source := j.requestFor(late.Config)
+		if j.recovered || len(j.pinned) != 0 || len(j.deployed) != 2 || j.deployed[key].config != late.Config ||
+			source.Repository.Revision != "old" || source.recoveryRevisions[key] != "old" ||
+			j.requestFor(req.DeployConfigs[0]).Repository.Revision != "new" {
+			t.Fatal("recovery did not preserve each stack's deployed revision")
+		}
+
+		if len(j.cleanupConfigs) != 2 || !j.cleanupConfigs[1].Pause {
+			t.Fatal("recovery replaced the poll's cleanup policy")
+		}
+
+		manager.ActivateRecovered(t.Context())
+		synctest.Wait()
+
+		if !slices.Contains(j.deployConfigGroupByEvent["unhealthy"], late.Config) {
+			t.Fatal("the listener does not watch the recovered stack")
+		}
+
+		fixture.requireCounts(t, 2, 0)
+	})
+}
+
 // A stack that the first deployment defers, for example because of a sync window, must stay on its deployed revision.
 func TestRecoveredJobPassesRevisionToDeferredStacks(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newEventStreamFixture(t, "tcp://proxy:2375")
+		fixture.manager.BeginRecovery()
+
 		stack := recoveredTestStack("app", "deployed", "die")
 		stack.Request.Payload = &webhook.ParsedPayload{FullName: "webhook/name"}
 		fixture.manager.RegisterRecovered([]RecoveredStack{stack})
@@ -175,6 +275,7 @@ func TestRecoveredJobPassesRevisionToDeferredStacks(t *testing.T) {
 		req.Repository.Revision = "new"
 
 		fixture.manager.addJob(t.Context(), req, map[*deployConfig.Config]struct{}{req.DeployConfigs[0]: {}}, nil)
+		fixture.manager.ActivateRecovered(t.Context())
 		synctest.Wait()
 
 		current := fixture.manager.jobs.jobs["repo"]
@@ -196,6 +297,7 @@ func TestRecoveredJobRepositoryNames(t *testing.T) {
 	t.Parallel()
 
 	manager := newTestManagerWithDependencies(t, Dependencies{})
+	manager.BeginRecovery()
 
 	first := recoveredTestStack("first", "one", "die")
 	first.Request.Payload = &webhook.ParsedPayload{FullName: "webhook/name"}

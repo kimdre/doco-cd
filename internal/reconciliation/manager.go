@@ -132,7 +132,7 @@ func NewManager(dependencies Dependencies) (*Manager, error) {
 	}
 
 	return &Manager{
-		jobs:             jobRegistry{jobs: make(map[string]*job), deferredRecovery: make(map[string][]*deployConfig.Config)},
+		jobs:             jobRegistry{jobs: make(map[string]*job)},
 		deployments:      deploymentTracker{stacks: make(map[string]int)},
 		schedulerHolds:   schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
 		limiter:          NewDeployerLimiter(dependencies.MaxConcurrentDeployments),
@@ -309,12 +309,10 @@ type schedulerHoldEntry struct {
 const schedulerStopHoldGracePeriod = 10 * time.Second
 
 type jobRegistry struct {
-	mu     sync.Mutex
-	jobs   map[string]*job
-	closed bool
-	// When a startup poll leaves no listener, only its deferred stacks may still need recovery.
-	// A present key with an empty list blocks all old labels. Activation discards the map.
-	deferredRecovery map[string][]*deployConfig.Config
+	mu         sync.Mutex
+	jobs       map[string]*job
+	closed     bool
+	recovering bool
 }
 
 // deploymentTracker records active stack deployments so matching Docker
@@ -667,16 +665,18 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 			break
 		}
 
+		// Recovery can still append deferred configs while the mirror is read.
+		previous := old.info
 		m.jobs.mu.Unlock()
 
 		// Reading the mirror can take a while, so it happens without the lock and
 		// the job is checked again afterwards.
 		// A recovered job only restores the deployed state, so any real deployment replaces it.
-		stale = !old.recovered && predatesJob(req, old.info)
+		stale = !old.recovered && predatesJob(req, previous)
 		if stale && len(forcedDeployments) == 0 {
 			req.Logger.Info("keeping the reconciliation job of a newer revision",
 				slog.String("revision", req.Repository.Revision),
-				slog.String("job_revision", old.info.Repository.Revision))
+				slog.String("job_revision", previous.Repository.Revision))
 
 			return
 		}
@@ -724,6 +724,16 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 	newJob := newReconciliationJob(m, req, deferred, old)
 
 	newJob.cleanupConfigs = m.currentCleanupRequest(req).DeployConfigs
+	if m.jobs.recovering {
+		// Even an empty poll result supersedes old labels. Keep it until registration finishes.
+		m.jobs.jobs[req.key()] = newJob
+
+		old.close()
+		m.jobs.mu.Unlock()
+
+		return
+	}
+
 	if len(newJob.deployConfigGroupByEvent) == 0 {
 		if m.hasPause(req) {
 			if m.jobs.jobs == nil {
@@ -733,10 +743,6 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 			m.jobs.jobs[req.key()] = newJob
 		} else {
 			delete(m.jobs.jobs, req.key())
-
-			if m.jobs.deferredRecovery != nil {
-				m.jobs.deferredRecovery[req.key()] = newJob.pinned
-			}
 		}
 
 		// Close the streams before the next job can register, so its streams stay open.

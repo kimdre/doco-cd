@@ -820,8 +820,12 @@ doco-cd reads the deployed revision from the labels of the containers and servic
 from the source files in the [data mount](App-Settings.md#storage-settings). It does not fetch the source.
 Until the next deployment, reconciliation restores only the deployed revision, never a newer one.
 
-Reconciliation resumes after the startup polls. If the `die` or `destroy` event is configured, doco-cd then
-redeploys stacks that have stopped containers but no running one. This includes stacks that you stopped manually.
+Polls, webhooks, and reconciliation wait for the scheduler to identify services it stopped for running jobs.
+Reconciliation also waits for the startup polls for up to two minutes. If a poll defers a stack, reconciliation
+uses its deployed revision even if doco-cd finishes reading that revision after the poll.
+
+If the `die` or `destroy` event is configured, doco-cd redeploys stacks that have stopped containers but no running one.
+This includes stacks that you stopped manually, but not stacks that a scheduled job holds stopped.
 
 A stack is not reconciled until its next deployment if:
 

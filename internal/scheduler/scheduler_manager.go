@@ -150,7 +150,12 @@ func (m *Manager) Start(ctx context.Context) {
 // adds/removes only the Swarm worker while keeping the Compose worker alive.
 // It returns one channel for each started worker. The worker closes it after its first recovery of executions.
 func (m *Manager) refreshWorkers(ctx context.Context) []<-chan struct{} {
-	results, err := m.registry.List(ctx)
+	// Deployments wait for the initial workers. An unreachable daemon must not block all contexts.
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 10*time.Second)
+	results, err := m.registry.List(probeCtx)
+
+	cancelProbe()
+
 	if err != nil {
 		m.log.Error("failed to list docker contexts for scheduler", logger.ErrAttr(err))
 		return nil

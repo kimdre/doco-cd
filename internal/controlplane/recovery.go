@@ -44,7 +44,7 @@ const (
 	recoveryLoadTimeout = 10 * time.Minute
 	// recoveryLoadConcurrency is the number of deploy configs that are loaded at the same time.
 	recoveryLoadConcurrency = 4
-	// recoveryActivationTimeout limits the wait for each startup task before reconciliation resumes.
+	// recoveryActivationTimeout limits the wait for startup polls, not the scheduler's stop holds.
 	recoveryActivationTimeout = 2 * time.Minute
 )
 
@@ -54,6 +54,7 @@ var errInlineDefinitionUnknown = errors.New("no poll configuration contains the 
 // RecoveredJobs is the reconciliation surface used to recover the state of a previous process.
 // Satisfied by *reconciliation.Manager.
 type RecoveredJobs interface {
+	BeginRecovery()
 	RegisterRecovered(stacks []reconciliation.RecoveredStack) int
 	ActivateRecovered(ctx context.Context) int
 }
@@ -106,6 +107,8 @@ func NewRecovery(dependencies RecoveryDependencies) (*Recovery, error) {
 // Register returns after a short time, even if it is not finished. A locked source or an unreachable Docker context
 // must not delay the health check endpoint. The returned channel is closed when the registration is finished.
 func (r *Recovery) Register(ctx context.Context) <-chan struct{} {
+	r.Jobs.BeginRecovery()
+
 	registered := make(chan struct{})
 
 	go func() {
@@ -173,29 +176,28 @@ func (r *Recovery) register(ctx context.Context) {
 		slog.Int64("recovered", recovered.Load()), slog.Int("deployed", len(deployed)))
 }
 
-// Activate starts the registered jobs after registered and all channels in ready are closed. A startup task
-// that hangs delays the start only for a limited time. The registration has its own time limits.
-func (r *Recovery) Activate(ctx context.Context, registered <-chan struct{}, ready ...<-chan struct{}) {
+// Activate waits for registration and scheduler holds. Only startup polls may time out.
+func (r *Recovery) Activate(ctx context.Context, registered, holdsRecovered, pollsDone <-chan struct{}) {
 	select {
 	case <-ctx.Done():
 		return
 	case <-registered:
 	}
 
-	timeout := time.NewTimer(recoveryActivationTimeout)
-	defer timeout.Stop()
-
-waiting:
-	for _, done := range ready {
+	if holdsRecovered != nil {
 		select {
 		case <-ctx.Done():
 			return
-		case <-done:
-		case <-timeout.C:
-			r.log.Warn("startup tasks are still running, resuming reconciliation anyway")
-
-			break waiting
+		case <-holdsRecovered:
 		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-pollsDone:
+	case <-time.After(recoveryActivationTimeout):
+		r.log.Warn("startup polls are still running, resuming reconciliation anyway")
 	}
 
 	r.Jobs.ActivateRecovered(ctx)

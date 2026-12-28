@@ -28,9 +28,14 @@ const (
 )
 
 type fakeRecoveredJobs struct {
-	mu        sync.Mutex
-	stacks    []reconciliation.RecoveredStack
-	activated atomic.Int32
+	mu         sync.Mutex
+	stacks     []reconciliation.RecoveredStack
+	recovering bool
+	activated  atomic.Int32
+}
+
+func (f *fakeRecoveredJobs) BeginRecovery() {
+	f.recovering = true
 }
 
 func (f *fakeRecoveredJobs) RegisterRecovered(stacks []reconciliation.RecoveredStack) int {
@@ -277,13 +282,24 @@ func TestRecoveryActivate(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		recovery.Activate(ctx, done, pending)
+		recovery.Activate(ctx, done, pending, done)
 
 		if jobs.activated.Load() != 0 {
 			t.Fatal("jobs were activated during shutdown")
 		}
 
-		go recovery.Activate(t.Context(), done, pending)
+		holds := make(chan struct{})
+		go recovery.Activate(t.Context(), done, holds, pending)
+
+		time.Sleep(recoveryActivationTimeout + time.Second)
+		synctest.Wait()
+
+		if jobs.activated.Load() != 0 {
+			t.Fatal("the poll timeout bypassed scheduler hold recovery")
+		}
+
+		close(holds)
+		synctest.Wait()
 
 		time.Sleep(recoveryActivationTimeout - time.Second)
 		synctest.Wait()
@@ -299,7 +315,7 @@ func TestRecoveryActivate(t *testing.T) {
 			t.Fatal("a hanging startup task blocked the activation")
 		}
 
-		recovery.Activate(t.Context(), done, done)
+		recovery.Activate(t.Context(), done, nil, done)
 
 		if jobs.activated.Load() != 2 {
 			t.Fatal("jobs were not activated after the startup tasks finished")
@@ -334,6 +350,10 @@ func TestRecoveryRegisterDoesNotBlockStartup(t *testing.T) {
 		start := time.Now()
 		registered := recovery.Register(t.Context())
 
+		if !jobs.recovering {
+			t.Fatal("startup polls can start listeners while registration is pending")
+		}
+
 		if waited := time.Since(start); waited != recoveryStartupWait {
 			t.Fatalf("startup was delayed by %s, want %s", waited, recoveryStartupWait)
 		}
@@ -344,7 +364,7 @@ func TestRecoveryRegisterDoesNotBlockStartup(t *testing.T) {
 			t.Fatalf("registered %+v while a source is locked, want only app", jobs.stacks)
 		}
 
-		go recovery.Activate(t.Context(), registered)
+		go recovery.Activate(t.Context(), registered, nil, registered)
 
 		time.Sleep(recoveryActivationTimeout + time.Second)
 		synctest.Wait()
