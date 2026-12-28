@@ -58,6 +58,10 @@ func addComposeServiceLabels(project *types.Project, deployConfig *deploy.Config
 			api.DependenciesLabel:                       strings.Join(dependencies, ","),
 		}
 
+		if deployConfig.Internal.InlineFingerprint != "" {
+			s.CustomLabels[DocoCDLabels.Deployment.InlineFingerprint] = deployConfig.Internal.InlineFingerprint
+		}
+
 		applyCertRotationLabelsToService(s.CustomLabels, s, project, deployConfig)
 
 		project.Services[i] = s

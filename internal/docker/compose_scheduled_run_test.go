@@ -785,7 +785,7 @@ func TestLoadComposeScheduledDeployConfigUsesRecordedSnapshots(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					initialConfig, err := findComposeScheduledDeployConfig(initialConfigs, "scheduled-snapshot")
+					initialConfig, err := findComposeScheduledDeployConfig(initialConfigs, "scheduled-snapshot", nil)
 					if err != nil {
 						t.Fatal(err)
 					}

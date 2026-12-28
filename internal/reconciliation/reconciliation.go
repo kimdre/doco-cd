@@ -21,7 +21,6 @@ import (
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 
 	"github.com/kimdre/doco-cd/internal/docker"
-	gitInternal "github.com/kimdre/doco-cd/internal/git"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/stages"
@@ -236,13 +235,8 @@ func (j *job) run(ctx context.Context) {
 	}
 }
 
-// eventSubscriptions returns one event stream per Docker context and mode that has recoverable deploy configs.
+// eventSubscriptions returns one Swarm stream and one Compose stream per source label in each context.
 func (j *job) eventSubscriptions() []eventSubscription {
-	repository := gitInternal.GetFullName(j.info.Repository.SourceUrl)
-	if j.info.Payload != nil && strings.TrimSpace(j.info.Payload.FullName) != "" {
-		repository = j.info.Payload.FullName
-	}
-
 	var subscriptions []eventSubscription
 
 	for ctxName, entry := range j.contextCLIs {
@@ -252,12 +246,20 @@ func (j *job) eventSubscriptions() []eventSubscription {
 				continue
 			}
 
-			subscriptions = append(subscriptions, eventSubscription{
-				key: newEventStreamKey(entry.cli.Client(), ctxName, swarmMode, repository, mapsKeys(groupByEvent)),
-				// An SSH connection has no short keepalive, so a dead one can stay
-				// unnoticed for hours. A new connection per job repairs it.
-				reusable: !strings.HasPrefix(entry.cli.DockerEndpoint().Host, "ssh://"),
-			})
+			// Swarm service events have no source labels. Multiple streams would deliver each event repeatedly.
+			repositories := []string{""}
+			if !swarmMode {
+				repositories = j.repositoryNames(configs)
+			}
+
+			for _, repository := range repositories {
+				subscriptions = append(subscriptions, eventSubscription{
+					key: newEventStreamKey(entry.cli.Client(), ctxName, swarmMode, repository, mapsKeys(groupByEvent)),
+					// An SSH connection has no short keepalive, so a dead one can stay
+					// unnoticed for hours. A new connection per job repairs it.
+					reusable: !strings.HasPrefix(entry.cli.DockerEndpoint().Host, "ssh://"),
+				})
+			}
 		}
 	}
 
@@ -492,29 +494,8 @@ func (j *job) deploy(ctx context.Context, jobLog *slog.Logger, dcs []*deployConf
 	jobLog.Info("reconciliation started")
 	defer jobLog.Info("reconciliation completed")
 
-	// Use the context-specific CLI and only the deploy configs targeting this context
-	// for cleanup, so we inspect the correct remote daemon for obsolete containers.
-	contextCLI := j.cliForContext(contextName)
-	cleanupReq := j.cleanupRequest()
-	contextDCs := filterConfigsByMode(filterConfigsByContext(cleanupReq.DeployConfigs, contextName), j.swarmModeForContext(contextName), swarmMode)
-
-	// Removing an obsolete stack is a change, not the recovery of a deployed
-	// revision, so sync windows apply to it like to any automatic deployment.
-	removalReq := j.info
-	removalReq.DeployConfigs = nil
-	removalReq.Origin = syncwindow.OriginAutomatic
-	removalGate := j.manager.newSyncWindowGate(removalReq, time.Now())
-
-	pending, cleanupErr := cleanupObsoleteAutoDiscoveredContainersResult(ctx, jobLog,
-		contextCLI, swarmMode, contextName, cleanupReq,
-		contextDCs, j.manager.notifier, j.manager.removalPredicate(cleanupReq, contextName, removalGate))
-	// This event covers one context. It must not clear retries for other contexts.
-	if pending || cleanupErr != nil {
-		j.manager.scheduleCleanupRetry(ctx, cleanupReq, true)
-	}
-
-	if cleanupErr != nil {
-		jobLog.Error("failed to clean up obsolete auto-discovered containers", logger.ErrAttr(cleanupErr))
+	if !j.recovered {
+		j.cleanupObsoleteStacks(ctx, jobLog, contextName, swarmMode)
 	}
 
 	// Enrich metadata with reconciliation event information for deploy notifications
@@ -550,6 +531,34 @@ func (j *job) deploy(ctx context.Context, jobLog *slog.Logger, dcs []*deployConf
 		if err != nil {
 			jobLog.Error("failed to deploy", logger.ErrAttr(err))
 		}
+	}
+}
+
+// cleanupObsoleteStacks removes auto-discovered stacks that are no longer part of the job's source.
+func (j *job) cleanupObsoleteStacks(ctx context.Context, jobLog *slog.Logger, contextName string, swarmMode bool) {
+	// Use the context-specific CLI and only the deploy configs targeting this context
+	// for cleanup, so we inspect the correct remote daemon for obsolete containers.
+	contextCLI := j.cliForContext(contextName)
+	cleanupReq := j.cleanupRequest()
+	contextDCs := filterConfigsByMode(filterConfigsByContext(cleanupReq.DeployConfigs, contextName), j.swarmModeForContext(contextName), swarmMode)
+
+	// Removing an obsolete stack is a change, not the recovery of a deployed
+	// revision, so sync windows apply to it like to any automatic deployment.
+	removalReq := j.info
+	removalReq.DeployConfigs = nil
+	removalReq.Origin = syncwindow.OriginAutomatic
+	removalGate := j.manager.newSyncWindowGate(removalReq, time.Now())
+
+	pending, cleanupErr := cleanupObsoleteAutoDiscoveredContainersResult(ctx, jobLog,
+		contextCLI, swarmMode, contextName, cleanupReq,
+		contextDCs, j.manager.notifier, j.manager.removalPredicate(cleanupReq, contextName, removalGate))
+	// This event covers one context. It must not clear retries for other contexts.
+	if pending || cleanupErr != nil {
+		j.manager.scheduleCleanupRetry(ctx, cleanupReq, true)
+	}
+
+	if cleanupErr != nil {
+		jobLog.Error("failed to clean up obsolete auto-discovered containers", logger.ErrAttr(cleanupErr))
 	}
 }
 

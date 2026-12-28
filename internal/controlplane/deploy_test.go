@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/moby/moby/api/types/container"
@@ -146,6 +147,51 @@ func newTestDeployment(t *testing.T, preparer controlplane.SourcePreparer, recon
 	}
 
 	return d
+}
+
+func TestDeployWaitsForSchedulerHolds(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		holds := make(chan struct{})
+		preparer := &fakeSourcePreparer{}
+		reconciler := &fakeReconciler{}
+
+		d, err := controlplane.NewDeployment(controlplane.DeploymentDependencies{
+			SourcePreparer: preparer,
+			Reconciler:     reconciler,
+			Contexts:       &fakeDockerContextResolver{},
+			DataMountPoint: container.MountPoint{Type: "bind", Source: "/src", Destination: "/dst"},
+			HoldsRecovered: holds,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := validDeploymentRequest()
+		req.JobTrigger = stages.JobTriggerPoll
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if err = d.Deploy(ctx, req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled poll returned %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- d.Deploy(t.Context(), req) }()
+
+		synctest.Wait()
+
+		if preparer.calls != 0 || reconciler.calls != 0 {
+			t.Fatal("deployment started before scheduler holds were recovered")
+		}
+
+		close(holds)
+
+		if err = <-done; err != nil || reconciler.calls != 1 {
+			t.Fatalf("poll after hold recovery: error = %v, deployments = %d", err, reconciler.calls)
+		}
+	})
 }
 
 func TestDeploy_DockerCapabilityErrorShortCircuitsBeforeSourcePreparation(t *testing.T) {

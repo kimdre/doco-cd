@@ -205,28 +205,34 @@ func (r *ContextRegistry) List(ctx context.Context) ([]ContextClientResult, erro
 		return nil, err
 	}
 
-	results := make([]ContextClientResult, 0, len(names))
-	for _, name := range names {
+	// Probe in parallel so a slow daemon cannot consume the deadline of the next context.
+	results := make([]ContextClientResult, len(names))
+
+	var wg sync.WaitGroup
+
+	for i, name := range names {
 		cli, cliErr := r.clientForKnownContext(name)
+
+		results[i].Name = name
 		if cliErr != nil {
-			results = append(results, ContextClientResult{
-				Name: name,
-				Err:  cliErr,
-			})
+			results[i].Err = cliErr
 
 			continue
 		}
 
-		swarmMode, swarmErr := r.resolveSwarm(ctx, cli.Client())
-		if swarmErr != nil {
-			swarmErr = fmt.Errorf("failed to check swarm mode for docker context %q: %w", DisplayContextName(name), swarmErr)
-		}
+		results[i].Cli = cli
 
-		results = append(results, ContextClientResult{
-			Name: name, Cli: cli, SwarmMode: swarmMode,
-			Err: swarmErr,
+		wg.Go(func() {
+			swarmMode, swarmErr := r.resolveSwarm(ctx, cli.Client())
+			if swarmErr != nil {
+				results[i].Err = fmt.Errorf("failed to check swarm mode for docker context %q: %w", DisplayContextName(name), swarmErr)
+			}
+
+			results[i].SwarmMode = swarmMode
 		})
 	}
+
+	wg.Wait()
 
 	return results, nil
 }

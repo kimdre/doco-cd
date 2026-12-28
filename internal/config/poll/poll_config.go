@@ -53,6 +53,8 @@ type Job struct {
 	Config  Config // config is the Config for this instance
 	LastRun int64  // LastRun is the last time this instance ran
 	NextRun int64  // NextRun is the next time this instance should run
+	// OnStartup is called when the startup run is finished, or when the job does not poll on startup. Optional.
+	OnStartup func()
 }
 
 const MinPollInterval = 10 * time.Second // Minimum allowed poll interval

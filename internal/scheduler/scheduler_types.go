@@ -69,6 +69,7 @@ type scheduler struct {
 	executions           *executionStore
 	runReporter          RunReporter
 	runs                 sync.WaitGroup
+	recovered            chan struct{} // closed after the first recovery of executions, nil if nobody waits
 	// composeOptions bundles the Docker-owned settings needed to reload the compose project for
 	// a scheduled run (see docker.ScheduledComposeOptions), resolved explicitly by the caller
 	// instead of being read from the application configuration deep inside the Docker package.

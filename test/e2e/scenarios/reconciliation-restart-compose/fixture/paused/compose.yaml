@@ -1,0 +1,12 @@
+services:
+  app:
+    image: alpine:3.22
+    init: true
+    command: ["tail", "-f", "/dev/null"]
+    environment:
+      VERSION: "1"
+  # Keeps the deployment labels when the test removes the app service.
+  sibling:
+    image: alpine:3.22
+    init: true
+    command: ["tail", "-f", "/dev/null"]

@@ -447,7 +447,8 @@ func (h *Harness) SignalDaemon(signal string) {
 
 // KillAndRestartDaemon forcibly removes the daemon container, then starts a
 // replacement with the same scenario data volume and poll configuration.
-func (h *Harness) KillAndRestartDaemon() {
+// The whileDown functions run when no daemon is running.
+func (h *Harness) KillAndRestartDaemon(whileDown ...func()) {
 	h.t.Helper()
 
 	if h.daemon == nil {
@@ -475,6 +476,11 @@ func (h *Harness) KillAndRestartDaemon() {
 	}
 
 	h.daemon = nil
+
+	for _, fn := range whileDown {
+		fn()
+	}
+
 	h.logf("starting replacement doco-cd container")
 	h.startDaemon(h.pollConfig)
 }

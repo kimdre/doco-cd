@@ -47,6 +47,8 @@ type DeploymentDependencies struct {
 	Reconciler     Reconciler            `validate:"required"`
 	Contexts       DockerContextResolver `validate:"required"`
 	DataMountPoint container.MountPoint  `validate:"required"`
+	// HoldsRecovered is nil when the scheduler is disabled.
+	HoldsRecovered <-chan struct{}
 }
 
 // Deployment is the protocol-neutral deployment operation shared by the
@@ -56,6 +58,7 @@ type Deployment struct {
 	reconciler     Reconciler
 	contexts       DockerContextResolver
 	dataMountPoint container.MountPoint
+	holdsRecovered <-chan struct{}
 }
 
 // NewDeployment validates dependencies and creates a Deployment operation.
@@ -69,6 +72,7 @@ func NewDeployment(dependencies DeploymentDependencies) (*Deployment, error) {
 		reconciler:     dependencies.Reconciler,
 		contexts:       dependencies.Contexts,
 		dataMountPoint: dependencies.DataMountPoint,
+		holdsRecovered: dependencies.HoldsRecovered,
 	}, nil
 }
 
@@ -181,6 +185,15 @@ func classifySourceFailure(err error) (int, error) {
 func (d *Deployment) Deploy(ctx context.Context, req DeploymentRequest) error {
 	if err := validation.Validate(req); err != nil {
 		return newDeploymentError(source.ErrInvalidRequest, err, http.StatusInternalServerError)
+	}
+
+	// Drift detection must not treat a service stopped by a scheduled job as missing.
+	if d.holdsRecovered != nil {
+		select {
+		case <-ctx.Done():
+			return newDeploymentError(errDeploymentFailed, ctx.Err(), http.StatusServiceUnavailable)
+		case <-d.holdsRecovered:
+		}
 	}
 
 	if _, err := d.contexts.Get(ctx, docker.DefaultContextName); err != nil {

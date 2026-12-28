@@ -43,6 +43,19 @@ type Manager struct {
 	workers     map[string]managedWorker // key = normalized context name + runtime mode
 	nextID      uint64
 	runReporter RunReporter
+
+	holdsRecovered     chan struct{}
+	holdsRecoveredOnce sync.Once
+}
+
+// HoldsRecovered is closed after the first workers have restored the stop holds of runs that a previous
+// process started. Reconciliation must not start stopped services before that.
+func (m *Manager) HoldsRecovered() <-chan struct{} {
+	return m.holdsRecovered
+}
+
+func (m *Manager) signalHoldsRecovered() {
+	m.holdsRecoveredOnce.Do(func() { close(m.holdsRecovered) })
 }
 
 // SetRunReporter configures run reporting before workers start.
@@ -83,6 +96,7 @@ func NewManager(registry *docker.ContextRegistry, log *slog.Logger, wg *sync.Wai
 		runtime:         newRuntimeStore(),
 		composeOptions:  composeOptions,
 		workers:         map[string]managedWorker{},
+		holdsRecovered:  make(chan struct{}),
 	}
 }
 
@@ -90,11 +104,29 @@ func NewManager(registry *docker.ContextRegistry, log *slog.Logger, wg *sync.Wai
 // known to the registry, and periodically re-lists the registry to discover
 // new contexts.
 func (m *Manager) Start(ctx context.Context) {
-	if m == nil || m.registry == nil || m.wg == nil {
+	if m == nil {
 		return
 	}
 
-	m.refreshWorkers(ctx)
+	if m.registry == nil || m.wg == nil {
+		m.signalHoldsRecovered()
+
+		return
+	}
+
+	started := m.refreshWorkers(ctx)
+
+	graceful.SafeGo(m.wg, m.log, func() {
+		defer m.signalHoldsRecovered()
+
+		for _, recovered := range started {
+			select {
+			case <-ctx.Done():
+				return
+			case <-recovered:
+			}
+		}
+	})
 
 	graceful.SafeGo(m.wg, m.log, func() {
 		defer m.stopWorkers()
@@ -116,15 +148,23 @@ func (m *Manager) Start(ctx context.Context) {
 // refreshWorkers reconciles scheduler workers with the current context list.
 // Unavailable contexts do not disturb existing workers; a changed capability
 // adds/removes only the Swarm worker while keeping the Compose worker alive.
-func (m *Manager) refreshWorkers(ctx context.Context) {
-	results, err := m.registry.List(ctx)
+// It returns one channel for each started worker. The worker closes it after its first recovery of executions.
+func (m *Manager) refreshWorkers(ctx context.Context) []<-chan struct{} {
+	// Deployments wait for the initial workers. An unreachable daemon must not block all contexts.
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 10*time.Second)
+	results, err := m.registry.List(probeCtx)
+
+	cancelProbe()
+
 	if err != nil {
 		m.log.Error("failed to list docker contexts for scheduler", logger.ErrAttr(err))
-		return
+		return nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	var started []<-chan struct{}
 
 	available := set.New[string]()
 
@@ -159,6 +199,8 @@ func (m *Manager) refreshWorkers(ctx context.Context) {
 
 			worker := newSchedulerForMode(result.ContextClient, mode, m.log, m.wg, m.secretProvider, m.notifier, m.stopHoldTracker, m.runtime, m.composeOptions)
 			worker.runReporter = m.runReporter
+			worker.recovered = make(chan struct{})
+			started = append(started, worker.recovered)
 			workerCtx, cancel := context.WithCancel(ctx)
 			m.nextID++
 			workerID := m.nextID
@@ -189,6 +231,8 @@ func (m *Manager) refreshWorkers(ctx context.Context) {
 			slog.String("mode", string(worker.mode)),
 		)
 	}
+
+	return started
 }
 
 // ListJobs returns all discovered scheduler jobs for the given Docker context

@@ -218,6 +218,9 @@ type job struct {
 	// cleanupConfigs retain the current request's ownership and removal policy,
 	// independently of the old configs and sources carried for recovery.
 	cleanupConfigs []*deployConfig.Config
+	// recovered marks a job rebuilt from Docker labels after a restart. It knows only the deployed
+	// stacks, not the current source, so it must not decide which stacks are obsolete.
+	recovered bool
 }
 
 // requestFor returns the request dc was deployed with.
@@ -306,9 +309,10 @@ type schedulerHoldEntry struct {
 const schedulerStopHoldGracePeriod = 10 * time.Second
 
 type jobRegistry struct {
-	mu     sync.Mutex
-	jobs   map[string]*job
-	closed bool
+	mu         sync.Mutex
+	jobs       map[string]*job
+	closed     bool
+	recovering bool
 }
 
 // deploymentTracker records active stack deployments so matching Docker
@@ -661,15 +665,18 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 			break
 		}
 
+		// Recovery can still append deferred configs while the mirror is read.
+		previous := old.info
 		m.jobs.mu.Unlock()
 
 		// Reading the mirror can take a while, so it happens without the lock and
 		// the job is checked again afterwards.
-		stale = predatesJob(req, old.info)
+		// A recovered job only restores the deployed state, so any real deployment replaces it.
+		stale = !old.recovered && predatesJob(req, previous)
 		if stale && len(forcedDeployments) == 0 {
 			req.Logger.Info("keeping the reconciliation job of a newer revision",
 				slog.String("revision", req.Repository.Revision),
-				slog.String("job_revision", old.info.Repository.Revision))
+				slog.String("job_revision", previous.Repository.Revision))
 
 			return
 		}
@@ -717,6 +724,16 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 	newJob := newReconciliationJob(m, req, deferred, old)
 
 	newJob.cleanupConfigs = m.currentCleanupRequest(req).DeployConfigs
+	if m.jobs.recovering {
+		// Even an empty poll result supersedes old labels. Keep it until registration finishes.
+		m.jobs.jobs[req.key()] = newJob
+
+		old.close()
+		m.jobs.mu.Unlock()
+
+		return
+	}
+
 	if len(newJob.deployConfigGroupByEvent) == 0 {
 		if m.hasPause(req) {
 			if m.jobs.jobs == nil {
@@ -737,29 +754,12 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 		return
 	}
 
-	jobCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	newJob.cancel = cancel
-
-	m.jobWG.Add(1)
 	m.jobs.jobs[req.key()] = newJob
+	m.startJobLocked(ctx, newJob)
 	// Close the old job before the next job can register. A closed job can no
 	// longer attach to event streams, so it cannot take them from its successors.
 	old.close()
 	m.jobs.mu.Unlock()
-
-	jobLog := req.Logger
-
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				jobLog.Error("reconciliation job panicked", slog.Any("recover", r))
-			}
-		}()
-
-		defer m.jobWG.Done()
-
-		newJob.run(jobCtx)
-	}()
 }
 
 // forcedRollbackRequest retains the current job's other stacks, including their
