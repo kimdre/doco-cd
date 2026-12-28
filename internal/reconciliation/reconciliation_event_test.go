@@ -843,6 +843,13 @@ func TestStackNameFromEvent(t *testing.T) {
 			want: "",
 		},
 		{
+			name: "swarm service of an unknown stack with a known prefix",
+			event: events.Message{Type: events.ServiceEventType, Actor: events.Actor{
+				Attributes: map[string]string{"name": "stack-a-cache_web"},
+			}},
+			want: "",
+		},
+		{
 			name: "service name with the prefix of another stack",
 			event: events.Message{Actor: events.Actor{
 				Attributes: map[string]string{"name": "stack-a-db_web"},

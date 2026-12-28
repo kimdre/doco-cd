@@ -142,13 +142,34 @@ func TestActivateRecoveredSkipsReplacedAndDisabledJobs(t *testing.T) {
 	})
 }
 
+func TestLateRecoveryDoesNotRestoreRemovedStack(t *testing.T) {
+	t.Parallel()
+
+	manager := newTestManagerWithDependencies(t, Dependencies{})
+	defer manager.Close()
+
+	// The startup poll removed one stack and deferred the other while recovery waited for the source lock.
+	req := eventStreamRequest("die")
+	manager.addJob(t.Context(), req, map[*deployConfig.Config]struct{}{req.DeployConfigs[0]: {}}, nil)
+
+	if got := manager.RegisterRecovered([]RecoveredStack{recoveredTestStack("removed", "old", "die")}); got != 0 {
+		t.Fatal("recovery restored a stack removed by the startup poll")
+	}
+
+	if got := manager.RegisterRecovered([]RecoveredStack{recoveredTestStack("app", "old", "die")}); got != 1 {
+		t.Fatal("recovery skipped the stack deferred by the startup poll")
+	}
+}
+
 // A stack that the first deployment defers, for example because of a sync window, must stay on its deployed revision.
 func TestRecoveredJobPassesRevisionToDeferredStacks(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newEventStreamFixture(t, "tcp://proxy:2375")
-		fixture.manager.RegisterRecovered([]RecoveredStack{recoveredTestStack("app", "deployed", "die")})
+		stack := recoveredTestStack("app", "deployed", "die")
+		stack.Request.Payload = &webhook.ParsedPayload{FullName: "webhook/name"}
+		fixture.manager.RegisterRecovered([]RecoveredStack{stack})
 
 		req := eventStreamRequest("die")
 		req.Repository.Revision = "new"
@@ -165,7 +186,8 @@ func TestRecoveredJobPassesRevisionToDeferredStacks(t *testing.T) {
 			t.Fatalf("deferred stack uses revision %q, want the deployed revision", got)
 		}
 
-		fixture.requireCounts(t, 1, 0)
+		// Watch both the original webhook label and the label a poll writes on redeploy.
+		fixture.requireCounts(t, 2, 0)
 		fixture.manager.Close()
 	})
 }
@@ -184,8 +206,16 @@ func TestRecoveredJobRepositoryNames(t *testing.T) {
 
 	manager.RegisterRecovered([]RecoveredStack{first, second})
 
-	got := manager.jobs.jobs["repo"].repositoryNames()
+	j := manager.jobs.jobs["repo"]
+
+	got := j.repositoryNames(j.info.DeployConfigs)
 	if want := []string{"webhook/name", "owner/repo", "other/app"}; !slices.Equal(got, want) {
 		t.Fatalf("repository names = %v, want %v", got, want)
+	}
+
+	j.contextCLIs = map[string]contextCLIEntry{"": {cli: manager.dockerCli, swarmMode: true}}
+
+	if subscriptions := j.eventSubscriptions(); len(subscriptions) != 1 || !subscriptions[0].key.swarmMode {
+		t.Fatalf("got %d subscriptions, want one unfiltered Swarm stream", len(subscriptions))
 	}
 }

@@ -132,7 +132,7 @@ func NewManager(dependencies Dependencies) (*Manager, error) {
 	}
 
 	return &Manager{
-		jobs:             jobRegistry{jobs: make(map[string]*job)},
+		jobs:             jobRegistry{jobs: make(map[string]*job), deferredRecovery: make(map[string][]*deployConfig.Config)},
 		deployments:      deploymentTracker{stacks: make(map[string]int)},
 		schedulerHolds:   schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
 		limiter:          NewDeployerLimiter(dependencies.MaxConcurrentDeployments),
@@ -312,6 +312,9 @@ type jobRegistry struct {
 	mu     sync.Mutex
 	jobs   map[string]*job
 	closed bool
+	// When a startup poll leaves no listener, only its deferred stacks may still need recovery.
+	// A present key with an empty list blocks all old labels. Activation discards the map.
+	deferredRecovery map[string][]*deployConfig.Config
 }
 
 // deploymentTracker records active stack deployments so matching Docker
@@ -730,6 +733,10 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 			m.jobs.jobs[req.key()] = newJob
 		} else {
 			delete(m.jobs.jobs, req.key())
+
+			if m.jobs.deferredRecovery != nil {
+				m.jobs.deferredRecovery[req.key()] = newJob.pinned
+			}
 		}
 
 		// Close the streams before the next job can register, so its streams stay open.

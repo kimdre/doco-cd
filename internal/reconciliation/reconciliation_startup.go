@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/docker/cli/cli/command"
-	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/swarm"
@@ -31,27 +30,31 @@ func requestRepositoryName(req DeployRequest) string {
 	return gitInternal.GetFullName(req.Repository.SourceUrl)
 }
 
-// listRepositoryContainers lists the managed containers of all repositories of the job.
-func (j *job) listRepositoryContainers(ctx context.Context, cli command.Cli, all bool) ([]container.Summary, error) {
+// listRepositoryContainers lists Compose replicas for the stacks in this scan.
+func (j *job) listRepositoryContainers(ctx context.Context, cli command.Cli, configs []*deployConfig.Config, all bool) ([]container.Summary, error) {
 	var result []container.Summary
 
-	for _, repository := range j.repositoryNames() {
+	for _, repository := range j.repositoryNames(configs) {
 		containers, err := j.manager.runtimeQueries.ListManagedRepositoryContainers(ctx, cli.Client(), repository, all)
 		if err != nil {
 			return nil, err
 		}
 
-		result = append(result, containers...)
+		for _, c := range containers {
+			if docker.IsComposeReplica(c.Labels) {
+				result = append(result, c)
+			}
+		}
 	}
 
 	return result, nil
 }
 
-// listRepositoryServices lists the managed Swarm services of all repositories of the job.
-func (j *job) listRepositoryServices(ctx context.Context, cli command.Cli) ([]swarm.Service, error) {
+// listRepositoryServices lists the managed Swarm services for the stacks in this scan.
+func (j *job) listRepositoryServices(ctx context.Context, cli command.Cli, configs []*deployConfig.Config) ([]swarm.Service, error) {
 	var result []swarm.Service
 
-	for _, repository := range j.repositoryNames() {
+	for _, repository := range j.repositoryNames(configs) {
 		services, err := j.manager.runtimeQueries.ListManagedRepositoryServices(ctx, cli.Client(), repository)
 		if err != nil {
 			return nil, err
@@ -68,18 +71,13 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 		return
 	}
 
-	containers, err := j.listRepositoryContainers(ctx, cli, true)
+	containers, err := j.listRepositoryContainers(ctx, cli, unhealthyDCs, true)
 	if err != nil {
 		jobLog.Error("failed to list containers for startup unhealthy scan", logger.ErrAttr(err))
 		return
 	}
 
 	for _, c := range containers {
-		// Hook runners have the labels of their service, but they are not service replicas.
-		if c.Labels[api.HookLabel] != "" {
-			continue
-		}
-
 		stackName := strings.TrimSpace(c.Labels[docker.DocoCDLabels.Deployment.Name])
 		if stackName == "" {
 			continue
@@ -231,7 +229,7 @@ func (j *job) redeployMissingServicesOnStartup(ctx context.Context, jobLog *slog
 // deploy configs whose stacks have no running containers at all. A stack with a container that
 // a scheduled job holds stopped is not missing.
 func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.Logger, contextName string, cli command.Cli, candidates []*deployConfig.Config) []*deployConfig.Config {
-	containers, err := j.listRepositoryContainers(ctx, cli, false)
+	containers, err := j.listRepositoryContainers(ctx, cli, candidates, false)
 	if err != nil {
 		jobLog.Error("failed to list containers for startup missing scan", logger.ErrAttr(err))
 		return nil
@@ -257,7 +255,7 @@ func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.L
 		return nil
 	}
 
-	heldStacks, err := j.schedulerHeldStacks(ctx, contextName, cli)
+	heldStacks, err := j.schedulerHeldStacks(ctx, contextName, cli, missing)
 	if err != nil {
 		jobLog.Error("failed to list containers for scheduler hold check", logger.ErrAttr(err))
 		return nil
@@ -281,13 +279,13 @@ func (j *job) findMissingContainersOnStartup(ctx context.Context, jobLog *slog.L
 // schedulerHeldStacks returns the names of the stacks that have a container which a scheduled
 // job holds stopped. It lists stopped containers only when contextName has an active hold,
 // because held containers are not running.
-func (j *job) schedulerHeldStacks(ctx context.Context, contextName string, cli command.Cli) (set.Set[string], error) {
+func (j *job) schedulerHeldStacks(ctx context.Context, contextName string, cli command.Cli, missing []*deployConfig.Config) (set.Set[string], error) {
 	heldStacks := set.New[string]()
 	if !j.manager.schedulerHolds.hasActiveForContext(contextName) {
 		return heldStacks, nil
 	}
 
-	containers, err := j.listRepositoryContainers(ctx, cli, true)
+	containers, err := j.listRepositoryContainers(ctx, cli, missing, true)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +303,7 @@ func (j *job) schedulerHeldStacks(ctx context.Context, contextName string, cli c
 // findMissingSwarmServicesOnStartup lists all swarm services for this repository and returns
 // deploy configs whose stacks have no deployed services at all.
 func (j *job) findMissingSwarmServicesOnStartup(ctx context.Context, jobLog *slog.Logger, cli command.Cli, candidates []*deployConfig.Config) []*deployConfig.Config {
-	services, err := j.listRepositoryServices(ctx, cli)
+	services, err := j.listRepositoryServices(ctx, cli, candidates)
 	if err != nil {
 		jobLog.Error("failed to list swarm services for startup missing scan", logger.ErrAttr(err))
 		return nil

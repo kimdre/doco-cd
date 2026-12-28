@@ -611,7 +611,7 @@ func loadComposeScheduledDeployConfig(
 	secretProvider secretprovider.SecretProvider,
 	opts ScheduledComposeOptions,
 ) (*deploy.Config, string, error) {
-	deployConfig, configRepoPath, deploymentRepoPath, err := loadLabeledDeployConfig(ctx, ref, nil, opts)
+	deployConfig, configRepoPath, deploymentRepoPath, err := loadLabeledDeployConfig(ctx, ref, nil, nil, opts)
 	if err != nil {
 		return nil, "", err
 	}
@@ -630,11 +630,13 @@ func loadComposeScheduledDeployConfig(
 
 // loadLabeledDeployConfig reloads the deploy config that ref's labels describe. It reads only local source
 // artifacts. It does not load env files and does not resolve external secrets.
+// A nil contextName means the caller only has the Docker labels, not the context that supplied them.
 // inlineDeployments replaces the repository config files for deployments defined in the app config.
 // It returns the config, the root of the source that contains the config, and the root of the deployed source.
 func loadLabeledDeployConfig(
 	ctx context.Context,
 	ref composeScheduledServiceRef,
+	contextName *string,
 	inlineDeployments []*deploy.Config,
 	opts ScheduledComposeOptions,
 ) (*deploy.Config, string, string, error) {
@@ -760,7 +762,7 @@ func loadLabeledDeployConfig(
 		return nil, "", "", fmt.Errorf("load deploy config for scheduled service %s/%s: %w", ref.Project, ref.Service, err)
 	}
 
-	deployConfig, err := findComposeScheduledDeployConfig(configs, ref.DeploymentName)
+	deployConfig, err := findComposeScheduledDeployConfig(configs, ref.DeploymentName, contextName)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -930,11 +932,26 @@ func scheduledSourceRepoName(repositoryURL string, sourceType config.SourceType)
 
 // findComposeScheduledDeployConfig selects the deploy config matching the
 // scheduled service's deployment name from the reloaded config set.
-func findComposeScheduledDeployConfig(configs []*deploy.Config, deploymentName string) (*deploy.Config, error) {
+func findComposeScheduledDeployConfig(configs []*deploy.Config, deploymentName string, contextName *string) (*deploy.Config, error) {
+	var otherContext bool
+
 	for _, cfg := range configs {
-		if strings.TrimSpace(cfg.Name) == deploymentName {
-			return cfg, nil
+		if strings.TrimSpace(cfg.Name) != deploymentName {
+			continue
 		}
+
+		if contextName != nil && NormalizeContextName(cfg.Context) != NormalizeContextName(*contextName) {
+			otherContext = true
+
+			continue
+		}
+
+		return cfg, nil
+	}
+
+	if otherContext {
+		return nil, fmt.Errorf("%w: deployment %q not found on docker context %q",
+			ErrDeployedStackMismatch, deploymentName, DisplayContextName(*contextName))
 	}
 
 	return nil, fmt.Errorf("load deploy config for scheduled service: %w: deployment %q not found",

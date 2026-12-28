@@ -235,10 +235,8 @@ func (j *job) run(ctx context.Context) {
 	}
 }
 
-// eventSubscriptions returns one event stream per Docker context, mode, and repository name that has recoverable deploy configs.
+// eventSubscriptions returns one Swarm stream and one Compose stream per source label in each context.
 func (j *job) eventSubscriptions() []eventSubscription {
-	repositories := j.repositoryNames()
-
 	var subscriptions []eventSubscription
 
 	for ctxName, entry := range j.contextCLIs {
@@ -246,6 +244,12 @@ func (j *job) eventSubscriptions() []eventSubscription {
 			groupByEvent := j.manager.recoveryGroupByEvent(j.info, configs)
 			if len(groupByEvent) == 0 {
 				continue
+			}
+
+			// Swarm service events have no source labels. Multiple streams would deliver each event repeatedly.
+			repositories := []string{""}
+			if !swarmMode {
+				repositories = j.repositoryNames(configs)
 			}
 
 			for _, repository := range repositories {

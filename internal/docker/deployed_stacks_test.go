@@ -160,7 +160,7 @@ func TestLoadDeployedStackSource(t *testing.T) {
 
 	repo := newLayoutRepo(t)
 	repo.write(map[string]string{
-		".doco-cd.yaml": "name: app\nreference: main\n---\nname: remote\nreference: main\ncontext: other\n---\nname: swarm\nreference: main\nswarm:\n  enabled: false\n",
+		".doco-cd.yaml": "name: app\nreference: main\n---\nname: app\nreference: main\ncontext: other\n---\nname: remote\nreference: main\ncontext: other\n---\nname: swarm\nreference: main\nswarm:\n  enabled: false\n",
 		"compose.yaml":  "services: {}\n",
 	})
 	deployed := repo.commit("deployed").String()
@@ -240,6 +240,22 @@ func TestLoadDeployedStackSource(t *testing.T) {
 
 		if loaded.Config.Timeout != duration.Duration(77*time.Second) || loaded.Config.Internal.InlineFingerprint == "" {
 			t.Errorf("inline definition was not used: %+v", loaded.Config)
+		}
+	})
+
+	t.Run("same stack name on two contexts", func(t *testing.T) {
+		t.Parallel()
+
+		stack := newStack("app")
+		stack.Context = "other"
+
+		loaded, err := LoadDeployedStackSource(t.Context(), stack, nil, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if loaded.Config.Context != stack.Context {
+			t.Fatalf("loaded context %q, want %q", loaded.Config.Context, stack.Context)
 		}
 	})
 

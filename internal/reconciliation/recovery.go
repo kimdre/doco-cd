@@ -27,9 +27,14 @@ type RecoveredStack struct {
 // replace a job, and it inherits the known revisions of the stacks that it defers.
 // A repository that already has a job from a deployment is skipped, because that job has newer information.
 func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
-	groups := make(map[string][]RecoveredStack)
+	m.jobs.mu.Lock()
+	defer m.jobs.mu.Unlock()
 
-	var keys []string
+	if m.jobs.closed || m.jobs.deferredRecovery == nil {
+		return 0
+	}
+
+	registered := 0
 
 	for _, stack := range stacks {
 		if stack.Config == nil || stack.Revision == "" || stack.Config.Destroy.Enabled {
@@ -37,105 +42,43 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 		}
 
 		key := stack.Request.key()
-		if _, ok := groups[key]; !ok {
-			keys = append(keys, key)
+		if deferred, polled := m.jobs.deferredRecovery[key]; polled && !slices.ContainsFunc(deferred, func(dc *deployConfig.Config) bool {
+			return sameStack(dc, stack.Config)
+		}) {
+			continue
 		}
 
-		groups[key] = append(groups[key], stack)
-	}
+		j := m.jobs.jobs[key]
+		if j == nil {
+			info := stack.Request
+			info.DeployConfigs = nil
+			info.recoveryRevisions = nil
+			j = newJob(m, info, nil)
+			j.recovered = true
+			j.carried = make(map[*deployConfig.Config]*DeployRequest)
+			j.deployed = make(map[string]deployedStack)
+			m.jobs.jobs[key] = j
+		} else if !j.recovered {
+			continue
+		}
 
-	registered := 0
+		stackKey := lock.StackKey(stack.Config.Context, stack.Config.Name)
+		if _, known := j.deployed[stackKey]; known {
+			continue
+		}
 
-	for _, key := range keys {
-		registered += m.registerRecoveredJob(key, groups[key])
+		// Stacks from the same repository can have different deployed revisions.
+		request := stack.Request
+		request.DeployConfigs = nil
+		request.recoveryRevisions = map[string]string{stackKey: stack.Revision}
+
+		j.info.DeployConfigs = append(j.info.DeployConfigs, stack.Config)
+		j.carried[stack.Config] = &request
+		j.deployed[stackKey] = deployedStack{config: stack.Config, request: &request}
+		registered++
 	}
 
 	return registered
-}
-
-// registerRecoveredJob creates or extends the inactive job for key. It returns the number of added stacks.
-func (m *Manager) registerRecoveredJob(key string, stacks []RecoveredStack) int {
-	m.jobs.mu.Lock()
-	defer m.jobs.mu.Unlock()
-
-	if m.jobs.closed {
-		return 0
-	}
-
-	var known []RecoveredStack
-
-	if existing := m.jobs.jobs[key]; existing != nil {
-		if !existing.recovered || existing.cancel != nil {
-			return 0
-		}
-
-		known = existing.recoveredStacks()
-	}
-
-	merged := slices.Clone(known)
-
-	for _, stack := range stacks {
-		stackKey := lock.StackKey(stack.Config.Context, stack.Config.Name)
-		if !slices.ContainsFunc(merged, func(other RecoveredStack) bool {
-			return lock.StackKey(other.Config.Context, other.Config.Name) == stackKey
-		}) {
-			merged = append(merged, stack)
-		}
-	}
-
-	added := len(merged) - len(known)
-	if added > 0 {
-		m.jobs.jobs[key] = newRecoveredJob(m, merged)
-	}
-
-	return added
-}
-
-// recoveredStacks returns the stacks that a recovered job was created from.
-func (j *job) recoveredStacks() []RecoveredStack {
-	stacks := make([]RecoveredStack, 0, len(j.info.DeployConfigs))
-
-	for _, dc := range j.info.DeployConfigs {
-		request := j.requestFor(dc)
-
-		stacks = append(stacks, RecoveredStack{
-			Config:   dc,
-			Request:  request,
-			Revision: request.recoveryRevisions[lock.StackKey(dc.Context, dc.Name)],
-		})
-	}
-
-	return stacks
-}
-
-// newRecoveredJob returns a job for stacks of the same repository and config target. The stacks can have
-// different revisions, so each stack keeps its own request.
-func newRecoveredJob(manager *Manager, stacks []RecoveredStack) *job {
-	info := stacks[0].Request
-	info.DeployConfigs = make([]*deployConfig.Config, 0, len(stacks))
-	info.recoveryRevisions = nil
-
-	carried := make(map[*deployConfig.Config]*DeployRequest, len(stacks))
-	deployed := make(map[string]deployedStack, len(stacks))
-
-	for _, stack := range stacks {
-		key := lock.StackKey(stack.Config.Context, stack.Config.Name)
-
-		request := stack.Request
-		request.DeployConfigs = nil
-		request.recoveryRevisions = map[string]string{key: stack.Revision}
-
-		info.DeployConfigs = append(info.DeployConfigs, stack.Config)
-		carried[stack.Config] = &request
-		deployed[key] = deployedStack{config: stack.Config, request: &request}
-	}
-
-	j := newJob(manager, info, manager.recoveryGroupByEvent(info, info.DeployConfigs))
-	j.recovered = true
-	j.carried = carried
-	j.deployed = deployed
-
-	return j
 }
 
 // ActivateRecovered starts the recovered jobs that no deployment has replaced yet. It returns their number.
@@ -145,15 +88,21 @@ func (m *Manager) ActivateRecovered(ctx context.Context) int {
 	m.jobs.mu.Lock()
 	defer m.jobs.mu.Unlock()
 
-	if m.jobs.closed || ctx.Err() != nil {
+	if m.jobs.closed || ctx.Err() != nil || m.jobs.deferredRecovery == nil {
 		return 0
 	}
 
+	m.jobs.deferredRecovery = nil
 	activated := 0
 
 	for _, j := range m.jobs.jobs {
+		if !j.recovered {
+			continue
+		}
+
 		// A job without events only keeps the deployed revisions for later deployments.
-		if !j.recovered || j.cancel != nil || j.isClosed() || len(j.deployConfigGroupByEvent) == 0 {
+		j.deployConfigGroupByEvent = m.recoveryGroupByEvent(j.info, j.info.DeployConfigs)
+		if len(j.deployConfigGroupByEvent) == 0 {
 			continue
 		}
 
@@ -186,10 +135,9 @@ func (m *Manager) startJobLocked(ctx context.Context, j *job) {
 	}()
 }
 
-// repositoryNames returns the values of the source name label on the job's stacks.
-// Deployments with a repository_url have the name of that repository, so a recovered job can have several names.
-func (j *job) repositoryNames() []string {
-	if !j.recovered {
+// repositoryNames includes the original source labels of stacks deferred by a later deployment.
+func (j *job) repositoryNames(configs []*deployConfig.Config) []string {
+	if len(j.carried) == 0 {
 		return []string{requestRepositoryName(j.info)}
 	}
 
@@ -201,7 +149,7 @@ func (j *job) repositoryNames() []string {
 		}
 	}
 
-	for _, dc := range j.info.DeployConfigs {
+	for _, dc := range configs {
 		request := j.requestFor(dc)
 		add(requestRepositoryName(request))
 

@@ -185,7 +185,7 @@ func stackNameFromEvent(event events.Message, candidates []*deployConfig.Config)
 			continue
 		}
 
-		if matched := matchCandidateStackName(identifier, candidates); matched != "" {
+		if matched := matchCandidateStackName(identifier, candidates, event.Type == events.ServiceEventType); matched != "" {
 			return matched
 		}
 	}
@@ -196,7 +196,7 @@ func stackNameFromEvent(event events.Message, candidates []*deployConfig.Config)
 // matchCandidateStackName checks if the given identifier matches any of the candidate DeployConfig stack names,
 // either as an exact match or as a prefix followed by typical Docker naming separators.
 // The longest name wins, because one stack name can be the prefix of another one.
-func matchCandidateStackName(identifier string, candidates []*deployConfig.Config) string {
+func matchCandidateStackName(identifier string, candidates []*deployConfig.Config, swarmService bool) string {
 	identifier = strings.TrimSpace(identifier)
 	if identifier == "" {
 		return ""
@@ -214,17 +214,14 @@ func matchCandidateStackName(identifier string, candidates []*deployConfig.Confi
 			continue
 		}
 
-		if identifier == name {
+		if !swarmService && identifier == name {
 			return name
 		}
 
-		// Docker Swarm service names are typically formatted as <stack>_<service>.
-		// Some event attributes can also contain task/container names such as
-		// <stack>_<service>.<slot>.<id>, so matching by prefix keeps this resilient.
-		if len(dc.Name) > len(matched) && (strings.HasPrefix(identifier, name+"_") ||
-			strings.HasPrefix(identifier, name+".") ||
-			strings.HasPrefix(identifier, name+"-")) {
-			matched = dc.Name
+		// Swarm names services <stack>_<service>. A dash or dot can be part of another stack name.
+		if len(name) > len(matched) && (strings.HasPrefix(identifier, name+"_") ||
+			!swarmService && (strings.HasPrefix(identifier, name+".") || strings.HasPrefix(identifier, name+"-"))) {
+			matched = name
 		}
 	}
 

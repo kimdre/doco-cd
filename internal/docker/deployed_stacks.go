@@ -30,6 +30,11 @@ var (
 // swarmTaskServiceLabel is the label Docker sets on the containers of Swarm tasks.
 const swarmTaskServiceLabel = "com.docker.swarm.service.name"
 
+// IsComposeReplica excludes temporary containers and Swarm tasks that can carry the same deployment labels.
+func IsComposeReplica(labels Labels) bool {
+	return labels[swarmTaskServiceLabel] == "" && !isAuxiliaryContainer(labels)
+}
+
 // DeployedStack is a stack that doco-cd deployed, as described by its Docker labels.
 type DeployedStack struct {
 	Context           string // normalized Docker context name
@@ -77,7 +82,7 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient) ([]Dep
 	}
 
 	for _, cont := range containers {
-		if isAuxiliaryContainer(cont.Labels) || cont.Labels[swarmTaskServiceLabel] != "" {
+		if !IsComposeReplica(cont.Labels) {
 			continue
 		}
 
@@ -217,14 +222,9 @@ func LoadDeployedStackSource(ctx context.Context, stack DeployedStack, inlineDep
 	}
 	defer unlock()
 
-	deployConfig, configPath, _, err := loadLabeledDeployConfig(ctx, stack.ref, inlineDeployments, opts)
+	deployConfig, configPath, _, err := loadLabeledDeployConfig(ctx, stack.ref, &stack.Context, inlineDeployments, opts)
 	if err != nil {
 		return DeployedStackSource{}, err
-	}
-
-	if configContext := NormalizeContextName(deployConfig.Context); configContext != stack.Context {
-		return DeployedStackSource{}, fmt.Errorf("%w: config uses docker context %q", ErrDeployedStackMismatch,
-			DisplayContextName(configContext))
 	}
 
 	swarmMode, err := deployConfig.ResolveSwarmMode(stack.swarmAvailable)

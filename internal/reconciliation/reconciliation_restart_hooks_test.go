@@ -467,6 +467,9 @@ func TestFindMissingContainersOnStartupSkipsHeldStacks(t *testing.T) {
 
 		log := slog.New(slog.DiscardHandler)
 
+		oneOff := labelsFor("stack-stopped")
+		oneOff[api.OneoffLabel] = "True"
+
 		manager := &Manager{
 			schedulerHolds: schedulerHoldRegistry{services: make(map[string]schedulerHoldEntry)},
 			runtimeQueries: startupScanQueries{
@@ -474,6 +477,7 @@ func TestFindMissingContainersOnStartupSkipsHeldStacks(t *testing.T) {
 					{ID: "held-web-1", Labels: labelsFor("stack-held")},
 					{ID: "other-ctx-web-1", Labels: labelsFor("stack-other-ctx")},
 					{ID: "stopped-web-1", Labels: labelsFor("stack-stopped")},
+					{ID: "running-one-off", Labels: oneOff},
 					{ID: "running-web-1", Labels: labelsFor("stack-running")},
 				},
 				stopped: map[string]bool{
