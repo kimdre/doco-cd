@@ -820,6 +820,7 @@ func TestStackNameFromEvent(t *testing.T) {
 	candidates := []*deployConfig.Config{
 		deployConfig.New("stack-a", "main"),
 		deployConfig.New("stack-b", "main"),
+		deployConfig.New("stack-a-db", "main"),
 	}
 
 	tests := []struct {
@@ -827,6 +828,27 @@ func TestStackNameFromEvent(t *testing.T) {
 		event events.Message
 		want  string
 	}{
+		{
+			name: "deployment label with the prefix of another stack",
+			event: events.Message{Actor: events.Actor{
+				Attributes: map[string]string{docker.DocoCDLabels.Deployment.Name: "stack-a-db", "name": "stack-a-db-web-1"},
+			}},
+			want: "stack-a-db",
+		},
+		{
+			name: "deployment label of an unknown stack with a known prefix",
+			event: events.Message{Actor: events.Actor{
+				Attributes: map[string]string{docker.DocoCDLabels.Deployment.Name: "stack-a-cache", "name": "stack-a-cache-web-1"},
+			}},
+			want: "",
+		},
+		{
+			name: "service name with the prefix of another stack",
+			event: events.Message{Actor: events.Actor{
+				Attributes: map[string]string{"name": "stack-a-db_web"},
+			}},
+			want: "stack-a-db",
+		},
 		{
 			name: "deployment label",
 			event: events.Message{Actor: events.Actor{
