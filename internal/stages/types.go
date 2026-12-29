@@ -317,6 +317,7 @@ type StageManager struct {
 	resolvedOwnReference bool
 	recoveryRevision     string
 	driftCheck           bool
+	unconfirmedRevision  bool
 	commitStatusTarget   *commitstatus.Target
 	// inProgressPosted is set once the deployment's "In Progress" commit
 	// status was posted, which phase updates then refine.
@@ -381,11 +382,13 @@ type RunInput struct {
 	// RecoveryRevision pins Git recovery to a commit without changing the configured reference.
 	RecoveryRevision string
 	// DriftCheck deploys only if running services no longer match the deployed revision.
-	DriftCheck   bool
-	Metadata     notification.Metadata
-	GitChanges   *GitChangeCache   `validate:"omitempty,nostructlevel"`
-	GitAncestry  *GitAncestryCache `validate:"omitempty,nostructlevel"`
-	ProjectSkips *ProjectSkipCache `validate:"omitempty,nostructlevel"`
+	DriftCheck bool
+	// UnconfirmedRevision keeps a drift check from restoring a revision that can be older than the last deployment.
+	UnconfirmedRevision bool
+	Metadata            notification.Metadata
+	GitChanges          *GitChangeCache   `validate:"omitempty,nostructlevel"`
+	GitAncestry         *GitAncestryCache `validate:"omitempty,nostructlevel"`
+	ProjectSkips        *ProjectSkipCache `validate:"omitempty,nostructlevel"`
 }
 
 // NewStageManager validates dependencies and run, then creates and initializes a new
@@ -400,27 +403,28 @@ func NewStageManager(dependencies Dependencies, run RunInput) (*StageManager, er
 	}
 
 	return &StageManager{
-		Log:              run.Log.With(),
-		JobID:            run.JobID,
-		JobTrigger:       run.JobTrigger,
-		Origin:           run.Origin,
-		AppConfig:        dependencies.AppConfig,
-		DeployConfig:     run.DeployConfig,
-		DeployState:      &DeploymentState{},
-		Docker:           run.Docker,
-		Payload:          run.Payload,
-		Repository:       run.Repository,
-		recoveryRevision: run.RecoveryRevision,
-		driftCheck:       run.DriftCheck,
-		GitChanges:       run.GitChanges,
-		GitAncestry:      run.GitAncestry,
-		ProjectSkips:     run.ProjectSkips,
-		SecretProvider:   dependencies.SecretProvider,
-		Notifier:         dependencies.Notifier,
-		SchedulerHolds:   dependencies.SchedulerHolds,
-		Metadata:         run.Metadata,
-		Contexts:         dependencies.Contexts,
-		LeftoverTracker:  dependencies.LeftoverTracker,
+		Log:                 run.Log.With(),
+		JobID:               run.JobID,
+		JobTrigger:          run.JobTrigger,
+		Origin:              run.Origin,
+		AppConfig:           dependencies.AppConfig,
+		DeployConfig:        run.DeployConfig,
+		DeployState:         &DeploymentState{},
+		Docker:              run.Docker,
+		Payload:             run.Payload,
+		Repository:          run.Repository,
+		recoveryRevision:    run.RecoveryRevision,
+		driftCheck:          run.DriftCheck,
+		unconfirmedRevision: run.UnconfirmedRevision,
+		GitChanges:          run.GitChanges,
+		GitAncestry:         run.GitAncestry,
+		ProjectSkips:        run.ProjectSkips,
+		SecretProvider:      dependencies.SecretProvider,
+		Notifier:            dependencies.Notifier,
+		SchedulerHolds:      dependencies.SchedulerHolds,
+		Metadata:            run.Metadata,
+		Contexts:            dependencies.Contexts,
+		LeftoverTracker:     dependencies.LeftoverTracker,
 		Stages: &Stages{
 			Init: &InitStageData{
 				MetaData: NewMetaData(StageInit),

@@ -423,6 +423,8 @@ func (j *job) redeployDrifted(ctx context.Context, checkLog *slog.Logger, scope 
 	var (
 		order  []*DeployRequest
 		groups = make(map[*DeployRequest][]*deploy.Config)
+		// Each recovered stack has its own request, so a group is either confirmed or not.
+		unconfirmed = make(map[*DeployRequest]bool)
 	)
 
 	for _, dc := range configs {
@@ -438,6 +440,8 @@ func (j *job) redeployDrifted(ctx context.Context, checkLog *slog.Logger, scope 
 		}
 
 		groups[deployed.request] = append(groups[deployed.request], clone.New(deployed.config))
+		// A Swarm deployment updates the labels of all services, so the remaining ones have the deployed revision.
+		unconfirmed[deployed.request] = deployed.recovered && !scope.swarmMode
 	}
 
 	var results []stackResult
@@ -448,6 +452,7 @@ func (j *job) redeployDrifted(ctx context.Context, checkLog *slog.Logger, scope 
 		req.DeployConfigs = groups[source]
 		req.Origin = syncwindow.OriginReconciliation
 		req.driftCheck = true
+		req.unconfirmedRevision = unconfirmed[source]
 
 		groupResults, err := j.manager.handleDeploy(ctx, req)
 		if err != nil && !errors.Is(err, stages.ErrSkipDeployment) {

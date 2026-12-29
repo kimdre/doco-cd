@@ -29,6 +29,7 @@ func TestDriftCheckPreDeploy(t *testing.T) {
 		// deployed is the revision of the running containers. It defaults to the checked revision.
 		deployed      string
 		held          bool
+		unconfirmed   bool
 		failure       error
 		wantReasons   []DeploymentReason
 		wantDeploy    bool
@@ -43,6 +44,15 @@ func TestDriftCheckPreDeploy(t *testing.T) {
 			name: "missing service held by the scheduler", running: []string{"app"}, held: true,
 			wantReasons: []DeploymentReason{{Code: ReasonNoChanges}}, wantUnchanged: true,
 		},
+		{name: "missing service of an unconfirmed revision", running: []string{"app"}, unconfirmed: true},
+		{
+			name: "matching services of an unconfirmed revision", running: []string{"app", "sibling"}, unconfirmed: true,
+			wantReasons: []DeploymentReason{{Code: ReasonNoChanges}}, wantUnchanged: true,
+		},
+		{
+			name: "interrupted deployment of an unconfirmed revision", running: []string{"app"}, unconfirmed: true,
+			failure: context.Canceled, wantDeploy: true, wantReasons: []DeploymentReason{{Code: ReasonPreviousDeploymentFailed}},
+		},
 		{name: "other revision deployed", running: []string{"app"}, deployed: strings.Repeat("b", 40)},
 		{name: "failed deployment", running: []string{"app"}, failure: errors.New("broken")},
 		{
@@ -56,6 +66,7 @@ func TestDriftCheckPreDeploy(t *testing.T) {
 
 				sm := newRetryTestManager(t, "drift-"+string(source)+"-"+strings.ReplaceAll(tc.name, " ", "-"))
 				sm.driftCheck = true
+				sm.unconfirmedRevision = tc.unconfirmed
 				sm.Repository.Source = source
 				sm.Repository.Revision = revision
 				// Even an explicit force_recreate setting must not trigger a clean drift check.

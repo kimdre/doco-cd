@@ -837,7 +837,8 @@ A stack is not reconciled until its next deployment if:
 
 doco-cd logs a warning when it finds a stack or context that it cannot recover.
 
-If only some containers or services of a stack failed while doco-cd was not running, a [drift check](#drift-checks) finds and repairs them.
+If only some services of a stack failed while doco-cd was not running, a [drift check](#drift-checks) finds them.
+In Docker Swarm mode, it repairs them. In Docker Standalone, it restarts unhealthy containers, but the next deployment restores missing services.
 
 The restart counters for `restart_limit` are kept in memory and start again at zero.
 
@@ -849,7 +850,7 @@ It does not deploy a newer revision, and it does not change a stack that matches
 
 A drift check runs:
 
-- after doco-cd starts.
+- after doco-cd starts. See the limitations for Docker Standalone below.
 - after doco-cd reconnects to the Docker daemon. If the connection is lost often, the check runs at most once every three minutes per connection.
 - after an event arrived while the stack was busy with a deployment or another reconciliation.
 
@@ -863,6 +864,9 @@ Sync windows, `pause`, and services that a scheduled job holds stopped are respe
 !!! note "Limitations"
     - In Docker Standalone, a drift check normally ignores missing services with no restart policy or with `no` or `on-failure`.
       They can be one-time tasks that have finished. With [autostart disabled](#preserve-a-services-running-state), missing containers are recreated but not started.
+    - In Docker Standalone, a drift check restores missing or changed services only after doco-cd deployed the stack or found it unchanged
+      since it started. Unchanged containers keep the labels of an older deployment, so doco-cd cannot know the last deployed revision
+      after a restart. Until then, it logs a warning.
     - In Docker Swarm mode, a drift check detects missing services, changes to the service mode, and changes to replica counts
       unless [another tool controls them](#let-an-external-tool-control-swarm-replicas). It does not detect image changes.
     - A drift check does not repeat a missed `stop`, `kill`, or `oom` event.

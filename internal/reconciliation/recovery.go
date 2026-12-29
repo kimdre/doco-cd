@@ -85,7 +85,7 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 
 		j.info.DeployConfigs = append(j.info.DeployConfigs, stack.Config)
 		j.carried[stack.Config] = &request
-		j.deployed[stackKey] = deployedStack{config: stack.Config, request: &request}
+		j.deployed[stackKey] = deployedStack{config: stack.Config, request: &request, recovered: true}
 		registered++
 	}
 

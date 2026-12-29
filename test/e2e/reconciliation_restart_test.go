@@ -13,9 +13,9 @@ import (
 )
 
 // TestReconciliationRestartCompose verifies that a restarted doco-cd restores Compose stacks that were
-// stopped while doco-cd was down, that it reacts to new events, and that it restores a single service
-// that was removed while doco-cd was down. No poll runs after the restart, and
-// the source has a newer revision that must not be deployed.
+// stopped while doco-cd was down, that it reacts to new events, and that it does not restore an
+// outdated revision of a single service that was removed while doco-cd was down. No poll runs after the restart,
+// and the source has a newer revision that must not be deployed.
 func TestReconciliationRestartCompose(t *testing.T) {
 	requireStandaloneSuite(t)
 	t.Parallel()
@@ -56,7 +56,8 @@ func TestReconciliationRestartSwarm(t *testing.T) {
 }
 
 // testReconciliationRestart restarts doco-cd and then removes the app service of an active and of a paused
-// stack. It then removes the services again while doco-cd is down.
+// stack. It then removes the services again while doco-cd is down. Swarm restores them after the restart.
+// Compose waits for the next deployment.
 // stopWhileDown is optional and runs for each stack when no daemon is running.
 func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack, service string) string,
 	removeApp func(stack string) error, stopWhileDown func(stack string),
@@ -76,8 +77,8 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		dockerClient = h.remoteDocker
 	}
 
-	// waitDeployed waits for a running app container that is not oldID. Its version must be 1.
-	waitDeployed := func(stack, oldID string) string {
+	// waitVersion waits for a running app container that is not oldID. It must have the given version.
+	waitVersion := func(stack, oldID, want string) string {
 		t.Helper()
 
 		var id string
@@ -93,11 +94,17 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 			t.Fatalf("inspect app container of %s: %v", stack, err)
 		}
 
-		if version := deploymentPauseVersion(result.Container.Config.Env); version != "1" {
-			t.Fatalf("%s runs version %q, want the deployed version 1", stack, version)
+		if version := deploymentPauseVersion(result.Container.Config.Env); version != want {
+			t.Fatalf("%s runs version %q, want the deployed version %s", stack, version, want)
 		}
 
 		return id
+	}
+
+	waitDeployed := func(stack, oldID string) string {
+		t.Helper()
+
+		return waitVersion(stack, oldID, "1")
 	}
 
 	deploy := func() {
@@ -155,6 +162,16 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		h.WaitForLog("detected missing containers on startup", time.Second)
 	}
 
+	// Compose does not update the labels of the unchanged sibling, so they describe an older revision than this
+	// deployment. Swarm updates the labels of all services.
+	outdatedLabels := h.remoteDocker == nil
+	if outdatedLabels {
+		previousID := containerID(stack, "app")
+
+		deploy()
+		waitVersion(stack, previousID, "2")
+	}
+
 	// The other service keeps running, so only a comparison with the deployed revision finds the missing one.
 	siblings, removed := make(map[string]string), make(map[string]string)
 
@@ -175,9 +192,25 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		time.Sleep(20 * time.Second)
 	})
 
-	for _, name := range stacks {
-		waitDeployed(name, removed[name])
+	if outdatedLabels {
+		// Restoring the revision in the labels would downgrade the app service to version 1.
+		for _, name := range stacks {
+			h.WaitForLogLineAfter(0, time.Minute, "waiting for the next deployment to restore them", `"stack":"`+name+`"`)
 
+			if id := containerID(name, "app"); id != "" {
+				t.Fatalf("app container of %s = %s, want none before the next deployment", name, id)
+			}
+		}
+
+		deploy()
+		waitVersion(stack, removed[stack], "2")
+	} else {
+		for _, name := range stacks {
+			waitDeployed(name, removed[name])
+		}
+	}
+
+	for _, name := range stacks {
 		if id := containerID(name, "sibling"); id != siblings[name] {
 			t.Fatalf("sibling container of %s = %s, want unchanged %s", name, id, siblings[name])
 		}
