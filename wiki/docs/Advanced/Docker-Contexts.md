@@ -145,9 +145,10 @@ compose_files:
 
 If `context` is omitted (or empty), doco-cd uses the default Docker context.
 
-!!! warning "Do not set `DOCKER_HOST` when using `context`"
-    If the `DOCKER_HOST` environment variable is set in the doco-cd container, Docker's endpoint resolution takes it over any Docker context, so the `context` option is silently ignored (or errors on conflict).
-    Leave `DOCKER_HOST` unset and rely on the mounted socket and Docker contexts instead.
+!!! note "`DOCKER_HOST` applies to the default context only"
+    The `DOCKER_HOST` environment variable and the related `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH` variables configure the default context's connection. `DOCKER_API_VERSION` remains global and overrides API version negotiation for both default and named contexts.
+    Deployments with a named `context` use that context's own endpoint, even when `DOCKER_HOST` is set.
+    This lets you reach the local daemon through a socket proxy (`DOCKER_HOST=tcp://socket-proxy:2375`) and deploy to remote hosts through named contexts.
 
 ## 5. Use different contexts per deployment
 
