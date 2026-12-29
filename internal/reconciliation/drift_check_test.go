@@ -439,3 +439,60 @@ func TestDriftCheckOnlyForLockedDeployment(t *testing.T) {
 		t.Fatal("a locked stack is not checked again")
 	}
 }
+
+func TestRecoveredRevisionNeedsConfirmation(t *testing.T) {
+	t.Parallel()
+
+	manager := newTestManagerWithDependencies(t, Dependencies{})
+	defer manager.Close()
+
+	stack := recoveredTestStack("app", "old", "destroy")
+
+	manager.BeginRecovery()
+	manager.RegisterRecovered([]RecoveredStack{stack})
+
+	recovered := manager.jobs.jobs[stack.Request.key()]
+	key := lock.StackKey("", "app")
+
+	req := eventStreamRequest("destroy")
+	req.DeployConfigs[0].Name = "app"
+	req.Repository.Revision = "new"
+	dc := req.DeployConfigs[0]
+
+	for _, tc := range []struct {
+		name          string
+		result        stackResult
+		wantRecovered bool
+		wantRevision  string
+	}{
+		{name: "failed deployment", result: stackResult{err: errors.New("broken")}, wantRecovered: true, wantRevision: "old"},
+		{name: "unchanged stack", result: stackResult{unchangedRevision: "old"}, wantRevision: "old"},
+		{name: "unchanged stack at another revision", result: stackResult{unchangedRevision: "other"}, wantRecovered: true, wantRevision: "old"},
+		{name: "deployment", result: stackResult{appliedRevision: "new"}, wantRevision: "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.result.config, tc.result.name = dc, dc.Name
+			results := []stackResult{tc.result}
+
+			next := req
+			next.recoveryRevisions = appliedStackRevisions(results)
+			next.unchangedRevisions = unchangedStackRevisions(results)
+
+			// The state must survive further jobs that do not deploy the stack.
+			job := newReconciliationJob(manager, next, nil, recovered)
+			job = newReconciliationJob(manager, req, nil, job)
+
+			got := job.deployed[key]
+			if got.recovered != tc.wantRecovered || got.request.Repository.Revision != tc.wantRevision {
+				t.Fatalf("recovered = %t at revision %q, want %t at %q",
+					got.recovered, got.request.Repository.Revision, tc.wantRecovered, tc.wantRevision)
+			}
+
+			if !recovered.deployed[key].recovered {
+				t.Fatal("the new job changed the state of the previous job")
+			}
+		})
+	}
+}

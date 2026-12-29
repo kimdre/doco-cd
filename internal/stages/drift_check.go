@@ -13,6 +13,7 @@ import (
 const (
 	skipReasonDriftModeMigration = "the deployment mode of the stack changes"
 	skipReasonDriftFailed        = "the last deployment failed"
+	skipReasonDriftUnconfirmed   = "the last deployed revision is not known after a restart"
 )
 
 // checkServiceDrift decides whether a drift check redeploys the stack. Only services that no longer
@@ -63,6 +64,17 @@ func (s *StageManager) checkServiceDrift(ctx context.Context, stageLog *slog.Log
 	}
 
 	mismatches = s.dropSchedulerHeldMismatches(mismatches, stageLog)
+
+	// An interrupted deployment already started to restore this revision, so it is finished.
+	if s.unconfirmedRevision && !interrupted && (len(mismatches) > 0 || len(staleArtifacts) > 0) {
+		stageLog.Warn("running services differ from the revision in their labels, which can be older than the last deployment, "+
+			"waiting for the next deployment to restore them",
+			slog.Any("mismatch_services", mismatches),
+			slog.Any("stale_artifacts", staleArtifacts),
+		)
+
+		return skipDeployment(skipReasonDriftUnconfirmed, "")
+	}
 
 	s.DeployState.DeployedCommit = deployedCommit
 	s.DeployState.latestCommit = revision
