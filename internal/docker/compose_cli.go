@@ -59,18 +59,26 @@ func CreateDockerCliWithContext(quiet bool, dockerContext string) (command.Cli, 
 	// DockerEndpoint() (see below) is retrievable regardless of quiet mode.
 	var initErrBuf bytes.Buffer
 
-	dockerCli, err := command.NewDockerCli(
-		command.WithOutputStream(outputStream),
-		command.WithErrorStream(io.MultiWriter(errorStream, &initErrBuf)),
-		command.WithAPIClientOptions(client.FromEnv),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create docker cli: %w", err)
-	}
-
 	contextName := strings.TrimSpace(dockerContext)
 	if contextName == "" {
 		contextName = "default"
+	}
+
+	cliOpts := []command.CLIOption{
+		command.WithOutputStream(outputStream),
+		command.WithErrorStream(io.MultiWriter(errorStream, &initErrBuf)),
+	}
+
+	// DOCKER_HOST and friends only describe the default context. Applied to a
+	// named context they would override its endpoint, because docker/cli applies
+	// these options after the context's own client options.
+	if contextName == "default" {
+		cliOpts = append(cliOpts, command.WithAPIClientOptions(client.FromEnv))
+	}
+
+	dockerCli, err := command.NewDockerCli(cliOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create docker cli: %w", err)
 	}
 
 	opts := &flags.ClientOptions{Context: contextName, LogLevel: "error"}
