@@ -2,6 +2,8 @@ services:
   app:
     image: alpine:3.22
     init: true
+    # A drift check ignores missing services without a restart policy.
+    restart: unless-stopped
     command: ["tail", "-f", "/dev/null"]
     environment:
       VERSION: "1"

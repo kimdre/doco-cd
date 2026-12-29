@@ -371,7 +371,7 @@ func TestEventStreamHandsOverEvents(t *testing.T) {
 
 			var got []string
 
-			for event, ok := inbox.pop(); ok; event, ok = inbox.pop() {
+			for _, event := range inbox.drain() {
 				got = append(got, event.event.Actor.ID)
 			}
 

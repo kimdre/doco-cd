@@ -1,0 +1,11 @@
+services:
+  app:
+    image: alpine:3.22
+    init: true
+    restart: unless-stopped
+    command: ["tail", "-f", "/dev/null"]
+  sibling:
+    image: alpine:3.22
+    init: true
+    restart: unless-stopped
+    command: ["tail", "-f", "/dev/null"]

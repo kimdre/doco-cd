@@ -13,7 +13,8 @@ import (
 )
 
 // TestReconciliationRestartCompose verifies that a restarted doco-cd restores Compose stacks that were
-// stopped while doco-cd was down, and that it reacts to new events. No poll runs after the restart, and
+// stopped while doco-cd was down, that it reacts to new events, and that it restores a single service
+// that was removed while doco-cd was down. No poll runs after the restart, and
 // the source has a newer revision that must not be deployed.
 func TestReconciliationRestartCompose(t *testing.T) {
 	requireStandaloneSuite(t)
@@ -35,8 +36,6 @@ func TestReconciliationRestartCompose(t *testing.T) {
 			}
 		}
 	})
-
-	h.WaitForLog("detected missing containers on startup", time.Second)
 }
 
 // TestReconciliationRestartSwarm verifies that a restarted doco-cd restores a removed Swarm service in a
@@ -57,7 +56,8 @@ func TestReconciliationRestartSwarm(t *testing.T) {
 }
 
 // testReconciliationRestart restarts doco-cd and then removes the app service of an active and of a paused
-// stack. stopWhileDown is optional and runs for each stack when no daemon is running.
+// stack. It then removes the services again while doco-cd is down.
+// stopWhileDown is optional and runs for each stack when no daemon is running.
 func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack, service string) string,
 	removeApp func(stack string) error, stopWhileDown func(stack string),
 ) {
@@ -149,5 +149,37 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		})
 
 		waitDeployed(name, removedID)
+	}
+
+	if stopWhileDown != nil {
+		h.WaitForLog("detected missing containers on startup", time.Second)
+	}
+
+	// The other service keeps running, so only a comparison with the deployed revision finds the missing one.
+	siblings, removed := make(map[string]string), make(map[string]string)
+
+	for _, name := range stacks {
+		siblings[name] = containerID(name, "sibling")
+		removed[name] = containerID(name, "app")
+	}
+
+	h.KillAndRestartDaemon(func() {
+		for _, name := range stacks {
+			if err := removeApp(name); err != nil {
+				t.Fatalf("remove app of %s: %v", name, err)
+			}
+		}
+
+		// The new daemon requests events from a few seconds before its start. Without this wait,
+		// it would see the removal and not need to compare the stack.
+		time.Sleep(20 * time.Second)
+	})
+
+	for _, name := range stacks {
+		waitDeployed(name, removed[name])
+
+		if id := containerID(name, "sibling"); id != siblings[name] {
+			t.Fatalf("sibling container of %s = %s, want unchanged %s", name, id, siblings[name])
+		}
 	}
 }

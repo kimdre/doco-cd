@@ -99,19 +99,15 @@ func (i *eventInbox) push(event contextualEvent) {
 	}
 }
 
-// pop removes and returns the oldest event. It returns false if the inbox is empty.
-func (i *eventInbox) pop() (contextualEvent, bool) {
+// drain takes one batch. New events wait for the next batch so they cannot starve due drift checks.
+func (i *eventInbox) drain() []contextualEvent {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	if len(i.queue) == 0 {
-		return contextualEvent{}, false
-	}
+	batch := i.queue
+	i.queue = nil
 
-	event := i.queue[0]
-	i.queue = i.queue[1:]
-
-	return event, true
+	return batch
 }
 
 type recentStreamEvent struct {
@@ -137,6 +133,15 @@ type eventStream struct {
 	recent []recentStreamEvent
 	// cursor is the time from which a reconnect requests past events.
 	cursor time.Time
+	// requestDriftCheck schedules a check of all stacks that the stream covers.
+	requestDriftCheck func()
+	// missedEvents is set after a disconnection. Docker replays only a few past events, and none
+	// after a daemon restart, so the stacks must be checked once the stream is connected again.
+	missedEvents bool
+	// Keep the first reconnect deadline even if the connection lasts less than the settle delay.
+	checkDue time.Time
+	// lastDriftCheck is the time of the last check that a reconnect requested.
+	lastDriftCheck time.Time
 }
 
 // attach sends all further events to inbox, starting with those inside the
@@ -236,6 +241,63 @@ func (s *eventStream) reconnectCursor() time.Time {
 	return s.cursor
 }
 
+// disconnected records that the stream can miss events from now on.
+func (s *eventStream) disconnected() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.missedEvents = true
+}
+
+// inheritMissedEvents continues the drift check state of a stream that s replaces.
+func (s *eventStream) inheritMissedEvents(previous *eventStream) {
+	ended := previous.ended()
+
+	previous.mu.Lock()
+	missedEvents, checkDue, lastDriftCheck := previous.missedEvents || ended, previous.checkDue, previous.lastDriftCheck
+	previous.mu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.missedEvents = s.missedEvents || missedEvents
+	if !checkDue.IsZero() && (s.checkDue.IsZero() || checkDue.Before(s.checkDue)) {
+		s.checkDue = checkDue
+	}
+
+	if lastDriftCheck.After(s.lastDriftCheck) {
+		s.lastDriftCheck = lastDriftCheck
+	}
+}
+
+// driftCheckTimer returns a timer for the drift check after a reconnect, or nil if no events were missed.
+func (s *eventStream) driftCheckTimer() *time.Timer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.missedEvents {
+		return nil
+	}
+
+	if s.checkDue.IsZero() {
+		s.checkDue = time.Now().Add(driftCheckDelay)
+	}
+
+	return time.NewTimer(max(time.Until(s.checkDue), time.Until(s.lastDriftCheck.Add(driftCheckReconnectInterval))))
+}
+
+// checkMissedEvents requests the drift check after a reconnect and wakes up the current job. Without a job,
+// the next one finds the request when it starts.
+func (s *eventStream) checkMissedEvents() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.missedEvents = false
+	s.checkDue = time.Time{}
+	s.lastDriftCheck = time.Now()
+	s.requestDriftCheck()
+}
+
 // signalStarted reports that the first connection attempt is complete. Later calls do nothing.
 func (s *eventStream) signalStarted() {
 	s.startOnce.Do(func() { close(s.started) })
@@ -262,7 +324,10 @@ func (s *eventStream) run(ctx context.Context) {
 	}()
 
 	for ctx.Err() == nil {
-		if !s.readConnection(ctx) {
+		reconnect := s.readConnection(ctx)
+		s.disconnected()
+
+		if !reconnect {
 			return
 		}
 
@@ -289,10 +354,21 @@ func (s *eventStream) readConnection(ctx context.Context) bool {
 
 	s.signalStarted()
 
+	// Opening an event subscription does not prove Docker is reachable. The job probes it before repair.
+	var checkDue <-chan time.Time
+
+	if timer := s.driftCheckTimer(); timer != nil {
+		defer timer.Stop()
+
+		checkDue = timer.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return false
+		case <-checkDue:
+			s.checkMissedEvents()
 		case err, ok := <-result.Err:
 			if !ok {
 				s.logger().Debug("docker events error channel closed")
@@ -340,6 +416,7 @@ func (r *eventStreamRegistry) attach(ctx context.Context, j *job, subscriptions 
 	}
 
 	jobKey := j.info.key()
+	driftChecks := j.driftChecks
 	previous := r.streams[jobKey]
 	current := make(map[eventStreamKey]*eventStream, len(subscriptions))
 	attached := make([]*eventStream, 0, len(subscriptions))
@@ -354,7 +431,20 @@ func (r *eventStreamRegistry) attach(ctx context.Context, j *job, subscriptions 
 				cancel:  cancel,
 				started: make(chan struct{}),
 				done:    make(chan struct{}),
+				requestDriftCheck: func() {
+					driftChecks.request(driftCheckTarget{
+						contextName: subscription.key.contextName, swarmMode: subscription.key.swarmMode,
+					}, time.Now())
+				},
 			}
+
+			// The key of a replaced stream can differ, for example because the Docker client was renewed.
+			for key, replaced := range r.streams[jobKey] {
+				if key.contextName == subscription.key.contextName && key.swarmMode == subscription.key.swarmMode {
+					stream.inheritMissedEvents(replaced)
+				}
+			}
+
 			stream.attach(inbox, j.info.Logger)
 			r.wg.Go(func() { stream.run(streamCtx) })
 		} else {

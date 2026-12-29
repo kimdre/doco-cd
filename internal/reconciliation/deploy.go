@@ -204,16 +204,10 @@ func (m *Manager) cleanupObsolete(ctx context.Context, req DeployRequest, gate *
 // handleDeploy deploys req. It is used by reconciliation, whose requests are
 // only gated by sync windows for stacks that would not be restored to a
 // revision known to be deployed, see stackRevision.restoresDeployed.
-func (m *Manager) handleDeploy(ctx context.Context, req DeployRequest) error {
+func (m *Manager) handleDeploy(ctx context.Context, req DeployRequest) ([]stackResult, error) {
 	contextCLIs := buildDeployContextCLIs(ctx, m.contexts, m.activeDeployConfigs(req))
 
-	return m.handleDeployWithContexts(ctx, req, contextCLIs, m.newSyncWindowGate(req, time.Now()))
-}
-
-func (m *Manager) handleDeployWithContexts(ctx context.Context, req DeployRequest, contextCLIs map[string]deployContextCLI, gate *syncWindowGate) error {
-	_, err := m.deployWithContexts(ctx, req, contextCLIs, gate)
-
-	return err
+	return m.deployWithContexts(ctx, req, contextCLIs, m.newSyncWindowGate(req, time.Now()))
 }
 
 func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, contextCLIs map[string]deployContextCLI, gate *syncWindowGate) ([]stackResult, error) {
@@ -631,6 +625,7 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 			Payload:          req.Payload,
 			DeployConfig:     dc,
 			RecoveryRevision: recoveryRevision,
+			DriftCheck:       req.driftCheck,
 			Metadata:         req.Metadata,
 			GitChanges:       gitChanges,
 			GitAncestry:      gitAncestry,

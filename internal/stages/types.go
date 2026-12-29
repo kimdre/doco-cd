@@ -316,6 +316,7 @@ type StageManager struct {
 	// config's own reference instead of reusing the revision of the request.
 	resolvedOwnReference bool
 	recoveryRevision     string
+	driftCheck           bool
 	commitStatusTarget   *commitstatus.Target
 	// inProgressPosted is set once the deployment's "In Progress" commit
 	// status was posted, which phase updates then refine.
@@ -379,10 +380,12 @@ type RunInput struct {
 	DeployConfig *deploy.Config `validate:"required,nostructlevel"`
 	// RecoveryRevision pins Git recovery to a commit without changing the configured reference.
 	RecoveryRevision string
-	Metadata         notification.Metadata
-	GitChanges       *GitChangeCache   `validate:"omitempty,nostructlevel"`
-	GitAncestry      *GitAncestryCache `validate:"omitempty,nostructlevel"`
-	ProjectSkips     *ProjectSkipCache `validate:"omitempty,nostructlevel"`
+	// DriftCheck deploys only if running services no longer match the deployed revision.
+	DriftCheck   bool
+	Metadata     notification.Metadata
+	GitChanges   *GitChangeCache   `validate:"omitempty,nostructlevel"`
+	GitAncestry  *GitAncestryCache `validate:"omitempty,nostructlevel"`
+	ProjectSkips *ProjectSkipCache `validate:"omitempty,nostructlevel"`
 }
 
 // NewStageManager validates dependencies and run, then creates and initializes a new
@@ -408,6 +411,7 @@ func NewStageManager(dependencies Dependencies, run RunInput) (*StageManager, er
 		Payload:          run.Payload,
 		Repository:       run.Repository,
 		recoveryRevision: run.RecoveryRevision,
+		driftCheck:       run.DriftCheck,
 		GitChanges:       run.GitChanges,
 		GitAncestry:      run.GitAncestry,
 		ProjectSkips:     run.ProjectSkips,
