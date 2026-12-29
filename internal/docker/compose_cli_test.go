@@ -14,12 +14,12 @@ func writeTestDockerContext(t *testing.T, configDir, name, host string) {
 	sum := sha256.Sum256([]byte(name))
 	dir := filepath.Join(configDir, "contexts", "meta", hex.EncodeToString(sum[:]))
 
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
 	meta := `{"Name":"` + name + `","Metadata":{},"Endpoints":{"docker":{"Host":"` + host + `","SkipTLSVerify":false}}}`
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -28,7 +28,7 @@ func TestCreateDockerCliWithContextIgnoresDockerHostForNamedContext(t *testing.T
 	configDir := t.TempDir()
 	writeTestDockerContext(t, configDir, "remote", "tcp://remote.example:2375")
 
-	t.Setenv("DOCKER_CONFIG", configDir)
+	useDockerConfigDir(t, configDir)
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "tcp://local-proxy.example:2375")
 

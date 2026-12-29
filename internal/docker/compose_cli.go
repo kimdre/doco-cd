@@ -64,19 +64,11 @@ func CreateDockerCliWithContext(quiet bool, dockerContext string) (command.Cli, 
 		contextName = "default"
 	}
 
-	cliOpts := []command.CLIOption{
+	dockerCli, err := command.NewDockerCli(
 		command.WithOutputStream(outputStream),
 		command.WithErrorStream(io.MultiWriter(errorStream, &initErrBuf)),
-	}
-
-	// DOCKER_HOST and friends only describe the default context. Applied to a
-	// named context they would override its endpoint, because docker/cli applies
-	// these options after the context's own client options.
-	if contextName == "default" {
-		cliOpts = append(cliOpts, command.WithAPIClientOptions(client.FromEnv))
-	}
-
-	dockerCli, err := command.NewDockerCli(cliOpts...)
+		envClientOptions(contextName),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create docker cli: %w", err)
 	}
@@ -107,4 +99,15 @@ func CreateDockerCliWithContext(quiet bool, dockerContext string) (command.Cli, 
 	// lookup. This is required for short-lived registry tokens (ECR etc.) that get
 	// refreshed on disk while the daemon runs. See reloadConfigCli.
 	return reloadConfigCli{dockerCli}, nil
+}
+
+// envClientOptions applies DOCKER_HOST and the related environment variables to
+// the default context only. docker/cli applies these options after a context's
+// own client options, so on a named context they would override its endpoint.
+func envClientOptions(contextName string) command.CLIOption {
+	if contextName != "default" {
+		return func(*command.DockerCli) error { return nil }
+	}
+
+	return command.WithAPIClientOptions(client.FromEnv)
 }
