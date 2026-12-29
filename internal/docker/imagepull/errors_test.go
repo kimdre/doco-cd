@@ -49,6 +49,7 @@ func TestIsTransientError(t *testing.T) {
 		{name: "network", err: errors.New("dial tcp: connection refused"), want: false},
 		{name: "missing image", err: errors.New("No such image: nginx:latest"), want: false},
 		{name: "canceled", err: context.Canceled, want: false},
+		{name: "EOF", err: errors.New("Error response from daemon: Get \"https://ghcr.io/v2/\": EOF"), want: true},
 	}
 
 	for _, tc := range testCases {
