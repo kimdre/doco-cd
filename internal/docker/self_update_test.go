@@ -180,7 +180,7 @@ func TestSelfHealthTimeout(t *testing.T) {
 func TestSelfDeployInputFromLabels(t *testing.T) {
 	t.Parallel()
 
-	if got := SelfDeployInputFromLabels(nil); got != nil {
+	if got := SelfDeployInputFromLabels(nil, nil); got != nil {
 		t.Errorf("empty labels returned %v, want nil", got)
 	}
 
@@ -191,7 +191,7 @@ func TestSelfDeployInputFromLabels(t *testing.T) {
 		DocoCDLabels.Deployment.TargetRef:   "refs/heads/main",
 		DocoCDLabels.Deployment.CommitSHA:   "abc123",
 		DocoCDLabels.Deployment.ComposeHash: "hash",
-	})
+	}, nil)
 
 	if got.RepoName != "gitserver/infra" {
 		t.Errorf("RepoName = %q, want the trimmed label", got.RepoName)
@@ -243,7 +243,7 @@ func TestSelfDeployInputCarriesCommitStatus(t *testing.T) {
 		t.Errorf("selfSourceInfo().CommitStatus = %v, want %v", got, status)
 	}
 
-	fromLabels := SelfDeployInputFromLabels(map[string]string{DocoCDLabels.Deployment.CommitSHA: "abc123"})
+	fromLabels := SelfDeployInputFromLabels(map[string]string{DocoCDLabels.Deployment.CommitSHA: "abc123"}, nil)
 	if got := selfSourceInfo(fromLabels).CommitStatus; got != nil {
 		t.Errorf("label-based redeploy handed over commit status %+v, want nil", *got)
 	}

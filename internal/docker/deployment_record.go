@@ -238,6 +238,38 @@ func (r DeploymentRecords) load(contextName, stack string) (DeploymentRecord, bo
 	return record, err == nil
 }
 
+// latestLabels returns labels with the deployment labels of the last successful deployment of the stack.
+// It returns labels unchanged if they are newer than the record or if there is no record. It fails if it cannot use an
+// existing record, because labels can then describe an older revision.
+func (r DeploymentRecords) latestLabels(contextName string, labels map[string]string) (map[string]string, error) {
+	stack := strings.TrimSpace(labels[DocoCDLabels.Deployment.Name])
+	if !r.enabled() || stack == "" {
+		return labels, nil
+	}
+
+	record, err := readDeploymentRecord(r.path(contextName, stack))
+	if errors.Is(err, os.ErrNotExist) {
+		return labels, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("read the last deployment of stack %s, deploy it again to replace the record: %w", stack, err)
+	}
+
+	if (DeploymentRecord{Labels: labels}).timestamp().After(record.timestamp()) {
+		return labels, nil
+	}
+
+	latest := maps.Clone(labels)
+	for _, key := range deploymentRecordLabels {
+		delete(latest, key)
+	}
+
+	maps.Copy(latest, record.Labels)
+
+	return latest, nil
+}
+
 func readDeploymentRecord(path string) (DeploymentRecord, error) {
 	data, err := os.ReadFile(path) // #nosec G304: the path is a hashed file name in the data mount.
 	if err != nil {
@@ -395,8 +427,8 @@ func (r DeploymentRecords) SelfUpdateRepository(update selfupdate.Record) string
 		return update.Source.RepoKey
 	}
 
-	// Recreating a stack and older versions do not set the key. The labels only have the repository of
-	// the deploy config, which is not the deployed one if the config sets repository_url.
+	// Older versions do not set the key, and neither does recreating a stack without repository_url. The labels only have
+	// the repository of the deploy config, which is not the deployed one if the config sets repository_url.
 	if record, ok := r.load(update.Context, update.Stack); ok && record.Repository != "" {
 		return record.Repository
 	}

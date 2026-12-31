@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/api/types/container"
 
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -65,12 +67,18 @@ func TestRotateProjectCertificates_PauseAdmission(t *testing.T) {
 				defer releaseStack()
 
 				// Any secret access or Docker mutation panics through the nil interfaces.
+				// A Compose rotation reads the containers of the project to find the last deployment.
+				var dockerCli command.Cli
+				if !swarmMode {
+					dockerCli = newDeployedStacksTestCli(t, nil, nil)
+				}
+
 				// Missing source metadata distinguishes admitted rotations from paused ones.
 				provider := struct{ secretprovider.SecretProvider }{}
 				done := make(chan error, 1)
 
 				go func() {
-					done <- RotateProjectCertificates(t.Context(), contextName, nil, labels, provider, swarmMode, opts)
+					done <- RotateProjectCertificates(t.Context(), contextName, dockerCli, labels, provider, swarmMode, opts)
 				}()
 
 				select {
@@ -107,6 +115,44 @@ func TestRotateProjectCertificates_PauseAdmission(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The container with the certificate can still have the labels of the previous source.
+func TestRotateProjectCertificates_PauseAdmissionUsesLastDeployment(t *testing.T) {
+	t.Parallel()
+
+	const newURL = "https://example.com/owner/new.git"
+
+	stackName := test.ConvertTestName(t.Name())
+	previous := deployedStackLabels(stackName, "web", recordTestOlder, "old")
+	latest := deployedStackLabels(stackName, "api", recordTestNewer, "new", DocoCDLabels.Source.URL, newURL)
+
+	for _, recorded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recorded=%t", recorded), func(t *testing.T) {
+			dataMountPath := t.TempDir()
+			containers := []container.Summary{{Labels: previous}}
+
+			if recorded {
+				if err := NewDeploymentRecords(dataMountPath).save(recordTestRepository, "", stackName, latest); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				containers = append(containers, container.Summary{Labels: latest})
+			}
+
+			// Any secret access panics through the nil interface.
+			provider := struct{ secretprovider.SecretProvider }{}
+			opts := CertificateRotationOptions{
+				Scheduled: ScheduledComposeOptions{ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath}},
+				Admission: func(_ string, labels map[string]string) bool { return labels[DocoCDLabels.Source.URL] != newURL },
+			}
+
+			err := RotateProjectCertificates(t.Context(), "", newDeployedStacksTestCli(t, containers, nil), previous, provider, false, opts)
+			if !errors.Is(err, ErrCertificateRotationPaused) {
+				t.Errorf("rotation error = %v, want %v", err, ErrCertificateRotationPaused)
+			}
+		})
 	}
 }
 
