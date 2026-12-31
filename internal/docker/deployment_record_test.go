@@ -255,6 +255,7 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 	saveTestRecord(t, records, "", "current", recordTestNewer, "new")
 	saveTestRecord(t, records, "", "failed-later", recordTestOlder, "old")
 	saveTestRecord(t, records, "", "recreated", recordTestOlder, "new")
+	saveTestRecord(t, records, "", "failed-secret-change", recordTestOlder, "new")
 	saveTestRecord(t, records, "", "swarm", recordTestNewer, "new")
 	saveTestRecord(t, records, "", "gone", recordTestNewer, "new")
 	saveTestRecord(t, records, "remote", "gone", recordTestNewer, "new")
@@ -264,6 +265,7 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 		{Labels: deployedStackLabels("current", "web", recordTestNewer, "new")},
 		{Labels: deployedStackLabels("failed-later", "web", recordTestNewer, "new")},
 		{Labels: deployedStackLabels("recreated", "web", recordTestNewer, "new")},
+		{Labels: deployedStackLabels("failed-secret-change", "web", recordTestNewer, "new", DocoCDLabels.Deployment.ComposeHash, "changed")},
 		{Labels: deployedStackLabels("no-record", "web", recordTestNewer, "new")},
 	}, []swarm.Service{
 		{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{Labels: deployedStackLabels("swarm", "", recordTestOlder, "old")}}},
@@ -282,8 +284,10 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 		"current":         {"new", true},
 		"failed-later":    {"new", false},
 		"recreated":       {"new", true},
-		"no-record":       {"new", false},
-		"swarm":           {"old", true},
+		// A deployment can change the compose hash without a new commit.
+		"failed-secret-change": {"new", false},
+		"no-record":            {"new", false},
+		"swarm":                {"old", true},
 	}
 
 	if len(stacks) != len(want) {
@@ -486,6 +490,16 @@ func TestDeploymentRecordsLatestLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for stack, content := range map[string]string{
+		"corrupt":    "{",
+		"incomplete": `{"version":1,"stack":"incomplete"}`,
+		"future":     `{"version":2,"stack":"future"}`,
+	} {
+		if err := os.WriteFile(records.path("", stack), []byte(content), filesystem.PermOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for _, tc := range []struct{ stack, timestamp, want string }{
 		{"app", "2024-12-31T10:00:00Z", "recorded"},
 		{"app", recordTestOlder, "recorded"},
@@ -505,7 +519,9 @@ func TestDeploymentRecordsLatestLabels(t *testing.T) {
 		}
 	}
 
-	if _, err := records.latestLabels("", deployedStackLabels("unreadable", "web", recordTestOlder, "container")); err == nil {
-		t.Error("latestLabels() must fail if it cannot read the record")
+	for _, stack := range []string{"unreadable", "corrupt", "incomplete", "future"} {
+		if _, err := records.latestLabels("", deployedStackLabels(stack, "web", recordTestOlder, "container")); err == nil {
+			t.Errorf("latestLabels() must fail for the %s record", stack)
+		}
 	}
 }

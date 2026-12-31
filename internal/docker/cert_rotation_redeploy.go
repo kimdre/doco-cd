@@ -77,10 +77,6 @@ func RotateProjectCertificates(
 
 	defer lock.UnlockStack(stackLockKey)
 
-	if opts.Admission != nil && !opts.Admission(contextName, labels) {
-		return ErrCertificateRotationPaused
-	}
-
 	labels, err = certRotationLabels(ctx, contextName, dockerCli, ref.Project, labels, opts)
 	if err != nil {
 		return err
@@ -89,6 +85,11 @@ func RotateProjectCertificates(
 	ref, err = composeScheduledServiceRefFromLabels(labels)
 	if err != nil {
 		return fmt.Errorf("parse labels of the last deployment for cert rotation: %w", err)
+	}
+
+	// The last deployment can come from another source than the container with the certificate.
+	if opts.Admission != nil && !opts.Admission(contextName, labels) {
+		return ErrCertificateRotationPaused
 	}
 
 	// Lock the same cached-source path source.Prepare/recreateManagedProject use: reloading

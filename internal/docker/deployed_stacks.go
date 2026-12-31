@@ -55,6 +55,7 @@ type DeployedStack struct {
 	// record is the deployment record that confirmed the revision.
 	record         *DeploymentRecord
 	configHash     string
+	composeHash    string
 	swarmAvailable bool
 	ambiguous      bool
 	timestamp      time.Time
@@ -220,6 +221,7 @@ func (c *deployedStackCollector) newStack(labels map[string]string, ref composeS
 		CommitSHA:         strings.TrimSpace(labels[DocoCDLabels.Deployment.CommitSHA]),
 		InlineFingerprint: strings.TrimSpace(labels[DocoCDLabels.Deployment.InlineFingerprint]),
 		configHash:        strings.TrimSpace(labels[DocoCDLabels.Deployment.ConfigHash]),
+		composeHash:       strings.TrimSpace(labels[DocoCDLabels.Deployment.ComposeHash]),
 		// A Swarm deployment updates the labels of all services.
 		Confirmed:      swarmMode,
 		swarmAvailable: c.swarmAvailable,
@@ -244,7 +246,7 @@ func (s *DeployedStack) RestoreDeployStatus() {
 func (s *DeployedStack) sameDeployment(other *DeployedStack) bool {
 	return s.CommitSHA == other.CommitSHA && s.SourceURL == other.SourceURL && s.SourceName == other.SourceName &&
 		s.ConfigTarget == other.ConfigTarget && s.ref.ConfigRevision == other.ref.ConfigRevision &&
-		s.InlineFingerprint == other.InlineFingerprint
+		s.InlineFingerprint == other.InlineFingerprint && s.composeHash == other.composeHash
 }
 
 func (c *deployedStackCollector) result() []DeployedStack {

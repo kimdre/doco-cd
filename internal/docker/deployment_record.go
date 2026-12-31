@@ -237,8 +237,8 @@ func (r DeploymentRecords) load(contextName, stack string) (DeploymentRecord, bo
 }
 
 // latestLabels returns labels with the deployment labels of the last successful deployment of the stack.
-// It returns labels unchanged if they are newer than the record or if there is no usable record. It fails if it cannot
-// read the file, because labels can then describe an older revision.
+// It returns labels unchanged if they are newer than the record or if there is no record. It fails if it cannot use an
+// existing record, because labels can then describe an older revision.
 func (r DeploymentRecords) latestLabels(contextName string, labels map[string]string) (map[string]string, error) {
 	stack := strings.TrimSpace(labels[DocoCDLabels.Deployment.Name])
 	if !r.enabled() || stack == "" {
@@ -246,12 +246,15 @@ func (r DeploymentRecords) latestLabels(contextName string, labels map[string]st
 	}
 
 	record, err := readDeploymentRecord(r.path(contextName, stack))
-	if pathErr := new(fs.PathError); errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read deployment record: %w", err)
+	if errors.Is(err, os.ErrNotExist) {
+		return labels, nil
 	}
 
-	// The record is empty if it is missing or has invalid content.
-	if record.Stack == "" || (DeploymentRecord{Labels: labels}).timestamp().After(record.timestamp()) {
+	if err != nil {
+		return nil, fmt.Errorf("read the last deployment of stack %s, deploy it again to replace the record: %w", stack, err)
+	}
+
+	if (DeploymentRecord{Labels: labels}).timestamp().After(record.timestamp()) {
 		return labels, nil
 	}
 
