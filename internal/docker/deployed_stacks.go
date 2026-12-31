@@ -136,6 +136,11 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 			continue
 		}
 
+		// A deployment that ran in the meantime has replaced the record.
+		if latest, ok := records.load(record.Context, record.Stack); ok && !latest.timestamp().Equal(record.timestamp()) {
+			continue
+		}
+
 		if err = records.remove(record.Context, record.Stack); err != nil {
 			slog.Default().Warn("failed to remove the deployment record of a removed stack",
 				slog.String("stack", record.Stack), logger.ErrAttr(err))

@@ -193,6 +193,56 @@ func TestConfirmDeployment(t *testing.T) {
 	}
 }
 
+// The compose hash also changes without a new commit, for example with an external secret.
+func TestConfirmDeploymentComparesComposeHash(t *testing.T) {
+	t.Parallel()
+
+	withHash := func(timestamp, commit, hash string) map[string]string {
+		return deployedStackLabels("app", "web", timestamp, commit, DocoCDLabels.Deployment.ComposeHash, hash)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		labels        map[string]string
+		wantTimestamp string
+		wantHash      string
+	}{
+		{
+			name:   "containers have the deployed hash",
+			labels: withHash(recordTestNewer, "a", "new"), wantTimestamp: recordTestNewer, wantHash: "new",
+		},
+		{
+			name:   "nothing has the deployed hash",
+			labels: withHash(recordTestNewer, "a", "other"), wantTimestamp: recordTestOlder, wantHash: "old",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			records := NewDeploymentRecords(t.TempDir())
+			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old")); err != nil {
+				t.Fatal(err)
+			}
+
+			err := records.ConfirmDeployment(recordTestRepository, "", "app", LatestServiceStatus{
+				deploymentCommitSHA: "a", deploymentComposeHash: "new", deploymentLabels: tc.labels,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			record, _ := records.load("", "app")
+			if got := record.Labels[DocoCDLabels.Deployment.ComposeHash]; got != tc.wantHash {
+				t.Errorf("compose hash = %q, want %q", got, tc.wantHash)
+			}
+
+			if got := record.Labels[DocoCDLabels.Deployment.Timestamp]; got != tc.wantTimestamp {
+				t.Errorf("timestamp = %q, want %q", got, tc.wantTimestamp)
+			}
+		})
+	}
+}
+
 func TestListDeployedStacksUsesRecords(t *testing.T) {
 	t.Parallel()
 

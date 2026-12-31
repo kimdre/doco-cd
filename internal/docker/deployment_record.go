@@ -268,22 +268,27 @@ func recordDeployment(req runtimeDeployRequest) {
 // of a stack that a version without records deployed, and keeps the record current after the containers were
 // recreated, for example with new certificates. The caller must hold the stack lock.
 func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack string, state LatestServiceStatus) error {
-	commit := state.deploymentCommitSHA
-	if !r.enabled() || commit == "" || len(state.deploymentLabels) == 0 {
+	if !r.enabled() || state.deploymentCommitSHA == "" || len(state.deploymentLabels) == 0 {
 		return nil
+	}
+
+	// The compose hash can change without a new commit, for example with an external secret.
+	deployed := func(labels map[string]string) bool {
+		return labels[DocoCDLabels.Deployment.CommitSHA] == state.deploymentCommitSHA &&
+			labels[DocoCDLabels.Deployment.ComposeHash] == state.deploymentComposeHash
 	}
 
 	labels := map[string]string(state.deploymentLabels)
 	current := DeploymentRecord{Labels: labels}
 
-	if record, ok := r.load(contextName, stack); ok && record.Labels[DocoCDLabels.Deployment.CommitSHA] == commit {
+	if record, ok := r.load(contextName, stack); ok && deployed(record.Labels) {
 		if !current.timestamp().After(record.timestamp()) {
 			return nil
 		}
 
 		labels = maps.Clone(record.Labels)
 		labels[DocoCDLabels.Deployment.Timestamp] = current.Labels[DocoCDLabels.Deployment.Timestamp]
-	} else if labels[DocoCDLabels.Deployment.CommitSHA] != commit {
+	} else if !deployed(labels) {
 		return nil
 	}
 
