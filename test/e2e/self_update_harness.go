@@ -783,6 +783,21 @@ func (h *Harness) inspectDataVolume(script string) string {
 	return output
 }
 
+// assertSelfUpdateRunKept checks that the new process still has the run that started the self-update. The replaced
+// process finished it, and nothing failed or was interrupted.
+func (h *Harness) assertSelfUpdateRunKept() {
+	h.t.Helper()
+
+	runs := h.inspectDataVolume("cat /data/run-history/*.json")
+	if !strings.Contains(runs, `"status":"skipped","repository"`) || !strings.Contains(runs, "self-update handover in progress") {
+		h.t.Errorf("the run that started the self-update is missing in the history: %s", runs)
+	}
+
+	if strings.Contains(runs, `"status":"failed"`) {
+		h.t.Errorf("the history has a failed run after a successful self-update: %s", runs)
+	}
+}
+
 // ModifyDataVolume runs a shell command with write access to the scenario data
 // volume from a throwaway container, e.g. to remove files behind doco-cd's
 // back, and fails the test unless the command succeeds.

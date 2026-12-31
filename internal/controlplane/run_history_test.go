@@ -1,0 +1,424 @@
+package controlplane
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/docker/cli/cli/command"
+	"github.com/moby/moby/api/types/container"
+
+	"github.com/kimdre/doco-cd/internal/config/app"
+	"github.com/kimdre/doco-cd/internal/config/poll"
+	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/filesystem"
+	"github.com/kimdre/doco-cd/internal/logger"
+	"github.com/kimdre/doco-cd/internal/notification"
+	"github.com/kimdre/doco-cd/internal/secretprovider"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
+)
+
+// startTestTracker returns the tracker of a new doco-cd process that uses storageDir. The returned function ends it.
+func startTestTracker(t *testing.T, storageDir string, limits map[RunTrigger]int) (*deploymentRunTracker, func()) {
+	t.Helper()
+
+	tracker := newDeploymentRunTracker(limits)
+	tracker.restoreHistory(storageDir, slog.New(slog.DiscardHandler))
+
+	stopped := false
+	stop := func() {
+		if stopped || tracker.history == nil {
+			return
+		}
+
+		stopped = true
+
+		if err := tracker.history.close(); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(stop)
+
+	return tracker, stop
+}
+
+func requireRun(t *testing.T, tracker *deploymentRunTracker, jobID string, status RunStatus) Run {
+	t.Helper()
+
+	run, ok := tracker.Get(jobID)
+	if !ok || run.Status != status {
+		t.Fatalf("run %s = %#v, found = %t, want status %s", jobID, run, ok, status)
+	}
+
+	return run
+}
+
+func runIDs(runs []Run) []string {
+	ids := make([]string, 0, len(runs))
+	for _, run := range runs {
+		ids = append(ids, run.JobID)
+	}
+
+	return ids
+}
+
+func TestRunHistorySurvivesRestart(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	before, stop := startTestTracker(t, dir, nil)
+
+	before.TrackAccepted("webhook", RunTriggerWebhook)
+	before.SetMetadata("webhook", "owner/repo", "prod", "main")
+	before.AddDeployment("webhook", "app", "remote")
+	before.update("webhook", func(run *Run) {
+		run.Deployments[0].ContainerDiagnostics = []docker.ContainerDiagnostic{{Service: "api", RestartCount: new(2)}}
+	})
+	before.MarkRunning("webhook")
+	before.MarkFailed("webhook", "container is unhealthy")
+
+	before.TrackAccepted("poll", RunTriggerPoll)
+	before.MarkSucceeded("poll", "done")
+	before.TrackAccepted("compaction", RunTriggerMirrorCompaction)
+	before.MarkSkipped("compaction", "nothing to do")
+
+	want := before.List(0, "", "")
+
+	stop()
+
+	after, _ := startTestTracker(t, dir, nil)
+	if got := after.List(0, "", ""); !reflect.DeepEqual(got, want) {
+		t.Fatalf("runs after restart = %#v, want %#v", got, want)
+	}
+
+	if got := runIDs(after.List(0, "webhook", "failed")); !reflect.DeepEqual(got, []string{"webhook"}) {
+		t.Fatalf("filtered runs = %v", got)
+	}
+}
+
+func TestRunHistoryMarksInterruptedRunsAsFailed(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	before, stop := startTestTracker(t, dir, nil)
+
+	before.TrackAccepted("accepted", RunTriggerWebhook)
+	before.TrackAccepted("running", RunTriggerPoll)
+	before.MarkRunning("running")
+	lastChange := requireRun(t, before, "running", RunStatusRunning).UpdatedAt
+
+	stop()
+
+	// The result must not change with further restarts.
+	for range 2 {
+		after, stopAgain := startTestTracker(t, dir, nil)
+
+		for _, jobID := range []string{"accepted", "running"} {
+			run := requireRun(t, after, jobID, RunStatusFailed)
+			if run.Message != interruptedRunMessage || run.StartedAt == nil || run.FinishedAt == nil {
+				t.Fatalf("interrupted run = %#v", run)
+			}
+		}
+
+		if run := requireRun(t, after, "running", RunStatusFailed); !run.FinishedAt.Equal(lastChange) {
+			t.Fatalf("finished at %s, want the last change %s", run.FinishedAt, lastChange)
+		}
+
+		stopAgain()
+	}
+}
+
+// During a self-update the new process starts while runs of the old one can still finish.
+func TestRunHistoryFollowsRunningPredecessor(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	predecessor, stopPredecessor := startTestTracker(t, dir, nil)
+
+	predecessor.TrackAccepted("finishes", RunTriggerPoll)
+	predecessor.MarkRunning("finishes")
+	predecessor.TrackAccepted("killed", RunTriggerPoll)
+	predecessor.MarkRunning("killed")
+
+	successor, _ := startTestTracker(t, dir, nil)
+	requireRun(t, successor, "finishes", RunStatusRunning)
+	requireRun(t, successor, "killed", RunStatusRunning)
+
+	successor.TrackAccepted("own", RunTriggerWebhook)
+	predecessor.TrackAccepted("late", RunTriggerWebhook)
+	predecessor.MarkSkipped("late", "self-update handover in progress")
+	predecessor.MarkSucceeded("finishes", "done")
+
+	if run := requireRun(t, successor, "finishes", RunStatusSucceeded); run.Message != "done" {
+		t.Fatalf("message = %q, want done", run.Message)
+	}
+
+	requireRun(t, successor, "late", RunStatusSkipped)
+	requireRun(t, successor, "killed", RunStatusRunning)
+
+	stopPredecessor()
+
+	requireRun(t, successor, "killed", RunStatusFailed)
+	requireRun(t, successor, "own", RunStatusAccepted)
+
+	if got := len(successor.List(0, "", "")); got != 4 {
+		t.Fatalf("listed %d runs, want 4", got)
+	}
+
+	if successor.historyShared {
+		t.Fatal("the history is still read again after the predecessor stopped")
+	}
+}
+
+func TestRunHistoryContinuesRecoveredScheduledRun(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	startedAt := time.Now().Add(-time.Minute)
+
+	before, stop := startTestTracker(t, dir, nil)
+	before.TrackAccepted("recovered", RunTriggerScheduledJob)
+	before.TrackScheduledRunStarted("recovered", "backup", "", "app", startedAt)
+	before.TrackScheduledRunStarted("failed", "backup", "", "app", startedAt)
+	before.MarkScheduledRunFinished("failed", errors.New("exit code 1"))
+	stop()
+
+	// Recovery can fail at first and succeed after another restart.
+	between, stop := startTestTracker(t, dir, nil)
+	requireRun(t, between, "recovered", RunStatusFailed)
+	stop()
+
+	after, _ := startTestTracker(t, dir, nil)
+	after.TrackScheduledRunStarted("recovered", "backup", "", "app", startedAt)
+
+	if run := requireRun(t, after, "recovered", RunStatusRunning); run.Message != "" || run.FinishedAt != nil {
+		t.Fatalf("continued run = %#v", run)
+	}
+
+	after.MarkScheduledRunFinished("recovered", nil)
+	requireRun(t, after, "recovered", RunStatusSucceeded)
+
+	after.TrackScheduledRunStarted("failed", "backup", "", "app", startedAt)
+
+	if run := requireRun(t, after, "failed", RunStatusFailed); run.Message != "exit code 1" {
+		t.Fatalf("a finished run changed: %#v", run)
+	}
+}
+
+func TestRunHistoryRemovesOldRuns(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	before, stop := startTestTracker(t, dir, nil)
+
+	for _, jobID := range []string{"expired", "first", "second", "third"} {
+		before.TrackAccepted(jobID, RunTriggerPoll)
+		before.MarkSucceeded(jobID, "done")
+	}
+
+	before.update("expired", func(run *Run) { run.CreatedAt = run.CreatedAt.Add(-deploymentRunTTL) })
+	stop()
+
+	after, _ := startTestTracker(t, dir, map[RunTrigger]int{RunTriggerPoll: 2})
+	if got := runIDs(after.List(0, "", "")); !reflect.DeepEqual(got, []string{"third", "second"}) {
+		t.Fatalf("runs = %v, want the two newest", got)
+	}
+
+	files, err := filepath.Glob(filepath.Join(dir, runHistoryDir, "*"+runHistoryRecordSuffix))
+	if err != nil || len(files) != 2 {
+		t.Fatalf("stored runs = %v, %v, want 2", files, err)
+	}
+}
+
+func TestRunHistoryIgnoresUnusableFiles(t *testing.T) {
+	t.Parallel()
+
+	storageDir := t.TempDir()
+	before, stop := startTestTracker(t, storageDir, nil)
+	before.TrackAccepted("valid", RunTriggerPoll)
+	before.MarkSucceeded("valid", "done")
+	stop()
+
+	dir := filepath.Join(storageDir, runHistoryDir)
+	valid := filepath.Join(dir, "valid"+runHistoryRecordSuffix)
+
+	data, err := os.ReadFile(valid) // #nosec G304: the path is in a temporary test directory.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info, err := os.Stat(valid); err != nil || info.Mode().Perm() != filesystem.PermOwner {
+		t.Fatalf("mode of a stored run = %v, %v, want only access for the owner", info.Mode(), err)
+	}
+
+	for name, content := range map[string][]byte{
+		"empty.json":     nil,
+		"partial.json":   data[:len(data)/2],
+		"other-id.json":  data,
+		"newer.json":     bytes.Replace(bytes.Replace(data, []byte(`"version":1`), []byte(`"version":2`), 1), []byte("valid"), []byte("newer"), 1),
+		".run-123":       data[:10],
+		"old-temporary":  nil,
+		"old-newer.json": []byte(`{"version":2}`),
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, content, filesystem.PermOwner); err != nil {
+			t.Fatal(err)
+		}
+
+		if strings.HasPrefix(name, "old-") {
+			old := time.Now().Add(-deploymentRunTTL - time.Hour)
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	after, _ := startTestTracker(t, storageDir, nil)
+	if got := runIDs(after.List(0, "", "")); !reflect.DeepEqual(got, []string{"valid"}) {
+		t.Fatalf("runs = %v, want only the valid one", got)
+	}
+
+	for name, want := range map[string]bool{"newer.json": true, "old-temporary": false, "old-newer.json": false} {
+		if _, err := os.Stat(filepath.Join(dir, name)); (err == nil) != want {
+			t.Errorf("%s exists = %t, want %t", name, err == nil, want)
+		}
+	}
+}
+
+// A problem with the data mount must not affect the runs in memory.
+func TestRunHistoryWriteFailure(t *testing.T) {
+	t.Parallel()
+
+	var logs bytes.Buffer
+
+	storageDir := t.TempDir()
+	tracker := newDeploymentRunTracker(nil)
+	tracker.restoreHistory(storageDir, slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { _ = tracker.history.close() })
+
+	if err := os.RemoveAll(filepath.Join(storageDir, runHistoryDir)); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker.TrackAccepted("run", RunTriggerPoll)
+	tracker.MarkRunning("run")
+	tracker.MarkSucceeded("run", "done")
+	requireRun(t, tracker, "run", RunStatusSucceeded)
+
+	if got := strings.Count(logs.String(), "level=WARN"); got != 1 {
+		t.Fatalf("logged %d warnings, want 1:\n%s", got, logs.String())
+	}
+
+	// A file instead of a directory cannot be opened as the history.
+	blocked := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocked, nil, filesystem.PermOwner); err != nil {
+		t.Fatal(err)
+	}
+
+	memoryOnly := newDeploymentRunTracker(nil)
+	memoryOnly.restoreHistory(blocked, slog.New(slog.DiscardHandler))
+	memoryOnly.TrackAccepted("run", RunTriggerPoll)
+	requireRun(t, memoryOnly, "run", RunStatusAccepted)
+}
+
+func TestRunHistoryRejectsUnsafeJobIDs(t *testing.T) {
+	t.Parallel()
+
+	storageDir := t.TempDir()
+	tracker, _ := startTestTracker(t, storageDir, nil)
+	tracker.TrackScheduledRunStarted("../outside", "backup", "", "app", time.Now())
+	requireRun(t, tracker, "../outside", RunStatusRunning)
+
+	if _, err := os.Stat(filepath.Join(storageDir, "outside.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("run was stored outside its directory: %v", err)
+	}
+}
+
+// The new process reports the result of a self-update. The run that started it must not stay in the history as failed.
+func TestSelfUpdatePollRunIsNotFailed(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		errs       map[string]error
+		wantStatus RunStatus
+	}{
+		{"handover", map[string]error{"a": fmt.Errorf("deploy: %w", selfupdate.ErrHandover)}, RunStatusSkipped},
+		{"handover and success", map[string]error{"a": selfupdate.ErrHandover, "b": nil}, RunStatusSkipped},
+		{"handover and failure", map[string]error{"a": selfupdate.ErrHandover, "b": errors.New("failed")}, RunStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tracker := newDeploymentRunTracker(nil)
+			log := logger.New(logger.LevelCritical)
+			runs := newTestControlPlaneRuns(t, testControlPlaneRunsOptions{
+				appConfig: &app.Config{},
+				log:       log,
+				tracker:   tracker,
+				pollRunner: func(_ context.Context, cfg poll.Config, _ *app.Config, _ container.MountPoint, _ command.Cli,
+					_ *docker.ContextRegistry, _ *slog.Logger, _ notification.Metadata, _ secretprovider.SecretProvider, _ string,
+				) error {
+					return tc.errs[cfg.CustomTarget]
+				},
+			})
+
+			var configs []poll.Config
+			for target := range tc.errs {
+				configs = append(configs, poll.Config{SourceUrl: validPollSourceURL, CustomTarget: target})
+			}
+
+			jobID, err := runs.TriggerPoll(t.Context(), configs, true, log.Logger)
+			if err == nil {
+				t.Fatal("TriggerPoll() hides the handover from the caller")
+			}
+
+			requireRun(t, tracker, jobID, tc.wantStatus)
+
+			if len(configs) > 1 {
+				return
+			}
+
+			jobID, err = runs.RunConfiguredPoll(t.Context(), configs[0], log.Logger, "")
+			if !errors.Is(err, selfupdate.ErrHandover) {
+				t.Fatalf("RunConfiguredPoll() error = %v", err)
+			}
+
+			requireRun(t, tracker, jobID, tc.wantStatus)
+		})
+	}
+}
+
+func TestNewRunsRestoresHistory(t *testing.T) {
+	t.Parallel()
+
+	dependencies := Dependencies{
+		ScheduledJobs: testScheduledJobOperations{},
+		Poll: PollDependencies{
+			AppConfig: &app.Config{},
+			Runner: func(context.Context, poll.Config, *app.Config, container.MountPoint, command.Cli, *docker.ContextRegistry,
+				*slog.Logger, notification.Metadata, secretprovider.SecretProvider, string,
+			) error {
+				return nil
+			},
+		},
+		StorageDir: t.TempDir(),
+	}
+
+	before := NewRuns(t.Context(), slog.New(slog.DiscardHandler), dependencies)
+	jobID := before.Accept("", RunTriggerWebhook, RunMetadata{Repository: "owner/repo"})
+	before.MarkSkipped(jobID, "paused")
+
+	after := NewRuns(t.Context(), slog.New(slog.DiscardHandler), dependencies)
+	if run, ok := after.Get(jobID); !ok || run.Repository != "owner/repo" || run.Status != RunStatusSkipped {
+		t.Fatalf("run = %#v, found = %t", run, ok)
+	}
+}

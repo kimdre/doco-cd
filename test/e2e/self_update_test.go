@@ -144,6 +144,7 @@ func TestSelfUpdateScaleOut(t *testing.T) {
 	}
 
 	h.WaitForLogAfter("self-update finalised", mark, 2*time.Minute)
+	h.assertSelfUpdateRunKept()
 
 	h.WaitFor(time.Minute, "the predecessor is gone", func() bool {
 		return len(h.SelfContainers(true)) == 1
@@ -250,6 +251,7 @@ func TestSelfUpdateApplier(t *testing.T) {
 	}
 
 	h.WaitForLogAfter("self-update finalised", mark, 2*time.Minute)
+	h.assertSelfUpdateRunKept()
 
 	h.WaitFor(2*time.Minute, "the applier is cleaned up", func() bool {
 		return len(h.SelfAppliers(true)) == 0

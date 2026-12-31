@@ -72,7 +72,7 @@ type Dependencies struct {
 	SecretProvider    secretprovider.SecretProvider
 	Poll              PollDependencies
 	// StorageDir is the data directory holding the source stores whose Git
-	// mirrors TriggerMirrorCompaction compacts.
+	// mirrors TriggerMirrorCompaction compacts. It also holds the run history.
 	StorageDir string
 }
 
@@ -82,7 +82,7 @@ func NewRuns(applicationCtx context.Context, log *slog.Logger, dependencies Depe
 		panic(fmt.Errorf("validate control-plane dependencies: %w", err))
 	}
 
-	return newRuns(
+	runs := newRuns(
 		applicationCtx,
 		newBackgroundWork(),
 		newDeploymentRunTracker(dependencies.MaxRunsPerTrigger),
@@ -98,6 +98,10 @@ func NewRuns(applicationCtx context.Context, log *slog.Logger, dependencies Depe
 		),
 		newControlPlaneStorage(dependencies.StorageDir),
 	)
+
+	runs.tracker.restoreHistory(dependencies.StorageDir, log)
+
+	return runs
 }
 
 func newRuns(
