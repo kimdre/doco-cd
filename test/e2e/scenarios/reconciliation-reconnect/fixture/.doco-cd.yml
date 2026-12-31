@@ -1,0 +1,8 @@
+name: e2e-reconciliation-reconnect
+working_dir: app
+context: remote
+swarm:
+  enabled: false
+reconciliation:
+  enabled: true
+  events: [destroy]

@@ -388,6 +388,10 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 		)
 	}
 
+	if s.driftCheck {
+		return s.checkServiceDrift(ctx, stageLog, deployedState, staleArtifacts, &decision)
+	}
+
 	autoDiscoveryDriftServices, deployedAutoDiscoveryLabel := autoDiscoveryConfigLabelDriftServices(
 		deployedState.DeployedStatus,
 		s.DeployConfig.AutoDiscovery,

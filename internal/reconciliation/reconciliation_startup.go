@@ -77,6 +77,12 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 		return
 	}
 
+	j.restartUnhealthyContainers(ctx, jobLog, contextName, cli, unhealthyDCs, containers, "startup_unhealthy")
+}
+
+func (j *job) restartUnhealthyContainers(ctx context.Context, jobLog *slog.Logger, contextName string, cli command.Cli,
+	unhealthyDCs []*deployConfig.Config, containers []container.Summary, eventName string,
+) {
 	for _, c := range containers {
 		stackName := strings.TrimSpace(c.Labels[docker.DocoCDLabels.Deployment.Name])
 		if stackName == "" {
@@ -97,7 +103,7 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 
 		// A scheduled job stopped this service on purpose. Do not start it during the stop window.
 		if j.manager.schedulerHolds.isHeld(contextName, c.Labels) {
-			jobLog.Debug("skipping startup unhealthy restart for service intentionally held stopped by job scheduler",
+			jobLog.Debug("skipping unhealthy restart for service intentionally held stopped by job scheduler",
 				slog.String("stack", stackName),
 				slog.String("container_name", containerName),
 			)
@@ -107,7 +113,7 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 
 		state, err := j.manager.runtimeQueries.InspectContainerState(ctx, cli.Client(), c.ID)
 		if err != nil {
-			jobLog.Debug("failed to inspect container during startup unhealthy scan",
+			jobLog.Debug("failed to inspect container during unhealthy scan",
 				slog.String("container_id", shortID(c.ID)),
 				logger.ErrAttr(err),
 			)
@@ -129,7 +135,7 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 			With(
 				// Keep one trace ID for both logs and notifications for this reconciliation action.
 				slog.Group("reconciliation",
-					slog.String("event", "startup_unhealthy"),
+					slog.String("event", eventName),
 					slog.Group("container",
 						slog.String("id", shortID(c.ID)),
 						slog.String("name", containerName),
@@ -153,7 +159,7 @@ func (j *job) restartUnhealthyContainersOnStartup(ctx context.Context, jobLog *s
 			},
 		}, traceID)
 
-		j.restartContainer(ctx, eventLog, restartEvent, restartDC, cli, swarmMode)
+		j.restartContainer(ctx, eventLog, restartEvent, restartDC, cli, false)
 	}
 }
 

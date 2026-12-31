@@ -837,11 +837,41 @@ A stack is not reconciled until its next deployment if:
 
 doco-cd logs a warning when it finds a stack or context that it cannot recover.
 
-!!! note
-    If only some containers or services of a stack failed while doco-cd was not running, doco-cd does not detect this at startup.
-    The next event of the stack or the next deployment repairs it.
+If only some services of a stack failed while doco-cd was not running, a [drift check](#drift-checks) finds them.
+In Docker Swarm mode, it repairs them. In Docker Standalone, it restarts unhealthy containers, but the next deployment restores missing services.
 
 The restart counters for `restart_limit` are kept in memory and start again at zero.
+
+#### Drift checks
+
+doco-cd can miss Docker events, for example while the Docker daemon restarts. It then compares the running services with
+the deployed revision. If a service is missing or different, doco-cd restores the deployed revision.
+It does not deploy a newer revision, and it does not change a stack that matches.
+
+A drift check runs:
+
+- after doco-cd starts. See the limitations for Docker Standalone below.
+- after doco-cd reconnects to the Docker daemon. If the connection is lost often, the check runs at most once every three minutes per connection.
+- after an event arrived while the stack was busy with a deployment or another reconciliation.
+
+A drift check repairs only problems that the configured [events](#supported-events) cover:
+
+- With an event that has the _Redeploy_ action, it restores missing or changed services.
+- With the `unhealthy` event in Docker Standalone, it restarts unhealthy containers. The `restart_limit` applies.
+
+Sync windows, `pause`, and services that a scheduled job holds stopped are respected in the same way as for events.
+
+!!! note "Limitations"
+    - In Docker Standalone, a drift check normally ignores missing services with no restart policy or with `no` or `on-failure`.
+      They can be one-time tasks that have finished. With [autostart disabled](#preserve-a-services-running-state), missing containers are recreated but not started.
+    - In Docker Standalone, a drift check restores missing or changed services only after doco-cd deployed the stack or found it unchanged
+      since it started. Unchanged containers keep the labels of an older deployment, so doco-cd cannot know the last deployed revision
+      after a restart. Until then, it logs a warning.
+    - In Docker Swarm mode, a drift check detects missing services, changes to the service mode, and changes to replica counts
+      unless [another tool controls them](#let-an-external-tool-control-swarm-replicas). It does not detect image changes.
+    - A drift check does not repeat a missed `stop`, `kill`, or `oom` event.
+    - If the last deployment of a stack failed, the [retry policy](#retry-settings) decides when it is deployed again.
+    - If you stop or remove a stack while doco-cd deploys it, the drift check after the deployment can restore the stack.
 
 ### Webhook Filter
 

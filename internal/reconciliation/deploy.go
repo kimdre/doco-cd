@@ -67,6 +67,7 @@ func (m *Manager) Deploy(ctx context.Context, req DeployRequest) error {
 		deferred := deferUnstartedStacks(gate.deferred(), results)
 
 		req.recoveryRevisions = appliedStackRevisions(results)
+		req.unchangedRevisions = unchangedStackRevisions(results)
 
 		if m.newerPauseObservation(req) {
 			// Keep the newer control intent, but remember operations admitted
@@ -204,16 +205,10 @@ func (m *Manager) cleanupObsolete(ctx context.Context, req DeployRequest, gate *
 // handleDeploy deploys req. It is used by reconciliation, whose requests are
 // only gated by sync windows for stacks that would not be restored to a
 // revision known to be deployed, see stackRevision.restoresDeployed.
-func (m *Manager) handleDeploy(ctx context.Context, req DeployRequest) error {
+func (m *Manager) handleDeploy(ctx context.Context, req DeployRequest) ([]stackResult, error) {
 	contextCLIs := buildDeployContextCLIs(ctx, m.contexts, m.activeDeployConfigs(req))
 
-	return m.handleDeployWithContexts(ctx, req, contextCLIs, m.newSyncWindowGate(req, time.Now()))
-}
-
-func (m *Manager) handleDeployWithContexts(ctx context.Context, req DeployRequest, contextCLIs map[string]deployContextCLI, gate *syncWindowGate) error {
-	_, err := m.deployWithContexts(ctx, req, contextCLIs, gate)
-
-	return err
+	return m.deployWithContexts(ctx, req, contextCLIs, m.newSyncWindowGate(req, time.Now()))
 }
 
 func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, contextCLIs map[string]deployContextCLI, gate *syncWindowGate) ([]stackResult, error) {
@@ -377,6 +372,8 @@ type stackResult struct {
 	err               error
 	dependencyBlocked bool
 	appliedRevision   string
+	// unchangedRevision is the deployed revision of a stack that needs no change.
+	unchangedRevision string
 }
 
 func appliedStackRevisions(results []stackResult) map[string]string {
@@ -385,6 +382,18 @@ func appliedStackRevisions(results []stackResult) map[string]string {
 	for _, result := range results {
 		if result.appliedRevision != "" || result.confirmedAbsent() {
 			revisions[lock.StackKey(result.context, result.name)] = result.appliedRevision
+		}
+	}
+
+	return revisions
+}
+
+func unchangedStackRevisions(results []stackResult) map[string]string {
+	revisions := make(map[string]string)
+
+	for _, result := range results {
+		if result.unchangedRevision != "" {
+			revisions[lock.StackKey(result.context, result.name)] = result.unchangedRevision
 		}
 	}
 
@@ -628,13 +637,15 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 				SwarmMode:      swarmMode,
 				SwarmAvailable: swarmAvailable,
 			},
-			Payload:          req.Payload,
-			DeployConfig:     dc,
-			RecoveryRevision: recoveryRevision,
-			Metadata:         req.Metadata,
-			GitChanges:       gitChanges,
-			GitAncestry:      gitAncestry,
-			ProjectSkips:     m.projectSkips,
+			Payload:             req.Payload,
+			DeployConfig:        dc,
+			RecoveryRevision:    recoveryRevision,
+			DriftCheck:          req.driftCheck,
+			UnconfirmedRevision: req.unconfirmedRevision,
+			Metadata:            req.Metadata,
+			GitChanges:          gitChanges,
+			GitAncestry:         gitAncestry,
+			ProjectSkips:        m.projectSkips,
 		},
 	)
 	if err != nil {
@@ -734,12 +745,14 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 		return repository.Revision, nil
 	}
 
-	revision := strings.TrimSpace(repository.Revision)
-	if skip, ok := errors.AsType[*stages.SkipError](err); ok && skip.Reason == stages.SkipReasonNoChanges &&
-		revision != "" && strings.TrimSpace(stageMgr.DeployState.DeployedCommit) == revision {
-		m.recordStackCompletion(req, dc)
+	if skip, ok := errors.AsType[*stages.SkipError](err); ok && skip.Reason == stages.SkipReasonNoChanges {
+		result.unchangedRevision = strings.TrimSpace(stageMgr.DeployState.DeployedCommit)
 
-		return revision, err
+		if revision := strings.TrimSpace(repository.Revision); revision != "" && result.unchangedRevision == revision {
+			m.recordStackCompletion(req, dc)
+
+			return revision, err
+		}
 	}
 
 	return "", err

@@ -177,6 +177,14 @@ type DeployRequest struct {
 	// recoveryRevisions pins stacks to their deployed revisions. An empty
 	// entry records a stack confirmed absent by a destroy operation.
 	recoveryRevisions map[string]string
+	// unchangedRevisions holds the deployed revisions of the stacks that need no change. Unlike in
+	// recoveryRevisions, such a revision can differ from the revision of the request.
+	unchangedRevisions map[string]string
+	// driftCheck deploys only the stacks whose services differ from the deployed revision.
+	driftCheck bool
+	// unconfirmedRevision marks a drift check of a stack whose recovered revision can be outdated,
+	// see deployedStack.recovered.
+	unconfirmedRevision bool
 }
 
 // key returns the job registry key for the request's repository and config target.
@@ -190,6 +198,7 @@ func (r DeployRequest) key() string {
 
 type job struct {
 	manager                  *Manager
+	driftChecks              *driftCheckRegistry
 	info                     DeployRequest
 	deployConfigGroupByEvent map[string][]*deployConfig.Config // key is the docker event action name (for example "die" or "unhealthy").
 	restartStateMu           sync.Mutex                        // guards unhealthyRestartHistory and restartSuppressUntil against concurrent access from parallel per-context startup recovery goroutines.
@@ -235,6 +244,7 @@ func (j *job) requestFor(dc *deployConfig.Config) DeployRequest {
 func newJob(manager *Manager, info DeployRequest, deployConfigGroupByEvent map[string][]*deployConfig.Config) *job {
 	return &job{
 		manager:                  manager,
+		driftChecks:              &driftCheckRegistry{},
 		info:                     info,
 		cleanupConfigs:           info.DeployConfigs,
 		deployConfigGroupByEvent: deployConfigGroupByEvent,
@@ -247,7 +257,12 @@ func newJob(manager *Manager, info DeployRequest, deployConfigGroupByEvent map[s
 
 func newReconciliationJob(manager *Manager, req DeployRequest, deferred map[*deployConfig.Config]struct{}, previous *job) *job {
 	info, carried, pinned := reconciliationJobInfo(req, deferred, previous)
+
 	j := newJob(manager, req, manager.recoveryGroupByEvent(info, info.DeployConfigs))
+	if previous != nil && previous.driftChecks != nil && len(j.deployConfigGroupByEvent) > 0 {
+		j.driftChecks = previous.driftChecks
+	}
+
 	j.info = info
 	j.carried = carried
 	j.pinned = pinned
@@ -836,12 +851,18 @@ func predatesJob(req, job DeployRequest) bool {
 type deployedStack struct {
 	config  *deployConfig.Config
 	request *DeployRequest
+	// recovered is set while the revision is only known from Docker labels. Compose keeps the old labels on
+	// services that a deployment did not change, so the last deployment can be newer than the labels of the
+	// remaining containers. A drift check must not restore such a revision. Later jobs inherit the entry until
+	// a deployment or an unchanged stack confirms it.
+	recovered bool
 }
 
 func deployedStacks(req DeployRequest, deferred map[*deployConfig.Config]struct{}, previous *job) map[string]deployedStack {
 	deployed := make(map[string]deployedStack)
 	snapshot := req
 	snapshot.DeployConfigs = nil
+	snapshot.unchangedRevisions = nil
 
 	for _, dc := range req.DeployConfigs {
 		key := lock.StackKey(dc.Context, dc.Name)
@@ -857,6 +878,10 @@ func deployedStacks(req DeployRequest, deferred map[*deployConfig.Config]struct{
 
 		if previous != nil {
 			if old, ok := previous.deployed[key]; ok {
+				if unchanged := req.unchangedRevisions[key]; unchanged != "" && unchanged == old.request.recoveryRevisions[key] {
+					old.recovered = false
+				}
+
 				deployed[key] = old
 			}
 		}
@@ -876,6 +901,7 @@ func deployedStacks(req DeployRequest, deferred map[*deployConfig.Config]struct{
 func reconciliationJobInfo(req DeployRequest, deferred map[*deployConfig.Config]struct{}, previous *job) (DeployRequest, map[*deployConfig.Config]*DeployRequest, []*deployConfig.Config) {
 	info := req
 	info.recoveryRevisions = nil
+	info.unchangedRevisions = nil
 
 	if len(deferred) == 0 {
 		return info, nil, nil

@@ -23,6 +23,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
+	"github.com/kimdre/doco-cd/internal/notification"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/syncwindow"
 )
@@ -155,11 +156,8 @@ func (j *job) run(ctx context.Context) {
 				continue
 			}
 
-			unhealthyConfigs := filterConfigsByMode(
-				j.manager.recoveryGroupByEvent(j.info, configs)["unhealthy"],
-				entry.swarmMode,
-				swarmMode,
-			)
+			// The drift check scans recovered and deferred stacks after the listener starts.
+			unhealthyConfigs := slices.DeleteFunc(j.manager.recoveryGroupByEvent(j.info, configs)["unhealthy"], j.needsStartupDriftCheck)
 
 			startupRecoveryWG.Add(2)
 
@@ -215,24 +213,55 @@ func (j *job) run(ctx context.Context) {
 		}
 	}()
 
+	j.requestStartupDriftChecks()
+
 	for {
-		select {
-		case <-ctx.Done():
+		if !j.waitForWork(ctx, inbox) {
 			return
-		case <-j.closeChan:
-			return
-		case <-inbox.notify:
 		}
 
-		for ctx.Err() == nil && !j.isClosed() {
-			ce, ok := inbox.pop()
-			if !ok {
-				break
+		for _, ce := range inbox.drain() {
+			if ctx.Err() != nil || j.isClosed() {
+				return
 			}
 
 			j.handleEvent(ctx, jobLog, ce.event, ce.contextName, ce.swarmMode)
 		}
+
+		if ctx.Err() == nil && !j.isClosed() {
+			j.runDueDriftChecks(ctx, jobLog)
+		}
 	}
+}
+
+// waitForWork waits for an event or the next drift check. It returns false when the job must stop.
+func (j *job) waitForWork(ctx context.Context, inbox *eventInbox) bool {
+	var checkDue <-chan time.Time
+
+	next, changed := j.driftChecks.next()
+	if !next.IsZero() {
+		timer := time.NewTimer(time.Until(next))
+		defer timer.Stop()
+
+		checkDue = timer.C
+	}
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-j.closeChan:
+		return false
+	case <-inbox.notify:
+	case <-changed:
+	case <-checkDue:
+	}
+
+	return true
+}
+
+// reconciliationLock returns the lock that allows one reconciliation per stack at a time.
+func (j *job) reconciliationLock(contextName, stackName string) *lock.RepoLock {
+	return lock.GetRepoLock(j.info.Metadata.Repository + "/" + contextName + "/" + stackName)
 }
 
 // eventSubscriptions returns one Swarm stream and one Compose stream per source label in each context.
@@ -355,15 +384,6 @@ func (j *job) handleEvent(ctx context.Context, jobLog *slog.Logger, event events
 		return
 	}
 
-	if j.manager.deployments.isInProgress(j.info.Metadata.Repository, contextName, stackName) {
-		jobLog.Debug("suppressing reconciliation event while stack deployment is in progress",
-			slog.String("event", action),
-			slog.String("stack", stackName),
-		)
-
-		return
-	}
-
 	// Scheduler stop holds are only registered for Compose-mode jobs, keyed by
 	// project/service. A Swarm service on the same context can carry matching
 	// labels, so restricting the check to Compose events avoids suppressing an
@@ -409,11 +429,24 @@ func (j *job) handleEvent(ctx context.Context, jobLog *slog.Logger, event events
 		return
 	}
 
-	stackID := j.info.Metadata.Repository + "/" + contextName + "/" + stackName
-	stackLock := lock.GetRepoLock(stackID)
+	// The deployment can finish before it sees the change behind this event, so the stack is checked again afterwards.
+	// This runs after the checks for intentional events, which need no further check.
+	if j.manager.deployments.isInProgress(j.info.Metadata.Repository, contextName, stackName) {
+		jobLog.Debug("suppressing reconciliation event while stack deployment is in progress",
+			slog.String("event", action),
+			slog.String("stack", stackName),
+		)
+		j.requestDriftCheck(contextName, swarmMode, stackName)
+
+		return
+	}
+
+	stackLock := j.reconciliationLock(contextName, stackName)
 
 	if !stackLock.TryLock(id.New()) {
 		jobLog.Debug("skipping reconciliation, already in progress for this stack", slog.String("stack", stackName))
+		j.requestDriftCheck(contextName, swarmMode, stackName)
+
 		return
 	}
 	defer stackLock.Unlock()
@@ -498,31 +531,20 @@ func (j *job) deploy(ctx context.Context, jobLog *slog.Logger, dcs []*deployConf
 		j.cleanupObsoleteStacks(ctx, jobLog, contextName, swarmMode)
 	}
 
-	// Enrich metadata with reconciliation event information for deploy notifications
-	actorKind := "container"
-	if swarmMode {
-		actorKind = "service"
-	}
-
 	// Stacks carried over from a previous job are restored from the request
 	// of the revision that is actually deployed, see reconciliationJobInfo.
 	for _, group := range j.groupByRequest(dcs) {
-		metadata := group.request.Metadata
-		metadata.ReconciliationEvent = action
-		metadata.TraceID = strings.TrimSpace(traceID)
-		metadata.AffectedActorKind = actorKind
-		metadata.AffectedActorID = shortID(event.Actor.ID)
-		metadata.AffectedActorName = strings.TrimSpace(event.Actor.Attributes["name"])
-
 		// handleDeploy accepts the base CLI; it handles per-context routing internally.
 		req := group.request
-		req.Metadata = metadata
+		req.Metadata = reconciliationMetadata(req.Metadata, action, traceID, swarmMode, event.Actor)
 		// Bypass no-change skips to restore missing containers without
 		// forcing recreation of healthy services.
 		req.DeployConfigs = cloneDeployConfigsWithForcedRecreate(group.configs)
 		req.Origin = syncwindow.OriginReconciliation
 
-		err := j.manager.handleDeploy(ctx, req)
+		results, err := j.manager.handleDeploy(ctx, req)
+		j.requestLockedDriftChecks(results, swarmMode)
+
 		if errors.Is(err, stages.ErrSkipDeployment) {
 			// Skips such as sync window deferrals, retry suppression, and pause are logged where they occur.
 			continue
@@ -532,6 +554,21 @@ func (j *job) deploy(ctx context.Context, jobLog *slog.Logger, dcs []*deployConf
 			jobLog.Error("failed to deploy", logger.ErrAttr(err))
 		}
 	}
+}
+
+// reconciliationMetadata adds the reconciliation event to the metadata of deploy notifications.
+func reconciliationMetadata(metadata notification.Metadata, action, traceID string, swarmMode bool, actor events.Actor) notification.Metadata {
+	metadata.ReconciliationEvent = action
+	metadata.TraceID = strings.TrimSpace(traceID)
+	metadata.AffectedActorKind = "container"
+	metadata.AffectedActorID = shortID(actor.ID)
+	metadata.AffectedActorName = strings.TrimSpace(actor.Attributes["name"])
+
+	if swarmMode {
+		metadata.AffectedActorKind = "service"
+	}
+
+	return metadata
 }
 
 // cleanupObsoleteStacks removes auto-discovered stacks that are no longer part of the job's source.
