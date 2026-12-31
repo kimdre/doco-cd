@@ -129,6 +129,17 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		waitDeployed(name, "")
 	}
 
+	if h.remoteDocker == nil {
+		// An older doco-cd version leaves no deployment record. A run that finds the stack unchanged must add it.
+		record := fmt.Sprintf(`grep -l '"stack":"%s"' /data/deployment-records/*.json`, stack)
+		h.ModifyDataVolume("rm $(" + record + ")")
+		deploy()
+
+		if !strings.Contains(h.inspectDataVolume(record), ".json") {
+			t.Fatalf("no deployment record of %s after an unchanged deployment", stack)
+		}
+	}
+
 	h.ReplaceInWorktree(".doco-cd.yml", "pause: false", "pause: true")
 	h.ReplaceInWorktree("paused/compose.yaml", `VERSION: "1"`, `VERSION: "2"`)
 	h.RepoPush("pause the second stack and update it")
