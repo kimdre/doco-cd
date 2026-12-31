@@ -18,6 +18,8 @@ import (
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/filesystem"
 	"github.com/kimdre/doco-cd/internal/selfupdate"
+	"github.com/kimdre/doco-cd/internal/test"
+	"github.com/kimdre/doco-cd/internal/webhook"
 )
 
 const (
@@ -114,6 +116,21 @@ func TestRecordDeployment(t *testing.T) {
 
 		if _, ok = record.Labels["secret"]; ok {
 			t.Error("the record contains a label that does not describe the deployment")
+		}
+	})
+
+	t.Run("keeps the previous record without a lock", func(t *testing.T) {
+		t.Parallel()
+
+		dataMountPath := t.TempDir()
+		records := NewDeploymentRecords(dataMountPath)
+		saveTestRecord(t, records, "", "app", recordTestOlder, "old")
+		breakRecordLock(t, records)
+
+		recordDeployment(request(dataMountPath))
+
+		if record, _ := records.load("", "app"); record.Labels[DocoCDLabels.Deployment.CommitSHA] != "old" {
+			t.Fatalf("record = %+v, want the previous one", record)
 		}
 	})
 
@@ -439,6 +456,53 @@ func TestRemoveUnchangedDeploymentRecord(t *testing.T) {
 	}
 }
 
+// breakRecordLock makes it impossible to exclude another process.
+func breakRecordLock(t *testing.T, records DeploymentRecords) {
+	t.Helper()
+
+	lockPath := records.root + ".lock"
+	if err := errors.Join(os.Remove(lockPath), os.Mkdir(lockPath, filesystem.PermDir)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Another process can remove or replace a record at the same time, so no change is allowed without the lock.
+func TestDeploymentRecordsRequireLock(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(DeploymentRecords, map[string]string) error{
+		"save": func(r DeploymentRecords, labels map[string]string) error {
+			return r.save(recordTestRepository, "", "app", labels)
+		},
+		"confirm": func(r DeploymentRecords, labels map[string]string) error {
+			return r.ConfirmDeployment(recordTestRepository, "", "app", LatestServiceStatus{
+				deploymentCommitSHA: "new", deploymentLabels: labels,
+			})
+		},
+		"self-update": func(r DeploymentRecords, labels map[string]string) error {
+			return r.SaveSelfUpdate(selfupdate.Record{
+				Stack: "app", Source: selfupdate.SourceInfo{CommitSHA: "new"}, Labels: labels,
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			records := NewDeploymentRecords(t.TempDir())
+			saveTestRecord(t, records, "", "app", recordTestOlder, "old")
+			breakRecordLock(t, records)
+
+			if err := change(records, deployedStackLabels("app", "web", recordTestNewer, "new")); err == nil {
+				t.Error("a change without the lock must fail")
+			}
+
+			if record, _ := records.load("", "app"); record.Labels[DocoCDLabels.Deployment.CommitSHA] != "old" {
+				t.Errorf("record = %+v, want the previous one", record)
+			}
+		})
+	}
+}
+
 func TestSaveSelfUpdateDeploymentRecord(t *testing.T) {
 	t.Parallel()
 
@@ -523,5 +587,95 @@ func TestDeploymentRecordsLatestLabels(t *testing.T) {
 		if _, err := records.latestLabels("", deployedStackLabels(stack, "web", recordTestOlder, "container")); err == nil {
 			t.Errorf("latestLabels() must fail for the %s record", stack)
 		}
+	}
+}
+
+// With repository_url, the labels of a stack name the repository of the deploy config, and deployments use the
+// deployed repository as the key of the deploy status cache.
+func TestSelfUpdateRestoresStatusOfDeploymentRepository(t *testing.T) {
+	const (
+		configRepository = "example.com/owner/repo"
+		deployRepository = "example.com/owner/app"
+	)
+
+	input := runtimeDeployRequest{
+		request: DeployRequest{
+			RepositoryName: deployRepository, LatestCommit: "updated", DeployConfig: deploy.New("doco-cd", "main"),
+			Payload: &webhook.ParsedPayload{Name: "repo", FullName: "owner/repo", CloneURL: "https://" + configRepository},
+		},
+		projectHash: "hash",
+	}.selfDeployInput()
+
+	recreated := *input
+	recreated.RepoKey = ""
+
+	for _, tc := range []struct {
+		name     string
+		input    *SelfDeployInput
+		recorded string // repository of the existing record
+		want     string
+	}{
+		{name: "deployment", input: input, want: deployRepository},
+		{name: "outdated record", input: input, recorded: configRepository, want: deployRepository},
+		{name: "recreated stack", input: &recreated, recorded: deployRepository, want: deployRepository},
+		{name: "older version", input: &recreated, want: configRepository},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := test.ConvertTestName(t.Name())
+
+			t.Cleanup(func() {
+				for _, repository := range []string{configRepository, deployRepository} {
+					deployStatusCache.Delete(getDeployStatusCacheKey(repository, "", stack))
+				}
+			})
+
+			records := NewDeploymentRecords(t.TempDir())
+			if tc.recorded != "" {
+				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old")); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := records.SaveSelfUpdate(selfupdate.Record{
+				Stack: stack, Source: selfSourceInfo(tc.input),
+				Labels: deployedStackLabels(stack, "app", recordTestNewer, "updated", DocoCDLabels.Deployment.ComposeHash, "hash"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			record, ok := records.load("", stack)
+			if !ok {
+				t.Fatal("record is missing")
+			}
+
+			// The next start restores the status from the record.
+			(&DeployedStack{Name: stack, CommitSHA: "updated", record: &record}).RestoreDeployStatus()
+
+			got, ok := getDeployStatusFromCache(&deployStatusCache, tc.want, "", stack)
+			if want := (deployStatus{CommitSHA: "updated", ComposeHash: "hash"}); !ok || got != want {
+				t.Errorf("status of %s = %+v, %t, want %+v", tc.want, got, ok, want)
+			}
+		})
+	}
+}
+
+// A self-update from an older version can store the repository of the deploy config.
+func TestConfirmDeploymentCorrectsRepository(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	saveTestRecord(t, records, "", "app", recordTestNewer, "a")
+
+	err := records.ConfirmDeployment("example.com/owner/app", "", "app", LatestServiceStatus{
+		deploymentCommitSHA: "a", deploymentLabels: deployedStackLabels("app", "web", recordTestOlder, "a"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	record, _ := records.load("", "app")
+	if record.Repository != "example.com/owner/app" || record.Labels[DocoCDLabels.Deployment.Timestamp] != recordTestNewer {
+		t.Errorf("record = %+v, want the deployed repository and the newer timestamp", record)
 	}
 }

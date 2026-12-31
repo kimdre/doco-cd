@@ -740,6 +740,7 @@ func selfSourceInfo(self *SelfDeployInput) selfupdate.SourceInfo {
 
 	return selfupdate.SourceInfo{
 		RepoName:     self.RepoName,
+		RepoKey:      self.RepoKey,
 		SourceURL:    self.SourceURL,
 		FullName:     self.FullName,
 		SourceType:   self.SourceType,
