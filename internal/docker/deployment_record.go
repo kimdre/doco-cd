@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/docker/compose/v5/pkg/api"
@@ -19,6 +21,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/filesystem"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 )
 
 const (
@@ -78,6 +81,10 @@ func (r DeploymentRecord) valid() bool {
 		r.Labels[DocoCDLabels.Deployment.CommitSHA] != "" && !r.timestamp().IsZero()
 }
 
+// deploymentRecordsMu makes reading a record and then replacing or removing it one step. Startup recovery and the end of a
+// self-update do this without the stack lock.
+var deploymentRecordsMu sync.Mutex
+
 // DeploymentRecords stores one file per Compose stack in the data mount. A missing or unreadable record is not an
 // error for a deployment. The container labels then describe the stack, as in versions without records.
 type DeploymentRecords struct {
@@ -110,6 +117,13 @@ func (r DeploymentRecords) save(repository, contextName, stack string, labels ma
 		return nil
 	}
 
+	deploymentRecordsMu.Lock()
+	defer deploymentRecordsMu.Unlock()
+
+	return r.saveLocked(repository, contextName, stack, labels)
+}
+
+func (r DeploymentRecords) saveLocked(repository, contextName, stack string, labels map[string]string) error {
 	record := DeploymentRecord{
 		Version:    deploymentRecordVersion,
 		Context:    NormalizeContextName(contextName),
@@ -171,6 +185,34 @@ func (r DeploymentRecords) remove(contextName, stack string) error {
 		return nil
 	}
 
+	deploymentRecordsMu.Lock()
+	defer deploymentRecordsMu.Unlock()
+
+	return r.removeLocked(contextName, stack)
+}
+
+// removeUnchanged removes a record unless another deployment has replaced it.
+func (r DeploymentRecords) removeUnchanged(record DeploymentRecord) error {
+	deploymentRecordsMu.Lock()
+	defer deploymentRecordsMu.Unlock()
+
+	latest, err := readDeploymentRecord(r.path(record.Context, record.Stack))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if !latest.timestamp().Equal(record.timestamp()) {
+		return nil
+	}
+
+	return r.removeLocked(record.Context, record.Stack)
+}
+
+func (r DeploymentRecords) removeLocked(contextName, stack string) error {
 	if err := os.Remove(r.path(contextName, stack)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove deployment record: %w", err)
 	}
@@ -206,7 +248,8 @@ func readDeploymentRecord(path string) (DeploymentRecord, error) {
 	return record, nil
 }
 
-// List returns the records of all stacks in a Docker context. It skips records that it cannot use.
+// List returns the records of all stacks in a Docker context. It skips records with invalid content.
+// If a file cannot be read, List returns the other records and an error.
 func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) {
 	if !r.enabled() {
 		return nil, nil
@@ -221,7 +264,10 @@ func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) 
 		return nil, fmt.Errorf("list deployment records: %w", err)
 	}
 
-	var records []DeploymentRecord
+	var (
+		records []DeploymentRecord
+		errs    []error
+	)
 
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != deploymentRecordSuffix {
@@ -229,6 +275,16 @@ func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) 
 		}
 
 		record, err := readDeploymentRecord(filepath.Join(r.root, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // removed in the meantime
+		}
+
+		if pathErr := new(fs.PathError); errors.As(err, &pathErr) {
+			errs = append(errs, fmt.Errorf("read deployment record: %w", err))
+
+			continue
+		}
+
 		if err != nil {
 			slog.Default().Warn("ignoring unusable deployment record", slog.String("file", entry.Name()), logger.ErrAttr(err))
 
@@ -240,7 +296,7 @@ func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) 
 		}
 	}
 
-	return records, nil
+	return records, errors.Join(errs...)
 }
 
 // recordDeployment stores the deployment that just succeeded. The caller must hold the stack lock.
@@ -278,6 +334,9 @@ func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack stri
 			labels[DocoCDLabels.Deployment.ComposeHash] == state.deploymentComposeHash
 	}
 
+	deploymentRecordsMu.Lock()
+	defer deploymentRecordsMu.Unlock()
+
 	labels := map[string]string(state.deploymentLabels)
 	current := DeploymentRecord{Labels: labels}
 
@@ -292,5 +351,28 @@ func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack stri
 		return nil
 	}
 
-	return r.save(normalizeRepositoryForLabelMatch(repository), contextName, stack, labels)
+	return r.saveLocked(normalizeRepositoryForLabelMatch(repository), contextName, stack, labels)
+}
+
+// SaveSelfUpdate stores the deployment that a self-update completed. The process that started it stops before it can
+// store the record. A later deployment of the stack can already have stored a newer one.
+func (r DeploymentRecords) SaveSelfUpdate(update selfupdate.Record) error {
+	stack := strings.TrimSpace(update.Labels[DocoCDLabels.Deployment.Name])
+
+	// Labels without the new revision come from the replaced container.
+	if !r.enabled() || stack == "" || update.Labels[DocoCDLabels.Deployment.CommitSHA] != update.Source.CommitSHA {
+		return nil
+	}
+
+	deploymentRecordsMu.Lock()
+	defer deploymentRecordsMu.Unlock()
+
+	if current, ok := r.load(update.Context, stack); ok &&
+		current.timestamp().After(DeploymentRecord{Labels: update.Labels}.timestamp()) {
+		return nil
+	}
+
+	repository := normalizeRepositoryForLabelMatch(update.Labels[DocoCDLabels.Source.URL])
+
+	return r.saveLocked(repository, update.Context, stack, update.Labels)
 }

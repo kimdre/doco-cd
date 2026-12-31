@@ -79,7 +79,7 @@ func collectTestReferences(t *testing.T, apiClient *sourceRefsTestClient, swarmM
 	t.Helper()
 
 	refs := newSourceReferences(testHostDataRoot, testContainerDataRoot)
-	if err := refs.addContext(context.Background(), apiClient, swarmMode); err != nil {
+	if err := refs.addContext(context.Background(), "", apiClient, swarmMode); err != nil {
 		t.Fatalf("addContext() error = %v", err)
 	}
 
@@ -346,7 +346,7 @@ func TestSourceReferences_FailsClosed(t *testing.T) {
 			t.Parallel()
 
 			refs := newSourceReferences(testHostDataRoot, testContainerDataRoot)
-			if err := refs.addContext(context.Background(), tt.client, tt.swarmMode); err == nil {
+			if err := refs.addContext(context.Background(), "", tt.client, tt.swarmMode); err == nil {
 				t.Fatal("addContext() error = nil, want error")
 			}
 		})
@@ -426,5 +426,44 @@ func TestSourceReferences_ReferencedBy(t *testing.T) {
 		if got := refs.referencedBy(tt.store); got != tt.want {
 			t.Errorf("referencedBy(%q) = %q, want %q", tt.store, got, tt.want)
 		}
+	}
+}
+
+// The last deployment can have changed the repository of a stack without changing the remaining containers.
+func TestSourceReferencesOf_DeploymentRecords(t *testing.T) {
+	t.Parallel()
+
+	dataMount := t.TempDir()
+	labels := func(stack, repository string) map[string]string {
+		return map[string]string{
+			docker.DocoCDLabels.Source.Name:           "owner/" + repository,
+			docker.DocoCDLabels.Source.URL:            "https://github.com/owner/" + repository + ".git",
+			docker.DocoCDLabels.Deployment.Name:       stack,
+			docker.DocoCDLabels.Deployment.Timestamp:  "2025-01-01T10:00:00Z",
+			docker.DocoCDLabels.Deployment.CommitSHA:  "abc123",
+			docker.DocoCDLabels.Deployment.WorkingDir: dataMount + "/github.com/owner/" + repository + "/artifacts/abc123",
+		}
+	}
+
+	writeDeploymentRecords(t, dataMount, map[string]docker.DeploymentRecord{
+		"deployed.json": {Version: 1, Context: "remote", Stack: "app", Labels: labels("app", "new")},
+		"removed.json":  {Version: 1, Context: "remote", Stack: "removed", Labels: labels("removed", "unused")},
+	})
+
+	results := []docker.ContextClientResult{{Name: "remote", Cli: liveTestCli{apiClient: &sourceRefsTestClient{
+		containers: []container.Summary{{Labels: labels("app", "old")}},
+	}}}}
+
+	refs, err := sourceReferencesOf(t.Context(), results, testHostDataRoot, dataMount)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertReferenced(t, refs, []string{"github.com/owner/old", "github.com/owner/new"}, []string{"github.com/owner/unused"})
+
+	addUnreadableDeploymentRecord(t, dataMount)
+
+	if _, err = sourceReferencesOf(t.Context(), results, testHostDataRoot, dataMount); err == nil {
+		t.Error("an unreadable deployment record must stop the sweep")
 	}
 }

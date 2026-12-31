@@ -305,6 +305,10 @@ func finalizeAsSuccessor(
 
 	docker.RecordDeployStatus(record.Source.RepoName, record.Context, record.Stack, record.Source.CommitSHA, record.Source.ProjectHash)
 
+	if err := docker.NewDeploymentRecords(docker.SelfUpdateConfig().DataMountPath).SaveSelfUpdate(record); err != nil {
+		log.Warn("self-update: failed to store the deployed revision, after a restart it is read from the container labels", logger.ErrAttr(err))
+	}
+
 	if err := store.ClearPoison(record.Context, record.Stack); err != nil {
 		log.Warn("self-update: failed to clear the poison entry", logger.ErrAttr(err))
 	}

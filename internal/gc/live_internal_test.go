@@ -269,25 +269,11 @@ func TestAddLiveRevisions_IncludesDeploymentRecords(t *testing.T) {
 		}
 	}
 
-	recordDir := filepath.Join(dataMount, "deployment-records")
-	if err := os.MkdirAll(recordDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	for file, record := range map[string]docker.DeploymentRecord{
+	writeDeploymentRecords(t, dataMount, map[string]docker.DeploymentRecord{
 		"deployed.json": {Version: 1, Stack: "app", Labels: labels("app", "recorded")},
 		"removed.json":  {Version: 1, Stack: "removed", Labels: labels("removed", "unused")},
 		"remote.json":   {Version: 1, Context: "remote", Stack: "app", Labels: labels("app", "remote")},
-	} {
-		data, err := json.Marshal(record)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if err = os.WriteFile(filepath.Join(recordDir, file), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 
 	result := docker.ContextClientResult{Name: "", Cli: liveTestCli{apiClient: &liveTestClient{
 		containers: []container.Summary{{Names: []string{"/app-web-1"}, Labels: labels("app", "labels")}},
@@ -300,5 +286,40 @@ func TestAddLiveRevisions_IncludesDeploymentRecords(t *testing.T) {
 
 	if got := live[key]; len(got) != 2 || !got.Contains("labels") || !got.Contains("recorded") {
 		t.Errorf("live revisions = %+v, want labels and recorded", live)
+	}
+
+	addUnreadableDeploymentRecord(t, dataMount)
+
+	if err := addLiveRevisions(t.Context(), result, false, live, testLogger(), dataMount, dataMount); err == nil {
+		t.Error("an unreadable deployment record must stop the sweep")
+	}
+}
+
+func writeDeploymentRecords(t *testing.T, dataMount string, records map[string]docker.DeploymentRecord) {
+	t.Helper()
+
+	recordDir := filepath.Join(dataMount, "deployment-records")
+	if err := os.MkdirAll(recordDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	for file, record := range records {
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err = os.WriteFile(filepath.Join(recordDir, file), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// addUnreadableDeploymentRecord adds a link to a directory. Reading it fails, also for root.
+func addUnreadableDeploymentRecord(t *testing.T, dataMount string) {
+	t.Helper()
+
+	if err := os.Symlink(t.TempDir(), filepath.Join(dataMount, "deployment-records", "unreadable.json")); err != nil {
+		t.Fatal(err)
 	}
 }

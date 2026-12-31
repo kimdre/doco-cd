@@ -79,7 +79,7 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 	// List the records first. A stack that is deployed for the first time in the meantime then keeps its record.
 	recorded, err := records.List(contextClient.Name)
 	if err != nil {
-		slog.Default().Warn("failed to read deployment records, using the container labels", logger.ErrAttr(err))
+		slog.Default().Warn("failed to read all deployment records, using the container labels of the other stacks", logger.ErrAttr(err))
 	}
 
 	apiClient := contextClient.Cli.Client()
@@ -136,12 +136,7 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 			continue
 		}
 
-		// A deployment that ran in the meantime has replaced the record.
-		if latest, ok := records.load(record.Context, record.Stack); ok && !latest.timestamp().Equal(record.timestamp()) {
-			continue
-		}
-
-		if err = records.remove(record.Context, record.Stack); err != nil {
+		if err = records.removeUnchanged(record); err != nil {
 			slog.Default().Warn("failed to remove the deployment record of a removed stack",
 				slog.String("stack", record.Stack), logger.ErrAttr(err))
 		}

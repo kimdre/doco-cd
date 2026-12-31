@@ -561,3 +561,41 @@ func TestApplierFinished(t *testing.T) {
 		})
 	}
 }
+
+// The predecessor stops before it can store the deployment, so the successor has to do it.
+func TestSuccessorStoresDeploymentRecord(t *testing.T) {
+	dataMountPath := t.TempDir()
+	previous := docker.SelfUpdateConfig()
+
+	docker.ConfigureSelfUpdate(docker.SelfUpdateOptions{DataMountPath: dataMountPath})
+	t.Cleanup(func() { docker.ConfigureSelfUpdate(previous) })
+
+	store := selfupdate.NewStore(dataMountPath)
+	record := selfupdate.Record{
+		ID: "handover", State: selfupdate.StateFinalising, Stack: "doco-cd",
+		Predecessor: selfupdate.ContainerRef{ID: "old"},
+		Source:      selfupdate.SourceInfo{CommitSHA: "updated"},
+		Labels: map[string]string{
+			docker.DocoCDLabels.Deployment.Name:      "doco-cd",
+			docker.DocoCDLabels.Deployment.CommitSHA: "updated",
+			docker.DocoCDLabels.Deployment.Timestamp: "2025-01-01T10:00:00Z",
+		},
+	}
+
+	if err := store.Create(&record); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := finalizeAsSuccessor(t.Context(), logger.New(slog.LevelError), &finalizerDockerClient{}, nil, store, record, "new"); err != nil {
+		t.Fatal(err)
+	}
+
+	records, err := docker.NewDeploymentRecords(dataMountPath).List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(records) != 1 || records[0].Labels[docker.DocoCDLabels.Deployment.CommitSHA] != "updated" {
+		t.Errorf("deployment records = %+v, want the updated revision", records)
+	}
+}

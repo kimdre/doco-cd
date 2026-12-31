@@ -122,12 +122,16 @@ func addLiveRevisions(
 
 	deployed := slices.Collect(maps.Values(services))
 
-	records, err := composeDeploymentRecords(result.Name, swarmMode, deployed, dataMountDestination)
-	if err != nil {
-		return err
+	if !swarmMode {
+		records, err := composeDeploymentRecords(result.Name, deployed, dataMountDestination)
+		if err != nil {
+			return fmt.Errorf("list deployment records in context %s: %w", result.DisplayName(), err)
+		}
+
+		deployed = append(deployed, records...)
 	}
 
-	for _, labels := range append(deployed, records...) {
+	for _, labels := range deployed {
 		get := docker.Labels(labels).Get
 
 		repoName, ok := get(docker.DocoCDLabels.Source.Name)
@@ -202,11 +206,7 @@ func addLiveRevisions(
 
 // composeDeploymentRecords returns the labels of the last deployment of each Compose stack in services. No container has
 // these labels if the deployment only removed a service, but reconciliation still needs its artifacts after a restart.
-func composeDeploymentRecords(contextName string, swarmMode bool, services []map[string]string, dataMountDestination string) ([]map[string]string, error) {
-	if swarmMode {
-		return nil, nil
-	}
-
+func composeDeploymentRecords(contextName string, services []map[string]string, dataMountDestination string) ([]map[string]string, error) {
 	records, err := docker.NewDeploymentRecords(dataMountDestination).List(contextName)
 	if err != nil {
 		return nil, err

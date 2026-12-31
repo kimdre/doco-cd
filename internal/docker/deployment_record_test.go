@@ -1,11 +1,13 @@
 package docker
 
 import (
+	"errors"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/filesystem"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 )
 
 const (
@@ -337,5 +340,122 @@ func TestRestoreDeployStatus(t *testing.T) {
 
 	if got, ok := status("unrecorded"); ok {
 		t.Errorf("status of a stack without a record = %+v", got)
+	}
+}
+
+func TestDeploymentRecordsListReportsUnreadableFiles(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	saveTestRecord(t, records, "", "app", recordTestNewer, "new")
+
+	// Reading a link to a directory fails, also for root.
+	if err := os.Symlink(t.TempDir(), records.path("", "unreadable")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := records.List("")
+	if err == nil {
+		t.Error("List() must report a file that it cannot read")
+	}
+
+	if len(got) != 1 || got[0].Stack != "app" {
+		t.Errorf("List() = %+v, want the readable record", got)
+	}
+
+	// A record that was removed after listing the directory is not an error.
+	if err = os.Remove(records.path("", "unreadable")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = os.Symlink("missing", records.path("", "removed")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = records.List(""); err != nil {
+		t.Errorf("List() with a removed record = %v", err)
+	}
+}
+
+func TestRemoveUnchangedDeploymentRecord(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	saveTestRecord(t, records, "", "app", recordTestOlder, "old")
+
+	listed, ok := records.load("", "app")
+	if !ok {
+		t.Fatal("record is missing")
+	}
+
+	// A deployment replaces the record while the removal waits.
+	deploymentRecordsMu.Lock()
+
+	done := make(chan error, 1)
+
+	go func() { done <- records.removeUnchanged(listed) }()
+
+	time.Sleep(20 * time.Millisecond)
+
+	err := records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"))
+
+	deploymentRecordsMu.Unlock()
+
+	if err = errors.Join(err, <-done); err != nil {
+		t.Fatal(err)
+	}
+
+	current, ok := records.load("", "app")
+	if !ok || current.Labels[DocoCDLabels.Deployment.CommitSHA] != "new" {
+		t.Fatalf("record = %+v, %t, want the new deployment", current, ok)
+	}
+
+	if err = records.removeUnchanged(current); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok = records.load("", "app"); ok {
+		t.Error("an unchanged record must be removed")
+	}
+}
+
+func TestSaveSelfUpdateDeploymentRecord(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		recorded string // timestamp of the existing record
+		labels   string // revision in the labels of the successor
+		want     string
+	}{
+		"missing record":   {labels: "updated", want: "updated"},
+		"outdated record":  {recorded: "2025-01-01T09:00:00Z", labels: "updated", want: "updated"},
+		"later deployment": {recorded: recordTestNewer, labels: "updated", want: "recorded"},
+		"previous labels":  {recorded: "2025-01-01T09:00:00Z", labels: "previous", want: "recorded"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			records := NewDeploymentRecords(t.TempDir())
+			if tc.recorded != "" {
+				saveTestRecord(t, records, "remote", "doco-cd", tc.recorded, "recorded")
+			}
+
+			err := records.SaveSelfUpdate(selfupdate.Record{
+				Context: "remote", Stack: "doco-cd", Source: selfupdate.SourceInfo{CommitSHA: "updated"},
+				Labels: deployedStackLabels("doco-cd", "app", recordTestOlder, tc.labels),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			record, _ := records.load("remote", "doco-cd")
+			if got := record.Labels[DocoCDLabels.Deployment.CommitSHA]; got != tc.want {
+				t.Errorf("recorded revision = %q, want %q", got, tc.want)
+			}
+
+			if tc.want == "updated" && record.Repository != normalizeRepositoryForLabelMatch(record.Labels[DocoCDLabels.Source.URL]) {
+				t.Errorf("repository = %q", record.Repository)
+			}
+		})
 	}
 }
