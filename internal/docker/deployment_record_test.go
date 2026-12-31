@@ -13,6 +13,7 @@ import (
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/swarm"
+	"golang.org/x/sys/unix"
 
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/filesystem"
@@ -388,20 +389,32 @@ func TestRemoveUnchangedDeploymentRecord(t *testing.T) {
 		t.Fatal("record is missing")
 	}
 
-	// A deployment replaces the record while the removal waits.
-	deploymentRecordsMu.Lock()
+	// A deployment of another process replaces the record while the removal waits. During a self-update, two processes
+	// use the same records. Only the lock file is shared between them.
+	lockFile, err := os.OpenFile(records.root+".lock", os.O_CREATE|os.O_RDWR, filesystem.PermOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = lockFile.Close() })
+
+	if err = unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
 
 	done := make(chan error, 1)
 
 	go func() { done <- records.removeUnchanged(listed) }()
 
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case err = <-done:
+		t.Fatalf("removal did not wait for the other process: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 
-	err := records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"))
+	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"))
 
-	deploymentRecordsMu.Unlock()
-
-	if err = errors.Join(err, <-done); err != nil {
+	if err = errors.Join(err, unix.Flock(int(lockFile.Fd()), unix.LOCK_UN), <-done); err != nil {
 		t.Fatal(err)
 	}
 
