@@ -496,3 +496,21 @@ func TestRecoveredRevisionNeedsConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordedRevisionNeedsNoConfirmation(t *testing.T) {
+	t.Parallel()
+
+	manager := newTestManagerWithDependencies(t, Dependencies{})
+	defer manager.Close()
+
+	confirmed, unconfirmed := recoveredTestStack("confirmed", "last", "destroy"), recoveredTestStack("unconfirmed", "old", "destroy")
+	confirmed.Confirmed = true
+
+	manager.BeginRecovery()
+	manager.RegisterRecovered([]RecoveredStack{confirmed, unconfirmed})
+
+	deployed := manager.jobs.jobs[confirmed.Request.key()].deployed
+	if deployed[lock.StackKey("", "confirmed")].recovered || !deployed[lock.StackKey("", "unconfirmed")].recovered {
+		t.Fatalf("deployed stacks = %+v, want only the unconfirmed stack to need a confirmation", deployed)
+	}
+}

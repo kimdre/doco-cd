@@ -440,8 +440,7 @@ func (j *job) redeployDrifted(ctx context.Context, checkLog *slog.Logger, scope 
 		}
 
 		groups[deployed.request] = append(groups[deployed.request], clone.New(deployed.config))
-		// A Swarm deployment updates the labels of all services, so the remaining ones have the deployed revision.
-		unconfirmed[deployed.request] = deployed.recovered && !scope.swarmMode
+		unconfirmed[deployed.request] = deployed.recovered
 	}
 
 	var results []stackResult

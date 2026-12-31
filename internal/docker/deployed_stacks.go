@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/filesystem"
+	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/source/store"
 )
 
@@ -46,7 +48,12 @@ type DeployedStack struct {
 	TargetRef         string
 	CommitSHA         string // deployed revision, empty if the label is missing
 	InlineFingerprint string // set only for inline deployments
+	// Confirmed is set if CommitSHA is known to be the last deployed revision. Otherwise, it comes from the labels of
+	// Compose containers, which can be older, see DeploymentRecord.
+	Confirmed bool
 
+	// record is the deployment record that confirmed the revision.
+	record         *DeploymentRecord
 	configHash     string
 	swarmAvailable bool
 	ambiguous      bool
@@ -67,7 +74,14 @@ type DeployedStackSource struct {
 
 // ListDeployedStacks returns the stacks that doco-cd deployed to one Docker context.
 // A Swarm manager can also run Compose projects, so both kinds are listed there.
-func ListDeployedStacks(ctx context.Context, contextClient ContextClient) ([]DeployedStack, error) {
+// It removes the deployment records of stacks that no longer have containers.
+func ListDeployedStacks(ctx context.Context, contextClient ContextClient, records DeploymentRecords) ([]DeployedStack, error) {
+	// List the records first. A stack that is deployed for the first time in the meantime then keeps its record.
+	recorded, err := records.List(contextClient.Name)
+	if err != nil {
+		slog.Default().Warn("failed to read deployment records, using the container labels", logger.ErrAttr(err))
+	}
+
 	apiClient := contextClient.Cli.Client()
 	collector := deployedStackCollector{
 		contextName:    NormalizeContextName(contextClient.Name),
@@ -117,6 +131,17 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient) ([]Dep
 		}
 	}
 
+	for _, record := range recorded {
+		if collector.applyRecord(record) {
+			continue
+		}
+
+		if err = records.remove(record.Context, record.Stack); err != nil {
+			slog.Default().Warn("failed to remove the deployment record of a removed stack",
+				slog.String("stack", record.Stack), logger.ErrAttr(err))
+		}
+	}
+
 	return collector.result(), nil
 }
 
@@ -134,10 +159,56 @@ func (c *deployedStackCollector) add(labels map[string]string, ref composeSchedu
 		return
 	}
 
+	stack := c.newStack(labels, ref, swarmMode)
+	key := deployedStackKey(stack.Name, swarmMode)
+
+	known, ok := c.stacks[key]
+
+	switch {
+	case !ok || stack.timestamp.After(known.timestamp):
+		c.stacks[key] = stack
+	case stack.timestamp.Equal(known.timestamp) && !known.sameDeployment(stack):
+		known.ambiguous = true
+	}
+}
+
+// applyRecord uses the deployment record of a Compose stack unless a container has newer labels, for example because
+// a later deployment failed or another doco-cd instance deployed the stack. It returns false if the stack has no
+// containers.
+func (c *deployedStackCollector) applyRecord(record DeploymentRecord) bool {
+	key := deployedStackKey(record.Stack, false)
+
+	known, ok := c.stacks[key]
+	if !ok {
+		return false
+	}
+
+	ref, err := composeScheduledServiceRefFromLabels(record.Labels)
+	if err != nil {
+		return true
+	}
+
+	stack := c.newStack(record.Labels, ref, false)
+	if known.timestamp.After(stack.timestamp) {
+		return true
+	}
+
+	stack.Confirmed = true
+	stack.record = &record
+	c.stacks[key] = stack
+
+	return true
+}
+
+func deployedStackKey(name string, swarmMode bool) string {
+	return strconv.FormatBool(swarmMode) + "\x00" + name
+}
+
+func (c *deployedStackCollector) newStack(labels map[string]string, ref composeScheduledServiceRef, swarmMode bool) *DeployedStack {
 	// An invalid timestamp stays zero, so any valid one wins.
 	timestamp, _ := time.Parse(time.RFC3339, strings.TrimSpace(labels[DocoCDLabels.Deployment.Timestamp]))
 
-	stack := &DeployedStack{
+	return &DeployedStack{
 		Context:           c.contextName,
 		Name:              ref.DeploymentName,
 		SwarmMode:         swarmMode,
@@ -148,21 +219,25 @@ func (c *deployedStackCollector) add(labels map[string]string, ref composeSchedu
 		CommitSHA:         strings.TrimSpace(labels[DocoCDLabels.Deployment.CommitSHA]),
 		InlineFingerprint: strings.TrimSpace(labels[DocoCDLabels.Deployment.InlineFingerprint]),
 		configHash:        strings.TrimSpace(labels[DocoCDLabels.Deployment.ConfigHash]),
-		swarmAvailable:    c.swarmAvailable,
-		timestamp:         timestamp,
-		ref:               ref,
+		// A Swarm deployment updates the labels of all services.
+		Confirmed:      swarmMode,
+		swarmAvailable: c.swarmAvailable,
+		timestamp:      timestamp,
+		ref:            ref,
+	}
+}
+
+// RestoreDeployStatus lets deployment runs compare the stack with its last deployed revision instead of the revision in
+// the container labels. It keeps the status of a deployment that already ran in this process.
+func (s *DeployedStack) RestoreDeployStatus() {
+	if s.record == nil || s.record.Repository == "" {
+		return
 	}
 
-	key := strconv.FormatBool(swarmMode) + "\x00" + stack.Name
-
-	known, ok := c.stacks[key]
-
-	switch {
-	case !ok || timestamp.After(known.timestamp):
-		c.stacks[key] = stack
-	case timestamp.Equal(known.timestamp) && !known.sameDeployment(stack):
-		known.ambiguous = true
-	}
+	restoreDeployStatus(s.record.Repository, s.Context, s.Name, deployStatus{
+		CommitSHA:   s.CommitSHA,
+		ComposeHash: strings.TrimSpace(s.record.Labels[DocoCDLabels.Deployment.ComposeHash]),
+	})
 }
 
 func (s *DeployedStack) sameDeployment(other *DeployedStack) bool {

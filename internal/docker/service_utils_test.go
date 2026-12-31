@@ -225,6 +225,7 @@ func TestGetLatestServiceStatus_IgnoresHookMetadata(t *testing.T) {
 			want: LatestServiceStatus{
 				deploymentCommitSHA:   "real-commit",
 				deploymentComposeHash: "real-compose",
+				deploymentLabels:      realLabels,
 				DeployedStatus:        map[Service]ServiceStatus{"scheduled": {Labels: realLabels, Containers: 1}},
 			},
 		},
@@ -234,6 +235,7 @@ func TestGetLatestServiceStatus_IgnoresHookMetadata(t *testing.T) {
 			want: LatestServiceStatus{
 				deploymentCommitSHA:   "real-commit",
 				deploymentComposeHash: "real-compose",
+				deploymentLabels:      realLabels,
 				DeployedStatus:        map[Service]ServiceStatus{"scheduled": {Labels: realLabels, Containers: 1}},
 			},
 		},
@@ -507,6 +509,7 @@ func Test_getLatestServiceState(t *testing.T) {
 		repoName      string
 		deployName    string
 		cache         *sync.Map
+		latest        Service // service with the labels of the latest deployment
 		want          LatestServiceStatus
 	}{
 		{
@@ -519,7 +522,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "single service with no timestamp",
+			name:   "single service with no timestamp",
+			latest: "svc1",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -547,7 +551,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "single service but repo this is full clone URL",
+			name:   "single service but repo this is full clone URL",
+			latest: "svc1",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -575,7 +580,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "single service with OCI artifact reference including tag",
+			name:   "single service with OCI artifact reference including tag",
+			latest: "svc1",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -603,7 +609,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "cache hit, single service with no timestamp",
+			name:   "cache hit, single service with no timestamp",
+			latest: "svc1",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -633,7 +640,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "single service with timestamp",
+			name:   "single service with timestamp",
+			latest: "svc1",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -707,7 +715,8 @@ func Test_getLatestServiceState(t *testing.T) {
 		{
 			// svc2 has a different repo label but is still part of the project, so it must appear
 			// in DeployedStatus. Only metadata (commit SHA, compose hash) is drawn from svc1.
-			name: "two service with timestamp but repo mixed",
+			name:   "two service with timestamp but repo mixed",
+			latest: "svc1",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -801,7 +810,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "two service with timestamp but empty repo",
+			name:   "two service with timestamp but empty repo",
+			latest: "svc2",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -853,7 +863,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			// via the Docker CLI directly or started before doco-cd first deployed the stack)
 			// must still appear in DeployedStatus so CheckServiceMismatch does not produce a
 			// false "service not deployed" mismatch and trigger an infinite redeployment loop.
-			name: "some services missing cd.doco.* labels entirely",
+			name:   "some services missing cd.doco.* labels entirely",
+			latest: "labeled",
 			serviceStatus: map[Service]ServiceStatus{
 				"labeled": {
 					Labels: Labels{
@@ -892,7 +903,8 @@ func Test_getLatestServiceState(t *testing.T) {
 			},
 		},
 		{
-			name: "two service with timestamp",
+			name:   "two service with timestamp",
+			latest: "svc2",
 			serviceStatus: map[Service]ServiceStatus{
 				"svc1": {
 					Labels: Labels{
@@ -945,6 +957,7 @@ func Test_getLatestServiceState(t *testing.T) {
 
 			got := getLatestServiceStatus(cache, tt.serviceStatus, tt.repoName, "", tt.deployName)
 
+			tt.want.deploymentLabels = tt.serviceStatus[tt.latest].Labels
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("GetLatestServiceState() = %v, want %v", got, tt.want)
 			}

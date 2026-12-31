@@ -77,7 +77,7 @@ type RecoveryDependencies struct {
 }
 
 // Recovery rebuilds the reconciliation jobs of a previous process from Docker labels and the local source
-// artifacts. It does not contact the sources and does not store state of its own.
+// artifacts. Deployment records complete the labels of Compose stacks. It does not contact the sources.
 type Recovery struct {
 	RecoveryDependencies
 
@@ -92,11 +92,15 @@ func NewRecovery(dependencies RecoveryDependencies) (*Recovery, error) {
 		return nil, fmt.Errorf("validate recovery dependencies: %w", err)
 	}
 
+	records := docker.NewDeploymentRecords(dependencies.DataMountPoint.Destination)
+
 	return &Recovery{
 		RecoveryDependencies: dependencies,
 		log:                  dependencies.Logger.With(slog.String("component", "reconciliation_recovery")),
-		listStacks:           docker.ListDeployedStacks,
-		loadSource:           docker.LoadDeployedStackSource,
+		listStacks: func(ctx context.Context, client docker.ContextClient) ([]docker.DeployedStack, error) {
+			return docker.ListDeployedStacks(ctx, client, records)
+		},
+		loadSource: docker.LoadDeployedStackSource,
 	}, nil
 }
 
@@ -262,7 +266,11 @@ func (r *Recovery) recoverStack(ctx context.Context, stack docker.DeployedStack,
 		return nil, err
 	}
 
-	return &reconciliation.RecoveredStack{Config: loaded.Config, Request: request, Revision: loaded.Revision}, nil
+	stack.RestoreDeployStatus()
+
+	return &reconciliation.RecoveredStack{
+		Config: loaded.Config, Request: request, Revision: loaded.Revision, Confirmed: stack.Confirmed,
+	}, nil
 }
 
 // inlineDefinition returns the poll deployment that created the stack, or nil if the source contains the deploy config.

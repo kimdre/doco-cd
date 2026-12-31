@@ -2,7 +2,9 @@ package gc
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -247,5 +249,56 @@ func TestAddLiveRevisions_PreservesLegacyMixedConfigStore(t *testing.T) {
 
 	if !live["ghcr.io/owner/config"].Contains(allRevisions) {
 		t.Fatalf("legacy mixed config store was not protected: %+v", live)
+	}
+}
+
+// The last deployment can have changed no container, for example if it only removed a service.
+func TestAddLiveRevisions_IncludesDeploymentRecords(t *testing.T) {
+	t.Parallel()
+
+	const key = "git.example.com/owner/repo"
+
+	dataMount := t.TempDir()
+	labels := func(stack, revision string) map[string]string {
+		return map[string]string{
+			docker.DocoCDLabels.Source.Name:           "owner/repo",
+			docker.DocoCDLabels.Deployment.Name:       stack,
+			docker.DocoCDLabels.Deployment.Timestamp:  "2025-01-01T10:00:00Z",
+			docker.DocoCDLabels.Deployment.CommitSHA:  revision,
+			docker.DocoCDLabels.Deployment.WorkingDir: filepath.Join(dataMount, key, store.ArtifactsSubdir, store.ArtifactDirName(store.Revision(revision))),
+		}
+	}
+
+	recordDir := filepath.Join(dataMount, "deployment-records")
+	if err := os.MkdirAll(recordDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	for file, record := range map[string]docker.DeploymentRecord{
+		"deployed.json": {Version: 1, Stack: "app", Labels: labels("app", "recorded")},
+		"removed.json":  {Version: 1, Stack: "removed", Labels: labels("removed", "unused")},
+		"remote.json":   {Version: 1, Context: "remote", Stack: "app", Labels: labels("app", "remote")},
+	} {
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err = os.WriteFile(filepath.Join(recordDir, file), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result := docker.ContextClientResult{Name: "", Cli: liveTestCli{apiClient: &liveTestClient{
+		containers: []container.Summary{{Names: []string{"/app-web-1"}, Labels: labels("app", "labels")}},
+	}}}
+	live := make(map[string]set.Set[store.Revision])
+
+	if err := addLiveRevisions(t.Context(), result, false, live, testLogger(), dataMount, dataMount); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := live[key]; len(got) != 2 || !got.Contains("labels") || !got.Contains("recorded") {
+		t.Errorf("live revisions = %+v, want labels and recorded", live)
 	}
 }

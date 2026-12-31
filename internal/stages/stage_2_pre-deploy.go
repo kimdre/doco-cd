@@ -346,6 +346,8 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 		return fmt.Errorf("failed to get latest state from deployed services: %w", err)
 	}
 
+	s.DeployState.deployed = deployedState
+
 	if s.Docker.SwarmMode {
 		for _, status := range deployedState.DeployedStatus {
 			name, serviceID := swarmServiceLogIdentity(status, "")

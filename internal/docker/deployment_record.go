@@ -1,0 +1,291 @@
+package docker
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/docker/compose/v5/pkg/api"
+
+	"github.com/kimdre/doco-cd/internal/filesystem"
+	"github.com/kimdre/doco-cd/internal/lock"
+	"github.com/kimdre/doco-cd/internal/logger"
+)
+
+const (
+	deploymentRecordVersion = 1
+	deploymentRecordDir     = "deployment-records"
+	deploymentRecordSuffix  = ".json"
+)
+
+// deploymentRecordLabels are the labels that describe a whole deployment and not a single service.
+// Recovery and garbage collection read them from a record in the same way as from a container.
+var deploymentRecordLabels = []string{
+	DocoCDLabels.Metadata.Manager,
+	DocoCDLabels.Deployment.Name,
+	DocoCDLabels.Deployment.Timestamp,
+	DocoCDLabels.Deployment.ComposeHash,
+	DocoCDLabels.Deployment.WorkingDir,
+	DocoCDLabels.Deployment.ConfigTarget,
+	DocoCDLabels.Deployment.TargetRef,
+	DocoCDLabels.Deployment.CommitSHA,
+	DocoCDLabels.Deployment.ConfigHash,
+	DocoCDLabels.Deployment.InlineFingerprint,
+	DocoCDLabels.Source.Type,
+	DocoCDLabels.Source.Name,
+	DocoCDLabels.Source.URL,
+	DocoCDLabels.Source.ConfigRevision,
+	DocoCDLabels.Source.ConfigWorkingDir,
+	api.ProjectLabel,
+	api.ServiceLabel,
+	api.WorkingDirLabel,
+	api.ConfigFilesLabel,
+}
+
+// DeploymentRecord holds the labels of the last successful deployment of a Compose stack.
+//
+// Compose keeps the old labels on services that a deployment does not change. If a deployment only removes a
+// service, or if the containers that it changed are lost, no container has the labels of that deployment.
+type DeploymentRecord struct {
+	Version int `json:"version"`
+	// Context is the normalized Docker context name.
+	Context string `json:"context"`
+	Stack   string `json:"stack"`
+	// Repository is the repository key of the deploy status cache.
+	Repository string            `json:"repository"`
+	Labels     map[string]string `json:"labels"`
+}
+
+func (r DeploymentRecord) timestamp() time.Time {
+	// An invalid timestamp stays zero, so any valid one is newer.
+	timestamp, _ := time.Parse(time.RFC3339, strings.TrimSpace(r.Labels[DocoCDLabels.Deployment.Timestamp]))
+
+	return timestamp
+}
+
+func (r DeploymentRecord) valid() bool {
+	return r.Version == deploymentRecordVersion && r.Stack != "" &&
+		r.Labels[DocoCDLabels.Deployment.Name] == r.Stack &&
+		r.Labels[DocoCDLabels.Deployment.CommitSHA] != "" && !r.timestamp().IsZero()
+}
+
+// DeploymentRecords stores one file per Compose stack in the data mount. A missing or unreadable record is not an
+// error for a deployment. The container labels then describe the stack, as in versions without records.
+type DeploymentRecords struct {
+	root string
+}
+
+// NewDeploymentRecords returns the records in the data mount. An empty path disables them.
+func NewDeploymentRecords(dataMountPath string) DeploymentRecords {
+	dataMountPath = strings.TrimSpace(dataMountPath)
+	if dataMountPath == "" {
+		return DeploymentRecords{}
+	}
+
+	return DeploymentRecords{root: filepath.Join(dataMountPath, deploymentRecordDir)}
+}
+
+func (r DeploymentRecords) enabled() bool {
+	return r.root != ""
+}
+
+func (r DeploymentRecords) path(contextName, stack string) string {
+	sum := sha256.Sum256([]byte(lock.StackKey(contextName, stack)))
+
+	return filepath.Join(r.root, hex.EncodeToString(sum[:])+deploymentRecordSuffix)
+}
+
+// save replaces the record of a stack with the deployment that labels describe.
+func (r DeploymentRecords) save(repository, contextName, stack string, labels map[string]string) error {
+	if !r.enabled() {
+		return nil
+	}
+
+	record := DeploymentRecord{
+		Version:    deploymentRecordVersion,
+		Context:    NormalizeContextName(contextName),
+		Stack:      stack,
+		Repository: repository,
+		Labels:     make(map[string]string, len(deploymentRecordLabels)),
+	}
+
+	for _, key := range deploymentRecordLabels {
+		if value, ok := labels[key]; ok {
+			record.Labels[key] = value
+		}
+	}
+
+	if !record.valid() {
+		return errors.New("deployment labels are incomplete")
+	}
+
+	data, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("encode deployment record: %w", err)
+	}
+
+	return r.write(r.path(contextName, stack), data)
+}
+
+// write replaces the file atomically, so a crash or a second doco-cd process during a self-update never
+// leaves or reads a partial record.
+func (r DeploymentRecords) write(path string, data []byte) error {
+	if err := os.MkdirAll(r.root, filesystem.PermDir); err != nil {
+		return fmt.Errorf("create deployment record directory: %w", err)
+	}
+
+	file, err := os.CreateTemp(r.root, ".record-*")
+	if err != nil {
+		return fmt.Errorf("create temporary deployment record: %w", err)
+	}
+
+	defer func() { _ = os.Remove(file.Name()) }()
+
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+
+	if err = errors.Join(err, file.Close()); err != nil {
+		return fmt.Errorf("write deployment record: %w", err)
+	}
+
+	if err = os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("publish deployment record: %w", err)
+	}
+
+	return nil
+}
+
+func (r DeploymentRecords) remove(contextName, stack string) error {
+	if !r.enabled() {
+		return nil
+	}
+
+	if err := os.Remove(r.path(contextName, stack)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove deployment record: %w", err)
+	}
+
+	return nil
+}
+
+func (r DeploymentRecords) load(contextName, stack string) (DeploymentRecord, bool) {
+	if !r.enabled() {
+		return DeploymentRecord{}, false
+	}
+
+	record, err := readDeploymentRecord(r.path(contextName, stack))
+
+	return record, err == nil
+}
+
+func readDeploymentRecord(path string) (DeploymentRecord, error) {
+	data, err := os.ReadFile(path) // #nosec G304: the path is a hashed file name in the data mount.
+	if err != nil {
+		return DeploymentRecord{}, err
+	}
+
+	var record DeploymentRecord
+	if err = json.Unmarshal(data, &record); err != nil {
+		return DeploymentRecord{}, fmt.Errorf("decode deployment record: %w", err)
+	}
+
+	if !record.valid() {
+		return DeploymentRecord{}, errors.New("deployment record is incomplete or has an unknown version")
+	}
+
+	return record, nil
+}
+
+// List returns the records of all stacks in a Docker context. It skips records that it cannot use.
+func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) {
+	if !r.enabled() {
+		return nil, nil
+	}
+
+	entries, err := os.ReadDir(r.root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("list deployment records: %w", err)
+	}
+
+	var records []DeploymentRecord
+
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != deploymentRecordSuffix {
+			continue
+		}
+
+		record, err := readDeploymentRecord(filepath.Join(r.root, entry.Name()))
+		if err != nil {
+			slog.Default().Warn("ignoring unusable deployment record", slog.String("file", entry.Name()), logger.ErrAttr(err))
+
+			continue
+		}
+
+		if record.Context == NormalizeContextName(contextName) {
+			records = append(records, record)
+		}
+	}
+
+	return records, nil
+}
+
+// recordDeployment stores the deployment that just succeeded. The caller must hold the stack lock.
+func recordDeployment(req runtimeDeployRequest) {
+	records := NewDeploymentRecords(req.request.ComposeLoad.DataMountPath)
+	deployConfig := req.request.DeployConfig
+
+	services := slices.Sorted(maps.Keys(req.project.Services))
+	if len(services) == 0 {
+		return
+	}
+
+	err := records.save(deploymentStateRepositoryKey(req.request), deployConfig.Context, deployConfig.Name,
+		req.project.Services[services[0]].CustomLabels)
+	if err == nil {
+		return
+	}
+
+	// The previous record must not describe this deployment.
+	err = errors.Join(err, records.remove(deployConfig.Context, deployConfig.Name))
+	req.stackLog.Warn("failed to store the deployed revision, after a restart it is read from the container labels", logger.ErrAttr(err))
+}
+
+// ConfirmDeployment updates the record of a Compose stack that a deployment run found unchanged. This adds the record
+// of a stack that a version without records deployed, and keeps the record current after the containers were
+// recreated, for example with new certificates. The caller must hold the stack lock.
+func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack string, state LatestServiceStatus) error {
+	commit := state.deploymentCommitSHA
+	if !r.enabled() || commit == "" || len(state.deploymentLabels) == 0 {
+		return nil
+	}
+
+	labels := map[string]string(state.deploymentLabels)
+	current := DeploymentRecord{Labels: labels}
+
+	if record, ok := r.load(contextName, stack); ok && record.Labels[DocoCDLabels.Deployment.CommitSHA] == commit {
+		if !current.timestamp().After(record.timestamp()) {
+			return nil
+		}
+
+		labels = maps.Clone(record.Labels)
+		labels[DocoCDLabels.Deployment.Timestamp] = current.Labels[DocoCDLabels.Deployment.Timestamp]
+	} else if labels[DocoCDLabels.Deployment.CommitSHA] != commit {
+		return nil
+	}
+
+	return r.save(normalizeRepositoryForLabelMatch(repository), contextName, stack, labels)
+}

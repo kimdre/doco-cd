@@ -1,0 +1,291 @@
+package docker
+
+import (
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/swarm"
+
+	"github.com/kimdre/doco-cd/internal/config/deploy"
+	"github.com/kimdre/doco-cd/internal/filesystem"
+)
+
+const (
+	recordTestRepository = "example.com/owner/repo"
+	recordTestOlder      = "2025-01-01T10:00:00Z"
+	recordTestNewer      = "2025-01-02T10:00:00.5Z"
+)
+
+func saveTestRecord(t *testing.T, records DeploymentRecords, contextName, stack, timestamp, commit string) {
+	t.Helper()
+
+	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeploymentRecords(t *testing.T) {
+	t.Parallel()
+
+	dataMountPath := t.TempDir()
+	records := NewDeploymentRecords(dataMountPath)
+
+	if got, err := records.List(""); err != nil || len(got) != 0 {
+		t.Fatalf("List() without records = %+v, %v", got, err)
+	}
+
+	saveTestRecord(t, records, "default", "app", recordTestOlder, "old")
+	saveTestRecord(t, records, "", "app", recordTestNewer, "new")
+	saveTestRecord(t, records, "remote", "app", recordTestNewer, "remote")
+
+	root := filepath.Join(dataMountPath, deploymentRecordDir)
+	for name, content := range map[string]string{
+		"corrupt.json": "{",
+		"future.json":  `{"version":2,"stack":"future"}`,
+		".record-1":    "partial",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), filesystem.PermOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for contextName, want := range map[string]string{"": "new", "default": "new", "remote": "remote"} {
+		got, err := records.List(contextName)
+		if err != nil || len(got) != 1 || got[0].Labels[DocoCDLabels.Deployment.CommitSHA] != want {
+			t.Errorf("List(%q) = %+v, %v, want one record of %s", contextName, got, err, want)
+		}
+	}
+
+	info, err := os.Stat(records.path("", "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("record mode = %v, want 0600", info.Mode().Perm())
+	}
+
+	labels := deployedStackLabels("app", "web", recordTestNewer, "")
+	if err = records.save(recordTestRepository, "", "app", labels); err == nil {
+		t.Error("save() without a revision must fail")
+	}
+
+	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels); err != nil {
+		t.Errorf("save() without a data mount = %v", err)
+	}
+}
+
+func TestRecordDeployment(t *testing.T) {
+	t.Parallel()
+
+	request := func(dataMountPath string) runtimeDeployRequest {
+		return runtimeDeployRequest{
+			request: DeployRequest{
+				RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
+				ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
+			},
+			project: &types.Project{Name: "app", Services: types.Services{
+				"web": {Name: "web", CustomLabels: deployedStackLabels("app", "web", recordTestNewer, "new", "secret", "value")},
+			}},
+			stackLog: slog.New(slog.DiscardHandler),
+		}
+	}
+
+	t.Run("stores the deployment labels", func(t *testing.T) {
+		t.Parallel()
+
+		dataMountPath := t.TempDir()
+		recordDeployment(request(dataMountPath))
+
+		record, ok := NewDeploymentRecords(dataMountPath).load("", "app")
+		if !ok || record.Repository != recordTestRepository || record.Labels[DocoCDLabels.Deployment.CommitSHA] != "new" {
+			t.Fatalf("record = %+v, %t", record, ok)
+		}
+
+		if _, ok = record.Labels["secret"]; ok {
+			t.Error("the record contains a label that does not describe the deployment")
+		}
+	})
+
+	t.Run("removes the previous record on failure", func(t *testing.T) {
+		t.Parallel()
+
+		dataMountPath := t.TempDir()
+		records := NewDeploymentRecords(dataMountPath)
+		saveTestRecord(t, records, "", "app", recordTestOlder, "old")
+
+		req := request(dataMountPath)
+		req.project.Services["web"].CustomLabels[DocoCDLabels.Deployment.CommitSHA] = ""
+		recordDeployment(req)
+
+		if record, ok := records.load("", "app"); ok {
+			t.Fatalf("record = %+v, want none", record)
+		}
+	})
+}
+
+func TestConfirmDeployment(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// recordCommit and recordTimestamp describe the existing record.
+		recordCommit, recordTimestamp string
+		// deployed is the commit that the deployment run compared the stack with.
+		deployed                      string
+		labelsCommit, labelsTimestamp string
+		wantCommit, wantTimestamp     string
+	}{
+		{
+			name: "no record", deployed: "a", labelsCommit: "a", labelsTimestamp: recordTestOlder,
+			wantCommit: "a", wantTimestamp: recordTestOlder,
+		},
+		{
+			name: "no record and older labels", deployed: "b", labelsCommit: "a", labelsTimestamp: recordTestOlder,
+		},
+		{
+			name: "record is newer than the labels", recordCommit: "b", recordTimestamp: recordTestNewer, deployed: "b",
+			labelsCommit: "a", labelsTimestamp: recordTestOlder, wantCommit: "b", wantTimestamp: recordTestNewer,
+		},
+		{
+			name: "containers recreated with old labels", recordCommit: "b", recordTimestamp: recordTestOlder, deployed: "b",
+			labelsCommit: "a", labelsTimestamp: recordTestNewer, wantCommit: "b", wantTimestamp: recordTestNewer,
+		},
+		{
+			name: "deployed by a version without records", recordCommit: "a", recordTimestamp: recordTestOlder, deployed: "b",
+			labelsCommit: "b", labelsTimestamp: recordTestNewer, wantCommit: "b", wantTimestamp: recordTestNewer,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			records := NewDeploymentRecords(t.TempDir())
+			if tc.recordCommit != "" {
+				saveTestRecord(t, records, "", "app", tc.recordTimestamp, tc.recordCommit)
+			}
+
+			labels := deployedStackLabels("app", "web", tc.labelsTimestamp, tc.labelsCommit)
+			before := maps.Clone(labels)
+
+			err := records.ConfirmDeployment(recordTestRepository, "", "app", LatestServiceStatus{
+				deploymentCommitSHA: tc.deployed, deploymentLabels: labels,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			record, ok := records.load("", "app")
+			if ok != (tc.wantCommit != "") || record.Labels[DocoCDLabels.Deployment.CommitSHA] != tc.wantCommit ||
+				record.Labels[DocoCDLabels.Deployment.Timestamp] != tc.wantTimestamp {
+				t.Errorf("record = %+v, want commit %q at %q", record, tc.wantCommit, tc.wantTimestamp)
+			}
+
+			if !maps.Equal(labels, before) {
+				t.Error("the container labels were changed")
+			}
+		})
+	}
+}
+
+func TestListDeployedStacksUsesRecords(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	saveTestRecord(t, records, "", "removed-service", recordTestNewer, "new")
+	saveTestRecord(t, records, "", "current", recordTestNewer, "new")
+	saveTestRecord(t, records, "", "failed-later", recordTestOlder, "old")
+	saveTestRecord(t, records, "", "swarm", recordTestNewer, "new")
+	saveTestRecord(t, records, "", "gone", recordTestNewer, "new")
+	saveTestRecord(t, records, "remote", "gone", recordTestNewer, "new")
+
+	cli := newDeployedStacksTestCli(t, []container.Summary{
+		{Labels: deployedStackLabels("removed-service", "web", recordTestOlder, "old")},
+		{Labels: deployedStackLabels("current", "web", recordTestNewer, "new")},
+		{Labels: deployedStackLabels("failed-later", "web", recordTestNewer, "new")},
+		{Labels: deployedStackLabels("no-record", "web", recordTestNewer, "new")},
+	}, []swarm.Service{
+		{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{Labels: deployedStackLabels("swarm", "", recordTestOlder, "old")}}},
+	})
+
+	stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: true}, records)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]struct {
+		commit    string
+		confirmed bool
+	}{
+		"removed-service": {"new", true},
+		"current":         {"new", true},
+		"failed-later":    {"new", false},
+		"no-record":       {"new", false},
+		"swarm":           {"old", true},
+	}
+
+	if len(stacks) != len(want) {
+		t.Fatalf("got %d stacks, want %d: %+v", len(stacks), len(want), stacks)
+	}
+
+	for _, stack := range stacks {
+		if got := want[stack.Name]; stack.CommitSHA != got.commit || stack.Confirmed != got.confirmed {
+			t.Errorf("%s = %s, confirmed %t, want %+v", stack.Name, stack.CommitSHA, stack.Confirmed, got)
+		}
+
+		if stack.Name == "removed-service" && stack.ref.WorkingDir != "/data/repo/artifacts/new" {
+			t.Errorf("working directory = %s, want the one of the record", stack.ref.WorkingDir)
+		}
+	}
+
+	for contextName, want := range map[string]bool{"": false, "remote": true} {
+		if _, ok := records.load(contextName, "gone"); ok != want {
+			t.Errorf("record of the removed stack in context %q exists = %t, want %t", contextName, ok, want)
+		}
+	}
+}
+
+func TestRestoreDeployStatus(t *testing.T) {
+	t.Parallel()
+
+	const repository = "example.com/owner/restore-status"
+
+	status := func(stack string) (deployStatus, bool) {
+		return getDeployStatusFromCache(&deployStatusCache, repository, "", stack)
+	}
+
+	setDeployStatusToCache(repository, "", "deployed", deployStatus{CommitSHA: "newer"})
+	t.Cleanup(func() {
+		for _, stack := range []string{"deployed", "recovered"} {
+			deployStatusCache.Delete(getDeployStatusCacheKey(repository, "", stack))
+		}
+	})
+
+	for _, name := range []string{"deployed", "recovered", "unrecorded"} {
+		stack := DeployedStack{Name: name, CommitSHA: "recorded"}
+		if name != "unrecorded" {
+			stack.record = &DeploymentRecord{Repository: repository, Labels: map[string]string{
+				DocoCDLabels.Deployment.ComposeHash: "hash", api.ProjectLabel: name,
+			}}
+		}
+
+		stack.RestoreDeployStatus()
+	}
+
+	if got, _ := status("deployed"); got.CommitSHA != "newer" {
+		t.Errorf("status of a stack that was already deployed = %+v", got)
+	}
+
+	if got, _ := status("recovered"); got != (deployStatus{CommitSHA: "recorded", ComposeHash: "hash"}) {
+		t.Errorf("status of a recovered stack = %+v", got)
+	}
+
+	if got, ok := status("unrecorded"); ok {
+		t.Errorf("status of a stack without a record = %+v", got)
+	}
+}
