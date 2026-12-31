@@ -102,9 +102,15 @@ func (r DeploymentRecords) enabled() bool {
 }
 
 // lock makes reading a record and then replacing or removing it one step. Startup recovery and the end of a self-update
-// do this without the stack lock, and during a self-update two doco-cd processes use the same records.
-func (r DeploymentRecords) lock() func() {
-	return sourcecache.AcquireExclusivePathLock(r.root)
+// do this without the stack lock, and during a self-update two doco-cd processes use the same records. It fails if it
+// cannot exclude another process. The records must then stay unchanged.
+func (r DeploymentRecords) lock() (func(), error) {
+	unlock, err := sourcecache.AcquireRequiredExclusivePathLock(r.root)
+	if err != nil {
+		return nil, fmt.Errorf("lock deployment records: %w", err)
+	}
+
+	return unlock, nil
 }
 
 func (r DeploymentRecords) path(contextName, stack string) string {
@@ -113,16 +119,24 @@ func (r DeploymentRecords) path(contextName, stack string) string {
 	return filepath.Join(r.root, hex.EncodeToString(sum[:])+deploymentRecordSuffix)
 }
 
-// save replaces the record of a stack with the deployment that labels describe.
+// save replaces the record of a stack with the deployment that labels describe. If it cannot store the new record, it
+// removes the previous one, which does not describe this deployment.
 func (r DeploymentRecords) save(repository, contextName, stack string, labels map[string]string) error {
 	if !r.enabled() {
 		return nil
 	}
 
-	unlock := r.lock()
+	unlock, err := r.lock()
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
-	return r.saveLocked(repository, contextName, stack, labels)
+	if err = r.saveLocked(repository, contextName, stack, labels); err != nil {
+		return errors.Join(err, r.removeLocked(contextName, stack))
+	}
+
+	return nil
 }
 
 func (r DeploymentRecords) saveLocked(repository, contextName, stack string, labels map[string]string) error {
@@ -182,23 +196,11 @@ func (r DeploymentRecords) write(path string, data []byte) error {
 	return nil
 }
 
-func (r DeploymentRecords) remove(contextName, stack string) error {
-	if !r.enabled() {
-		return nil
-	}
-
-	unlock := r.lock()
-	defer unlock()
-
-	return r.removeLocked(contextName, stack)
-}
-
 // removeUnchanged removes a record unless another deployment has replaced it.
 func (r DeploymentRecords) removeUnchanged(record DeploymentRecord) error {
-	// Keep an outdated record rather than remove it without protection from another process.
-	unlock, err := sourcecache.AcquireRequiredExclusivePathLock(r.root)
+	unlock, err := r.lock()
 	if err != nil {
-		return fmt.Errorf("lock deployment records: %w", err)
+		return err
 	}
 	defer unlock()
 
@@ -317,13 +319,9 @@ func recordDeployment(req runtimeDeployRequest) {
 
 	err := records.save(deploymentStateRepositoryKey(req.request), deployConfig.Context, deployConfig.Name,
 		req.project.Services[services[0]].CustomLabels)
-	if err == nil {
-		return
+	if err != nil {
+		req.stackLog.Warn("failed to store the deployed revision, after a restart reconciliation can use an older one", logger.ErrAttr(err))
 	}
-
-	// The previous record must not describe this deployment.
-	err = errors.Join(err, records.remove(deployConfig.Context, deployConfig.Name))
-	req.stackLog.Warn("failed to store the deployed revision, after a restart it is read from the container labels", logger.ErrAttr(err))
 }
 
 // ConfirmDeployment updates the record of a Compose stack that a deployment run found unchanged. This adds the record
@@ -340,24 +338,31 @@ func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack stri
 			labels[DocoCDLabels.Deployment.ComposeHash] == state.deploymentComposeHash
 	}
 
-	unlock := r.lock()
+	unlock, err := r.lock()
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
+	repository = normalizeRepositoryForLabelMatch(repository)
 	labels := map[string]string(state.deploymentLabels)
 	current := DeploymentRecord{Labels: labels}
 
 	if record, ok := r.load(contextName, stack); ok && deployed(record.Labels) {
-		if !current.timestamp().After(record.timestamp()) {
+		newer := current.timestamp().After(record.timestamp())
+		if !newer && record.Repository == repository {
 			return nil
 		}
 
 		labels = maps.Clone(record.Labels)
-		labels[DocoCDLabels.Deployment.Timestamp] = current.Labels[DocoCDLabels.Deployment.Timestamp]
+		if newer {
+			labels[DocoCDLabels.Deployment.Timestamp] = current.Labels[DocoCDLabels.Deployment.Timestamp]
+		}
 	} else if !deployed(labels) {
 		return nil
 	}
 
-	return r.saveLocked(normalizeRepositoryForLabelMatch(repository), contextName, stack, labels)
+	return r.saveLocked(repository, contextName, stack, labels)
 }
 
 // SaveSelfUpdate stores the deployment that a self-update completed. The process that started it stops before it can
@@ -370,7 +375,10 @@ func (r DeploymentRecords) SaveSelfUpdate(update selfupdate.Record) error {
 		return nil
 	}
 
-	unlock := r.lock()
+	unlock, err := r.lock()
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
 	if current, ok := r.load(update.Context, stack); ok &&
@@ -378,7 +386,20 @@ func (r DeploymentRecords) SaveSelfUpdate(update selfupdate.Record) error {
 		return nil
 	}
 
-	repository := normalizeRepositoryForLabelMatch(update.Labels[DocoCDLabels.Source.URL])
+	return r.saveLocked(r.SelfUpdateRepository(update), update.Context, stack, update.Labels)
+}
 
-	return r.saveLocked(repository, update.Context, stack, update.Labels)
+// SelfUpdateRepository returns the repository key of the deploy status cache for a stack that a self-update deployed.
+func (r DeploymentRecords) SelfUpdateRepository(update selfupdate.Record) string {
+	if update.Source.RepoKey != "" {
+		return update.Source.RepoKey
+	}
+
+	// Recreating a stack and older versions do not set the key. The labels only have the repository of
+	// the deploy config, which is not the deployed one if the config sets repository_url.
+	if record, ok := r.load(update.Context, update.Stack); ok && record.Repository != "" {
+		return record.Repository
+	}
+
+	return normalizeRepositoryForLabelMatch(update.Labels[DocoCDLabels.Source.URL])
 }

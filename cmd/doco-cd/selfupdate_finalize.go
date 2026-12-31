@@ -303,10 +303,12 @@ func finalizeAsSuccessor(
 		return fmt.Errorf("%w: %w", errSelfUpdateReportPending, err)
 	}
 
-	docker.RecordDeployStatus(record.Source.RepoName, record.Context, record.Stack, record.Source.CommitSHA, record.Source.ProjectHash)
+	records := docker.NewDeploymentRecords(docker.SelfUpdateConfig().DataMountPath)
 
-	if err := docker.NewDeploymentRecords(docker.SelfUpdateConfig().DataMountPath).SaveSelfUpdate(record); err != nil {
-		log.Warn("self-update: failed to store the deployed revision, after a restart it is read from the container labels", logger.ErrAttr(err))
+	docker.RecordDeployStatus(records.SelfUpdateRepository(record), record.Context, record.Stack, record.Source.CommitSHA, record.Source.ProjectHash)
+
+	if err := records.SaveSelfUpdate(record); err != nil {
+		log.Warn("self-update: failed to store the deployed revision, after a restart reconciliation can use an older one", logger.ErrAttr(err))
 	}
 
 	if err := store.ClearPoison(record.Context, record.Stack); err != nil {

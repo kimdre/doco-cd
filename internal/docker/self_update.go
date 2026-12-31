@@ -56,6 +56,7 @@ func SelfUpdateConfig() SelfUpdateOptions {
 // deployment it did not run itself.
 type SelfDeployInput struct {
 	RepoName       string
+	RepoKey        string // repository key of the deploy status cache
 	SourceURL      string
 	FullName       string
 	SourceType     string

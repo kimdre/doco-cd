@@ -84,7 +84,9 @@ type ContainerRef struct {
 // SourceInfo carries everything the successor needs to report the deploy that
 // it did not itself run.
 type SourceInfo struct {
-	RepoName     string `json:"repo_name"`
+	RepoName string `json:"repo_name"`
+	// RepoKey is the repository key of the deploy status cache. Records of older versions do not have it.
+	RepoKey      string `json:"repo_key,omitempty"`
 	SourceURL    string `json:"source_url"`
 	FullName     string `json:"full_name"`
 	SourceType   string `json:"source_type"`
