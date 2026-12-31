@@ -1,10 +1,12 @@
 package docker
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/filesystem"
 	"github.com/kimdre/doco-cd/internal/git"
+	"github.com/kimdre/doco-cd/internal/source/store"
 	"github.com/kimdre/doco-cd/internal/test"
 )
 
@@ -184,6 +187,139 @@ func TestRecreateUsesLastDeployedRevision(t *testing.T) {
 
 			if after := s.stack.ServiceContainerID(t.Context(), t, "app"); after == before {
 				t.Error("app was not recreated")
+			}
+		})
+	}
+}
+
+// TestRecreateWithDeploymentRepository verifies that the deployed revision is looked up in the repository that
+// repository_url deploys and not in the source of the deploy config.
+func TestRecreateWithDeploymentRepository(t *testing.T) {
+	const (
+		configRevision = "1111111111111111111111111111111111111111"
+		oldRevision    = "2222222222222222222222222222222222222222"
+		newRevision    = "3333333333333333333333333333333333333333"
+		deploymentURL  = "https://example.com/owner/app"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		sourceType config.SourceType
+		sourceURL  string
+		revision   string // revision of the deploy config
+		unrecorded bool
+		// missing removes the artifact of the deployed revision.
+		missing bool
+	}{
+		{name: "git config", sourceType: config.SourceTypeGit, sourceURL: "https://example.com/owner/config", revision: configRevision},
+		{name: "git config without a record", sourceType: config.SourceTypeGit, sourceURL: "https://example.com/owner/config", revision: configRevision, unrecorded: true},
+		{name: "oci config", sourceType: config.SourceTypeOCI, sourceURL: "registry.example.com/owner/config:latest", revision: "sha256:" + strings.Repeat("a", 64)},
+		{name: "missing artifact", sourceType: config.SourceTypeGit, sourceURL: "https://example.com/owner/config", revision: configRevision, missing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stackName := test.ConvertTestName(t.Name())
+			dataMountPath := t.TempDir()
+
+			publish := func(repository, revision string, files map[string]string) string {
+				artifact := filepath.Join(dataMountPath, repository, store.ArtifactsSubdir, store.ArtifactDirName(store.Revision(revision)))
+				if err := os.MkdirAll(artifact, filesystem.PermDir); err != nil {
+					t.Fatal(err)
+				}
+
+				for name, content := range files {
+					createComposeFile(t, filepath.Join(artifact, name), content)
+				}
+
+				return artifact
+			}
+
+			configArtifact := publish(scheduledSourceRepoName(tc.sourceURL, tc.sourceType), tc.revision, map[string]string{
+				".doco-cd.yml": fmt.Sprintf("name: %s\nrepository_url: %s\nreference: main\n", stackName, deploymentURL),
+			})
+
+			// The last deployment removed a service, so only its record has the new revision.
+			var labels map[string]string
+
+			deployRevision := func(revision, timestamp, compose string) *test.ComposeStack {
+				artifact := publish(git.GetRepoName(deploymentURL), revision, map[string]string{"compose.yaml": compose})
+				labels = map[string]string{
+					DocoCDLabels.Deployment.Name:         stackName,
+					DocoCDLabels.Deployment.Timestamp:    timestamp,
+					DocoCDLabels.Deployment.TargetRef:    "main",
+					DocoCDLabels.Deployment.CommitSHA:    revision,
+					DocoCDLabels.Deployment.WorkingDir:   artifact,
+					DocoCDLabels.Source.Type:             string(tc.sourceType),
+					DocoCDLabels.Source.Name:             "owner/config",
+					DocoCDLabels.Source.URL:              tc.sourceURL,
+					DocoCDLabels.Source.ConfigRevision:   tc.revision,
+					DocoCDLabels.Source.ConfigWorkingDir: configArtifact,
+				}
+
+				return test.ComposeUp(t.Context(), t, test.WithFile(filepath.Join(artifact, "compose.yaml")),
+					test.WithName(stackName), test.WithCustomLabel(labels))
+			}
+
+			want := map[string]string{"app": oldRevision, "other": oldRevision}
+			stack := deployRevision(oldRevision, "2026-01-01T00:00:00Z", revisionTestApp+revisionTestOther)
+
+			if !tc.unrecorded {
+				want = map[string]string{"app": newRevision}
+				stack = deployRevision(newRevision, "2026-01-02T00:00:00Z", revisionTestApp)
+
+				recorded := maps.Clone(labels)
+				recorded[api.ProjectLabel] = stackName
+				recorded[api.ServiceLabel] = "app"
+				recorded[api.WorkingDirLabel] = labels[DocoCDLabels.Deployment.WorkingDir]
+				recorded[api.ConfigFilesLabel] = filepath.Join(labels[DocoCDLabels.Deployment.WorkingDir], "compose.yaml")
+
+				if err := NewDeploymentRecords(dataMountPath).save(git.GetRepoName(deploymentURL), "", stackName, recorded); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if tc.missing {
+				if err := os.RemoveAll(labels[DocoCDLabels.Deployment.WorkingDir]); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := RecreateProject(t.Context(), "", stack.DockerCli, stackName, "", 30*time.Second, nil, ScheduledComposeOptions{
+				ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath}, DeployConfigBaseDir: "/",
+			})
+			if tc.missing {
+				if !errors.Is(err, ErrComposeSourceRevisionConflict) {
+					t.Fatalf("RecreateProject() error = %v, want ErrComposeSourceRevisionConflict", err)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			containers, err := GetProjectContainers(t.Context(), stack.DockerCli, stackName)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := make(map[string]string, len(containers))
+			for _, c := range containers {
+				got[c.Service] = c.Labels[DocoCDLabels.Deployment.CommitSHA]
+
+				// The next reload needs the source of the deploy config.
+				if c.Labels[DocoCDLabels.Source.URL] != tc.sourceURL || c.Labels[DocoCDLabels.Source.Type] != string(tc.sourceType) ||
+					c.Labels[DocoCDLabels.Source.ConfigRevision] != tc.revision {
+					t.Errorf("source labels of %s = %v", c.Service, c.Labels)
+				}
+
+				if c.Labels[DocoCDLabels.Deployment.Trigger] != "api.recreate" {
+					t.Errorf("%s was not recreated", c.Service)
+				}
+			}
+
+			if !maps.Equal(got, want) {
+				t.Errorf("services = %v, want %v", got, want)
 			}
 		})
 	}

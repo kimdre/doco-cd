@@ -516,7 +516,14 @@ func recreateManagedProject(
 		defer unlockArtifact()
 	}
 
-	if err := validateManagedRecreateRevision(ref, labels, sourceRepoPath, sourceType); err != nil {
+	deploymentStore, deploymentType := sourceRepoPath, sourceType
+	if _, path, found := artifactAndStoreFromWorkingDir(ref.WorkingDir, opts.ComposeLoad.DataMountPath); found &&
+		filepath.Clean(path) != filepath.Clean(sourceRepoPath) {
+		// The deploy config sets repository_url, which is always a Git repository.
+		deploymentStore, deploymentType = path, config.SourceTypeGit
+	}
+
+	if err := validateManagedRecreateRevision(ref, labels, deploymentStore, deploymentType); err != nil {
 		return err
 	}
 
@@ -702,7 +709,7 @@ func migrateLegacyRecreateRef(
 func validateManagedRecreateRevision(
 	ref composeScheduledServiceRef,
 	labels map[string]string,
-	sourceRepoPath string,
+	deploymentStore string,
 	sourceType config.SourceType,
 ) error {
 	expected := strings.TrimSpace(labels[DocoCDLabels.Deployment.CommitSHA])
@@ -711,11 +718,11 @@ func validateManagedRecreateRevision(
 			ErrComposeSourceRevisionConflict, ref.Project)
 	}
 
-	// sourceRepoPath is a store base directory (holds mirror/ or the OCI pull cache, plus artifacts/<revision>),
+	// deploymentStore is a store base directory (holds mirror/ or the OCI pull cache, plus artifacts/<revision>),
 	// not a checked-out working tree - the expected revision is still cached only if it was published as its own artifact.
 	switch sourceType {
 	case config.SourceTypeGit:
-		gitStore, err := store.NewGitStore(store.GitStoreOptions{CloneURL: ref.RepositoryURL, BaseDir: sourceRepoPath})
+		gitStore, err := store.NewGitStore(store.GitStoreOptions{CloneURL: ref.RepositoryURL, BaseDir: deploymentStore})
 		if err != nil {
 			return fmt.Errorf("%w: cannot verify cached Git source for project %s: %v",
 				ErrComposeSourceRevisionConflict, ref.Project, err)
@@ -728,7 +735,7 @@ func validateManagedRecreateRevision(
 			return nil
 		}
 	case config.SourceTypeOCI:
-		ociStore, err := store.NewOCIStore(store.OCIStoreOptions{ArtifactRef: ref.RepositoryURL, BaseDir: sourceRepoPath})
+		ociStore, err := store.NewOCIStore(store.OCIStoreOptions{ArtifactRef: ref.RepositoryURL, BaseDir: deploymentStore})
 		if err != nil {
 			return fmt.Errorf("%w: cannot verify cached OCI source for project %s: %v",
 				ErrComposeSourceRevisionConflict, ref.Project, err)
