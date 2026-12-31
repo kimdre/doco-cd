@@ -1,0 +1,12 @@
+services:
+  app:
+    image: alpine:3.22
+    restart: unless-stopped
+    init: true
+    environment:
+      DELAY: "1"
+    command: ["sh", "-c", "sleep $$DELAY; touch /ready; sleep 3600"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/ready"]
+      interval: 1s
+      retries: 90

@@ -340,6 +340,14 @@ func (m *Manager) recordStackCompletion(req DeployRequest, dc *deployConfig.Conf
 	}
 }
 
+// removalRecorder records the removal of an obsolete stack as the result of req. The job of an older revision
+// keeps running until the job of req replaces it, and would otherwise restore the removed stack.
+func (m *Manager) removalRecorder(req DeployRequest, contextName string) func(string) {
+	return func(stackName string) {
+		m.recordStackCompletion(req, &deployConfig.Config{Name: stackName, Context: contextName})
+	}
+}
+
 func (m *Manager) needsPinnedRecovery(req DeployRequest, dc *deployConfig.Config) bool {
 	m.pauses.mu.Lock()
 	defer m.pauses.mu.Unlock()

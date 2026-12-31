@@ -42,18 +42,23 @@ func cleanupObsoleteAutoDiscoveredContainers(ctx context.Context, jobLog *slog.L
 	notifier notification.Sender, allowRemoval func(stackLog *slog.Logger, stackName string) bool,
 ) error {
 	_, err := cleanupObsoleteAutoDiscoveredContainersResult(ctx, jobLog, dockerCli, swarmMode,
-		contextName, req, deployConfigs, notifier, allowRemoval)
+		contextName, req, deployConfigs, notifier, allowRemoval, nil)
 
 	return err
 }
 
+// cleanupObsoleteAutoDiscoveredContainersResult is cleanupObsoleteAutoDiscoveredContainers that also reports
+// whether stacks are left for a later cleanup. onRemoved, if not nil, is called for each removed stack while its
+// deployment lock is still held.
 func cleanupObsoleteAutoDiscoveredContainersResult(ctx context.Context, jobLog *slog.Logger,
 	dockerCli command.Cli, swarmMode bool, contextName string,
 	req DeployRequest, deployConfigs []*deployConfig.Config,
 	notifier notification.Sender, allowRemoval func(stackLog *slog.Logger, stackName string) bool,
+	onRemoved func(stackName string),
 ) (bool, error) {
 	c := newObsoleteStackCleanup(jobLog, dockerCli, swarmMode, contextName, req, deployConfigs)
 	c.allowRemoval = allowRemoval
+	c.onRemoved = onRemoved
 
 	serviceLabels, err := docker.GetAutoDiscoveryServices(ctx, dockerCli.Client(), swarmMode)
 	if err != nil {
@@ -129,6 +134,7 @@ type obsoleteStackCleanup struct {
 	ancestry     *stages.GitAncestryCache
 	pending      bool
 	allowRemoval func(*slog.Logger, string) bool
+	onRemoved    func(string)
 }
 
 func newObsoleteStackCleanup(jobLog *slog.Logger, dockerCli command.Cli, swarmMode bool, contextName string,
@@ -600,6 +606,10 @@ func (c *obsoleteStackCleanup) remove(ctx context.Context, stackLog *slog.Logger
 
 	if len(remaining) > 0 {
 		return fmt.Errorf("obsolete stack %q still has %d workloads after removal", stackName, len(remaining))
+	}
+
+	if c.onRemoved != nil {
+		c.onRemoved(stackName)
 	}
 
 	stackLog.Info("removed obsolete auto-discovered stack")

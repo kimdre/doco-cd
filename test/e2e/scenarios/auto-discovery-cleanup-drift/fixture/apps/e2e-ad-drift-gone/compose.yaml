@@ -1,0 +1,11 @@
+services:
+  web:
+    image: alpine:3.22
+    restart: unless-stopped
+    init: true
+    depends_on: [db]
+    command: ["sleep", "3600"]
+  db:
+    image: alpine:3.22
+    restart: unless-stopped
+    command: ["sh", "-c", "trap 'sleep 3; exit 0' TERM; while :; do sleep 0.2; done"]

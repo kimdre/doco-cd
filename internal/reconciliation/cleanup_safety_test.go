@@ -1,16 +1,25 @@
 package reconciliation
 
 import (
+	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"maps"
+	"slices"
 	"testing"
 
+	"github.com/docker/cli/cli/streams"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/stages"
+	"github.com/kimdre/doco-cd/internal/syncwindow"
+	"github.com/kimdre/doco-cd/internal/test"
 )
 
 func TestCleanupRevisionContains(t *testing.T) {
@@ -197,5 +206,118 @@ func TestStackLockedIsNotUnchangedOutcome(t *testing.T) {
 
 	if isUnchangedOutcome(stages.StackLocked("scheduled job backup")) {
 		t.Fatal("a skipped locked stack was treated as proof of an unchanged deployed state")
+	}
+}
+
+// removalTestClient is a Swarm API client with the services of one stack.
+type removalTestClient struct {
+	client.APIClient
+	services []swarm.Service
+	// keepServices ignores removals, like a service that Docker did not remove yet.
+	keepServices bool
+}
+
+// ClientVersion returns a version without support for secrets and configs.
+func (*removalTestClient) ClientVersion() string { return "1.24" }
+
+func (c *removalTestClient) ServiceList(context.Context, client.ServiceListOptions) (client.ServiceListResult, error) {
+	return client.ServiceListResult{Items: slices.Clone(c.services)}, nil
+}
+
+func (c *removalTestClient) ServiceRemove(context.Context, string, client.ServiceRemoveOptions) (client.ServiceRemoveResult, error) {
+	if !c.keepServices {
+		c.services = nil
+	}
+
+	return client.ServiceRemoveResult{}, nil
+}
+
+func (*removalTestClient) NetworkList(context.Context, client.NetworkListOptions) (client.NetworkListResult, error) {
+	return client.NetworkListResult{}, nil
+}
+
+func (*removalTestClient) TaskList(context.Context, client.TaskListOptions) (client.TaskListResult, error) {
+	return client.TaskListResult{}, nil
+}
+
+type removalTestCLI struct {
+	cleanupTestCLI
+}
+
+func (removalTestCLI) Out() *streams.Out { return streams.NewOut(io.Discard) }
+
+func (removalTestCLI) Err() *streams.Out { return streams.NewOut(io.Discard) }
+
+func TestCleanupRemovalBlocksRecoveryByOlderJob(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name         string
+		keepServices bool
+		wantBlocked  bool
+	}{
+		{name: "removed stack", wantBlocked: true},
+		{name: "incomplete removal", keepServices: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const contextName = "remote"
+
+			stackName := test.ConvertTestName(t.Name())
+			dc := &deployConfig.Config{
+				Name: stackName, Context: contextName,
+				Reconciliation: deployConfig.ReconciliationConfig{Enabled: true},
+			}
+			manager := &Manager{}
+
+			oldReq := cleanupTestRequest()
+			oldReq.DeployConfigs = []*deployConfig.Config{dc}
+			oldReq.pauseGeneration = manager.observePause(oldReq)
+			oldReq.Origin = syncwindow.OriginReconciliation
+			// The older job knows the deployed revision, so only the removal can block it.
+			oldReq.recoveryRevisions = map[string]string{lock.StackKey(contextName, stackName): cleanupTestRevision}
+			rev := &stackRevision{revision: cleanupTestRevision, own: true}
+
+			newReq := cleanupTestRequest()
+			newReq.pauseGeneration = manager.observePause(newReq)
+
+			if err := manager.admitPause(oldReq, dc, rev); err != nil {
+				t.Fatalf("recovery before the removal: %v", err)
+			}
+
+			stack := cleanupTestStack(stackName, "services/"+stackName, map[string]string{
+				docker.DocoCDLabels.Deployment.AutoDiscoveryConfig: docker.MarshalAutoDiscoveryConfig(
+					deployConfig.AutoDiscoveryConfig{Enabled: true, Delete: true}),
+			})
+			apiClient := &removalTestClient{
+				keepServices: tt.keepServices,
+				services: []swarm.Service{{Spec: swarm.ServiceSpec{
+					Annotations: swarm.Annotations{Name: stackName + "_app", Labels: stack.Labels},
+				}}},
+			}
+
+			_, err := cleanupObsoleteAutoDiscoveredContainersResult(t.Context(), slog.New(slog.DiscardHandler),
+				removalTestCLI{cleanupTestCLI{apiClient: apiClient}}, true, contextName, newReq, nil, nil, nil,
+				manager.removalRecorder(newReq, contextName))
+			if (err != nil) != tt.keepServices {
+				t.Fatalf("cleanup error = %v, want error=%v", err, tt.keepServices)
+			}
+
+			err = manager.admitPause(oldReq, dc, rev)
+			if errors.Is(err, stages.ErrSkipDeployment) != tt.wantBlocked {
+				t.Fatalf("recovery after the cleanup = %v, want blocked=%v", err, tt.wantBlocked)
+			}
+
+			// A later commit can add the stack again.
+			addedReq := cleanupTestRequest()
+			addedReq.DeployConfigs = []*deployConfig.Config{dc}
+			addedReq.pauseGeneration = manager.observePause(addedReq)
+			addedReq.Origin = syncwindow.OriginReconciliation
+
+			if err := manager.admitPause(addedReq, dc, rev); err != nil {
+				t.Fatalf("recovery of the stack added again: %v", err)
+			}
+		})
 	}
 }

@@ -186,7 +186,8 @@ func (m *Manager) cleanupObsolete(ctx context.Context, req DeployRequest, gate *
 		for swarmMode, modeConfigs := range modes {
 			deferred, err := cleanupObsoleteAutoDiscoveredContainersResult(ctx, req.Logger,
 				entry.cli, swarmMode, contextName, cleanupReq,
-				modeConfigs, m.notifier, m.removalPredicate(cleanupReq, contextName, gate))
+				modeConfigs, m.notifier, m.removalPredicate(cleanupReq, contextName, gate),
+				m.removalRecorder(cleanupReq, contextName))
 			pending = pending || deferred
 
 			if err != nil {
