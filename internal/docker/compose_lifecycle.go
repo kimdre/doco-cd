@@ -578,7 +578,7 @@ func recreateManagedProject(
 	deployOpts := composeDeployOptions{ArtifactRoot: artifactRootFromWorkingDir(ref.WorkingDir, deployConfig.WorkingDirectory)}
 
 	if err := deployCompose(ctx, dockerCli, project, &recreateConfig, api.RecreateForce, services, nil, func(string) {},
-		SelfDeployInputFromLabels(labels), deployOpts); err != nil {
+		SelfDeployInputFromLabels(labels, deployConfig), deployOpts); err != nil {
 		return fmt.Errorf("recreate managed compose project %s: %w", ref.Project, err)
 	}
 

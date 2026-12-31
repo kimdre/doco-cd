@@ -427,8 +427,8 @@ func (r DeploymentRecords) SelfUpdateRepository(update selfupdate.Record) string
 		return update.Source.RepoKey
 	}
 
-	// Recreating a stack and older versions do not set the key. The labels only have the repository of
-	// the deploy config, which is not the deployed one if the config sets repository_url.
+	// Older versions do not set the key, and neither does recreating a stack without repository_url. The labels only have
+	// the repository of the deploy config, which is not the deployed one if the config sets repository_url.
 	if record, ok := r.load(update.Context, update.Stack); ok && record.Repository != "" {
 		return record.Repository
 	}

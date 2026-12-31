@@ -143,7 +143,7 @@ func RotateProjectCertificates(
 	deployOpts := composeDeployOptions{ArtifactRoot: artifactRootFromWorkingDir(ref.WorkingDir, deployConfig.WorkingDirectory)}
 
 	if err = deployCompose(ctx, dockerCli, selectedProject, deployConfig, api.RecreateForce, serviceNames, nil, func(string) {},
-		SelfDeployInputFromLabels(labels), deployOpts); err != nil {
+		SelfDeployInputFromLabels(labels, deployConfig), deployOpts); err != nil {
 		return fmt.Errorf("redeploy project %s for cert rotation: %w", ref.Project, err)
 	}
 

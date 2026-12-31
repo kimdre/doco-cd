@@ -16,6 +16,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/filesystem"
 	"github.com/kimdre/doco-cd/internal/git"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/source/store"
 	"github.com/kimdre/doco-cd/internal/test"
 )
@@ -320,6 +321,116 @@ func TestRecreateWithDeploymentRepository(t *testing.T) {
 
 			if !maps.Equal(got, want) {
 				t.Errorf("services = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestSelfUpdateByRecreationUsesDeploymentRepository verifies that doco-cd restores the deploy status of its own stack
+// under the repository that repository_url deploys, also if no record from a previous deployment names it.
+func TestSelfUpdateByRecreationUsesDeploymentRepository(t *testing.T) {
+	const (
+		revision         = "1111111111111111111111111111111111111111"
+		configRepository = "example.com/owner/config"
+		deployRepository = "example.com/owner/app"
+	)
+
+	provider := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, time.Now().Add(48*time.Hour))}, nil)
+
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, *test.ComposeStack, map[string]string, ScheduledComposeOptions) error
+	}{
+		{name: "recreate", run: func(t *testing.T, stack *test.ComposeStack, _ map[string]string, opts ScheduledComposeOptions) error {
+			return RecreateProject(t.Context(), "", stack.DockerCli, stack.Name, "", 30*time.Second, provider, opts)
+		}},
+		{name: "certificate rotation", run: func(t *testing.T, stack *test.ComposeStack, labels map[string]string, opts ScheduledComposeOptions) error {
+			return RotateProjectCertificates(t.Context(), "", stack.DockerCli, labels, provider, false, CertificateRotationOptions{Scheduled: opts})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stackName := test.ConvertTestName(t.Name())
+			dataMountPath := t.TempDir()
+
+			artifacts := make(map[string]string)
+
+			for repository, file := range map[string][2]string{
+				configRepository: {".doco-cd.yml", fmt.Sprintf(`name: %s
+repository_url: https://%s
+reference: main
+external_secrets:
+  CERT: "pki-role:pki:my-role:app.example.com"
+`, stackName, deployRepository)},
+				deployRepository: {"compose.yaml", revisionTestApp + `    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 1s
+`},
+			} {
+				artifacts[repository] = filepath.Join(dataMountPath, repository, store.ArtifactsSubdir, revision)
+				if err := os.MkdirAll(artifacts[repository], filesystem.PermDir); err != nil {
+					t.Fatal(err)
+				}
+
+				createComposeFile(t, filepath.Join(artifacts[repository], file[0]), file[1])
+			}
+
+			stack := test.ComposeUp(t.Context(), t, test.WithFile(filepath.Join(artifacts[deployRepository], "compose.yaml")),
+				test.WithName(stackName), test.WithCustomLabel(map[string]string{
+					DocoCDLabels.Deployment.Name:         stackName,
+					DocoCDLabels.Deployment.Timestamp:    recordTestOlder,
+					DocoCDLabels.Deployment.TargetRef:    "main",
+					DocoCDLabels.Deployment.CommitSHA:    revision,
+					DocoCDLabels.Deployment.ComposeHash:  "hash",
+					DocoCDLabels.Deployment.WorkingDir:   artifacts[deployRepository],
+					DocoCDLabels.Source.Type:             string(config.SourceTypeGit),
+					DocoCDLabels.Source.Name:             "owner/config",
+					DocoCDLabels.Source.URL:              "https://" + configRepository,
+					DocoCDLabels.Source.ConfigRevision:   revision,
+					DocoCDLabels.Source.ConfigWorkingDir: artifacts[configRepository],
+				}))
+
+			withSelfIdentity(t, stackName, "app")
+
+			opts := SelfUpdateConfig()
+			opts.Identity.ContainerID = stack.ServiceContainerID(t.Context(), t, "app")
+			opts.Store = selfupdate.NewStore(dataMountPath)
+			ConfigureSelfUpdate(opts)
+
+			own, err := stack.DockerCli.Client().ContainerInspect(t.Context(), opts.Identity.ContainerID, client.ContainerInspectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = tc.run(t, stack, own.Container.Config.Labels, ScheduledComposeOptions{
+				ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath}, DeployConfigBaseDir: "/",
+			})
+			if !errors.Is(err, selfupdate.ErrHandover) {
+				t.Fatalf("error = %v, want ErrHandover", err)
+			}
+
+			update, err := opts.Store.Active()
+			if err != nil || update == nil {
+				t.Fatalf("active handover = %v, %v", update, err)
+			}
+
+			// The successor stores the record, and the next start restores the status from it.
+			records := NewDeploymentRecords(dataMountPath)
+			if err = records.SaveSelfUpdate(*update); err != nil {
+				t.Fatal(err)
+			}
+
+			record, ok := records.load("", stackName)
+			if !ok {
+				t.Fatal("record is missing")
+			}
+
+			t.Cleanup(func() { deployStatusCache.Delete(getDeployStatusCacheKey(record.Repository, "", stackName)) })
+			(&DeployedStack{Name: stackName, CommitSHA: revision, record: &record}).RestoreDeployStatus()
+
+			got, ok := getDeployStatusFromCache(&deployStatusCache, deployRepository, "", stackName)
+			if want := (deployStatus{CommitSHA: revision, ComposeHash: "hash"}); !ok || got != want {
+				t.Errorf("status of %s = %+v, %t, want %+v; the record names %s", deployRepository, got, ok, want, record.Repository)
 			}
 		})
 	}
