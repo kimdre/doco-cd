@@ -106,6 +106,7 @@ func deployComposeRuntime(ctx context.Context, req runtimeDeployRequest) error {
 // deployment that was handed over mid-flight.
 func (req runtimeDeployRequest) selfDeployInput() *SelfDeployInput {
 	in := &SelfDeployInput{
+		RepoKey:           deploymentStateRepositoryKey(req.request),
 		SourceURL:         req.request.SourceURL,
 		SourceType:        string(req.request.DeployConfig.Source),
 		Reference:         req.request.DeployConfig.Reference,

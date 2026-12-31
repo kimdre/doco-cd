@@ -120,7 +120,7 @@ func TestListDeployedStacks(t *testing.T) {
 
 	cli := newDeployedStacksTestCli(t, containers, services)
 
-	stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: true})
+	stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: true}, DeploymentRecords{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestListDeployedStacks(t *testing.T) {
 		t.Errorf("unexpected swarm stack: %+v", got)
 	}
 
-	standalone, err := ListDeployedStacks(t.Context(), ContextClient{Name: "remote", Cli: cli})
+	standalone, err := ListDeployedStacks(t.Context(), ContextClient{Name: "remote", Cli: cli}, DeploymentRecords{})
 	if err != nil {
 		t.Fatal(err)
 	}

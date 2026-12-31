@@ -39,6 +39,8 @@ type sourceReferences struct {
 	paths set.Set[string]
 	// repositories are the referenced sources, in the form of the live revision keys (see LiveRevisions).
 	repositories set.Set[string]
+	// dataMount is the data directory in this container, which contains the deployment records.
+	dataMount string
 }
 
 func newSourceReferences(roots ...string) *sourceReferences {
@@ -75,6 +77,7 @@ func collectSourceReferences(ctx context.Context, contexts *docker.ContextRegist
 // them is unavailable.
 func sourceReferencesOf(ctx context.Context, results []docker.ContextClientResult, dataMountSource, dataMountDestination string) (*sourceReferences, error) {
 	refs := newSourceReferences(dataMountSource, dataMountDestination)
+	refs.dataMount = dataMountDestination
 
 	for _, result := range results {
 		if result.Err != nil {
@@ -85,7 +88,7 @@ func sourceReferencesOf(ctx context.Context, results []docker.ContextClientResul
 			return nil, fmt.Errorf("inspect docker context %s: missing client", result.DisplayName())
 		}
 
-		if err := refs.addContext(ctx, result.Cli.Client(), result.SwarmMode); err != nil {
+		if err := refs.addContext(ctx, result.Name, result.Cli.Client(), result.SwarmMode); err != nil {
 			return nil, fmt.Errorf("inspect docker context %s: %w", result.DisplayName(), err)
 		}
 	}
@@ -95,7 +98,8 @@ func sourceReferencesOf(ctx context.Context, results []docker.ContextClientResul
 
 // addContext adds the references of every container of a Docker context, running or not and labeled or not, and in
 // Swarm mode of every service, including its previous specification during a rolling update, and every task.
-func (r *sourceReferences) addContext(ctx context.Context, apiClient sourceReferenceClient, swarmMode bool) error {
+// The deployment records of Compose stacks count as well, see composeDeploymentRecords.
+func (r *sourceReferences) addContext(ctx context.Context, contextName string, apiClient sourceReferenceClient, swarmMode bool) error {
 	volumes := make(map[string][]string)
 
 	containers, err := apiClient.ContainerList(ctx, client.ContainerListOptions{All: true})
@@ -103,8 +107,11 @@ func (r *sourceReferences) addContext(ctx context.Context, apiClient sourceRefer
 		return fmt.Errorf("list containers: %w", err)
 	}
 
+	deployed := make([]map[string]string, 0, len(containers.Items))
+
 	for _, cont := range containers.Items {
 		r.addLabels(cont.Labels)
+		deployed = append(deployed, cont.Labels)
 
 		for _, m := range cont.Mounts {
 			switch m.Type {
@@ -123,6 +130,15 @@ func (r *sourceReferences) addContext(ctx context.Context, apiClient sourceRefer
 				}
 			}
 		}
+	}
+
+	records, err := composeDeploymentRecords(contextName, deployed, r.dataMount)
+	if err != nil {
+		return err
+	}
+
+	for _, labels := range records {
+		r.addLabels(labels)
 	}
 
 	if !swarmMode {

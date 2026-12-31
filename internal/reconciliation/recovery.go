@@ -18,6 +18,8 @@ type RecoveredStack struct {
 	Request DeployRequest
 	// Revision is the deployed revision. Reconciliation restores this revision only.
 	Revision string
+	// Confirmed is set if Revision is known to be the last deployed revision, see deployedStack.recovered.
+	Confirmed bool
 }
 
 // BeginRecovery keeps all listeners inactive until ActivateRecovered. Call it once before accepting deployments.
@@ -85,7 +87,7 @@ func (m *Manager) RegisterRecovered(stacks []RecoveredStack) int {
 
 		j.info.DeployConfigs = append(j.info.DeployConfigs, stack.Config)
 		j.carried[stack.Config] = &request
-		j.deployed[stackKey] = deployedStack{config: stack.Config, request: &request, recovered: true}
+		j.deployed[stackKey] = deployedStack{config: stack.Config, request: &request, recovered: !stack.Confirmed}
 		registered++
 	}
 

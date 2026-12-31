@@ -101,7 +101,7 @@ func TestRecoveryRegisterSkipsFailures(t *testing.T) {
 		return []docker.DeployedStack{
 			{Name: "missing", SourceURL: recoveryTestURL},
 			{Name: "outside", SourceURL: recoveryTestURL},
-			{Name: "app", SourceURL: recoveryTestURL},
+			{Name: "app", SourceURL: recoveryTestURL, Confirmed: true},
 		}, nil
 	}
 	recovery.loadSource = func(_ context.Context, stack docker.DeployedStack, _ []*deploy.Config,
@@ -130,6 +130,10 @@ func TestRecoveryRegisterSkipsFailures(t *testing.T) {
 
 	if len(jobs.stacks) != 1 || jobs.stacks[0].Config.Name != "app" || jobs.stacks[0].Revision != recoveryTestRevision {
 		t.Fatalf("recovered %+v, want only app", jobs.stacks)
+	}
+
+	if !jobs.stacks[0].Confirmed {
+		t.Error("the deployment record of app must confirm its revision")
 	}
 }
 

@@ -748,6 +748,10 @@ func (m *Manager) handleOneDeploy(ctx context.Context, req DeployRequest, deploy
 	if skip, ok := errors.AsType[*stages.SkipError](err); ok && skip.Reason == stages.SkipReasonNoChanges {
 		result.unchangedRevision = strings.TrimSpace(stageMgr.DeployState.DeployedCommit)
 
+		if !req.driftCheck {
+			stageMgr.ConfirmDeployment()
+		}
+
 		if revision := strings.TrimSpace(repository.Revision); revision != "" && result.unchangedRevision == revision {
 			m.recordStackCompletion(req, dc)
 

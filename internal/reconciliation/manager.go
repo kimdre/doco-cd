@@ -851,8 +851,8 @@ func predatesJob(req, job DeployRequest) bool {
 type deployedStack struct {
 	config  *deployConfig.Config
 	request *DeployRequest
-	// recovered is set while the revision is only known from Docker labels. Compose keeps the old labels on
-	// services that a deployment did not change, so the last deployment can be newer than the labels of the
+	// recovered is set while the revision is only known from the labels of Compose containers. Compose keeps the old
+	// labels on services that a deployment did not change, so the last deployment can be newer than the labels of the
 	// remaining containers. A drift check must not restore such a revision. Later jobs inherit the entry until
 	// a deployment or an unchanged stack confirms it.
 	recovered bool

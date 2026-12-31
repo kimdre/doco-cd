@@ -12,3 +12,9 @@ services:
     image: alpine:3.22
     init: true
     command: ["tail", "-f", "/dev/null"]
+  # The second deployment removes this service. It must not come back.
+  extra:
+    image: alpine:3.22
+    init: true
+    restart: unless-stopped
+    command: ["tail", "-f", "/dev/null"]

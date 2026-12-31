@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/logger"
 )
 
 // successfulCommitStatusSummary describes the deployment using the same immutable
@@ -69,4 +70,18 @@ func (s *StageManager) successfulCommitStatusSummary(commitSHA string) string {
 	}
 
 	return b.String()
+}
+
+// ConfirmDeployment stores that the pre-deploy stage found the Compose stack unchanged, so that reconciliation knows
+// its deployed revision after a restart. The caller must hold the stack lock.
+func (s *StageManager) ConfirmDeployment() {
+	if s.Docker.SwarmMode {
+		return
+	}
+
+	err := docker.NewDeploymentRecords(s.AppConfig.DataMountPath).ConfirmDeployment(
+		s.Repository.Name, s.DeployConfig.Context, s.DeployConfig.Name, s.DeployState.deployed)
+	if err != nil {
+		s.Log.Warn("failed to store the deployed revision, after a restart it is read from the container labels", logger.ErrAttr(err))
+	}
 }

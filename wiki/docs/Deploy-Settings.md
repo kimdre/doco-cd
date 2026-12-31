@@ -818,6 +818,8 @@ The following events are supported as reconciliation triggers in Docker (Standal
 When doco-cd starts, it resumes reconciliation for the stacks it deployed before. It does not need a poll or webhook for this.
 doco-cd reads the deployed revision from the labels of the containers and services, and the deployment configuration
 from the source files in the [data mount](App-Settings.md#storage-settings). It does not fetch the source.
+In Docker Standalone, unchanged containers keep the labels of an older deployment. Therefore, doco-cd also stores the labels of
+the last successful deployment of each stack in the `deployment-records` directory of the data mount.
 Until the next deployment, reconciliation restores only the deployed revision, never a newer one.
 
 Polls, webhooks, and reconciliation wait for the scheduler to identify services it stopped for running jobs.
@@ -838,7 +840,7 @@ A stack is not reconciled until its next deployment if:
 doco-cd logs a warning when it finds a stack or context that it cannot recover.
 
 If only some services of a stack failed while doco-cd was not running, a [drift check](#drift-checks) finds them.
-In Docker Swarm mode, it repairs them. In Docker Standalone, it restarts unhealthy containers, but the next deployment restores missing services.
+It repairs them if it knows the last deployed revision. In Docker Standalone, see the [limitations of drift checks](#drift-checks).
 
 The restart counters for `restart_limit` are kept in memory and start again at zero.
 
@@ -864,9 +866,9 @@ Sync windows, `pause`, and services that a scheduled job holds stopped are respe
 !!! note "Limitations"
     - In Docker Standalone, a drift check normally ignores missing services with no restart policy or with `no` or `on-failure`.
       They can be one-time tasks that have finished. With [autostart disabled](#preserve-a-services-running-state), missing containers are recreated but not started.
-    - In Docker Standalone, a drift check restores missing or changed services only after doco-cd deployed the stack or found it unchanged
-      since it started. Unchanged containers keep the labels of an older deployment, so doco-cd cannot know the last deployed revision
-      after a restart. Until then, it logs a warning.
+    - In Docker Standalone, a drift check after a restart needs the stored labels of the last deployment. They are missing if an older
+      doco-cd version deployed the stack, and outdated if a later deployment failed. Until doco-cd deploys the stack or finds it unchanged,
+      a drift check only logs a warning, and an event restores the revision in the container labels, which can be older.
     - In Docker Swarm mode, a drift check detects missing services, changes to the service mode, and changes to replica counts
       unless [another tool controls them](#let-an-external-tool-control-swarm-replicas). It does not detect image changes.
     - A drift check does not repeat a missed `stop`, `kill`, or `oom` event.

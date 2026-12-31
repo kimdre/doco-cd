@@ -4,6 +4,9 @@ package e2e
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,9 +16,9 @@ import (
 )
 
 // TestReconciliationRestartCompose verifies that a restarted doco-cd restores Compose stacks that were
-// stopped while doco-cd was down, that it reacts to new events, and that it does not restore an
-// outdated revision of a single service that was removed while doco-cd was down. No poll runs after the restart,
-// and the source has a newer revision that must not be deployed.
+// stopped while doco-cd was down, that it reacts to new events, and that it restores the last deployed revision of a
+// single service that was removed while doco-cd was down. No poll runs after the restart, and the source has a newer
+// revision that must not be deployed.
 func TestReconciliationRestartCompose(t *testing.T) {
 	requireStandaloneSuite(t)
 	t.Parallel()
@@ -29,9 +32,14 @@ func TestReconciliationRestartCompose(t *testing.T) {
 
 		return err
 	}, func(stack string) {
-		for _, service := range []string{"app", "sibling"} {
+		for _, service := range []string{"app", "sibling", "extra"} {
+			id := h.ComposeContainerID(stack, service)
+			if id == "" {
+				continue // Only the active stack has the extra service.
+			}
+
 			timeout := 0
-			if _, err := h.docker.ContainerStop(h.ctx, h.ComposeContainerID(stack, service), client.ContainerStopOptions{Timeout: &timeout}); err != nil {
+			if _, err := h.docker.ContainerStop(h.ctx, id, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
 				t.Fatalf("stop %s of %s: %v", service, stack, err)
 			}
 		}
@@ -56,8 +64,7 @@ func TestReconciliationRestartSwarm(t *testing.T) {
 }
 
 // testReconciliationRestart restarts doco-cd and then removes the app service of an active and of a paused
-// stack. It then removes the services again while doco-cd is down. Swarm restores them after the restart.
-// Compose waits for the next deployment.
+// stack. It then updates the active stack and removes the services again while doco-cd is down.
 // stopWhileDown is optional and runs for each stack when no daemon is running.
 func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack, service string) string,
 	removeApp func(stack string) error, stopWhileDown func(stack string),
@@ -122,12 +129,36 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		waitDeployed(name, "")
 	}
 
+	if h.remoteDocker == nil {
+		// An older doco-cd version leaves no deployment record. A run that finds the stack unchanged must add it.
+		record := fmt.Sprintf(`grep -l '"stack":"%s"' /data/deployment-records/*.json`, stack)
+		h.ModifyDataVolume("rm $(" + record + ")")
+		deploy()
+
+		if !strings.Contains(h.inspectDataVolume(record), ".json") {
+			t.Fatalf("no deployment record of %s after an unchanged deployment", stack)
+		}
+	}
+
 	h.ReplaceInWorktree(".doco-cd.yml", "pause: false", "pause: true")
 	h.ReplaceInWorktree("paused/compose.yaml", `VERSION: "1"`, `VERSION: "2"`)
 	h.RepoPush("pause the second stack and update it")
 	deploy()
 
 	h.ReplaceInWorktree("app/compose.yaml", `VERSION: "1"`, `VERSION: "2"`)
+
+	if h.remoteDocker == nil {
+		path := filepath.Join("app", "compose.yaml")
+
+		compose, err := os.ReadFile(filepath.Join(h.worktree, path)) // #nosec G304: path comes from the test worktree.
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, extra, _ := strings.Cut(string(compose), "  # The second deployment removes this service.")
+		h.ReplaceInWorktree(path, "  # The second deployment removes this service."+extra, "")
+	}
+
 	h.RepoPush("update that is not deployed")
 
 	h.KillAndRestartDaemon(func() {
@@ -163,14 +194,13 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 	}
 
 	// Compose does not update the labels of the unchanged sibling, so they describe an older revision than this
-	// deployment. Swarm updates the labels of all services.
-	outdatedLabels := h.remoteDocker == nil
-	if outdatedLabels {
-		previousID := containerID(stack, "app")
+	// deployment. Restoring that revision would downgrade the app service and bring the extra service back.
+	previousID := containerID(stack, "app")
 
-		deploy()
-		waitVersion(stack, previousID, "2")
-	}
+	deploy()
+	waitVersion(stack, previousID, "2")
+
+	versions := map[string]string{stack: "2", stack + "-paused": "1"}
 
 	// The other service keeps running, so only a comparison with the deployed revision finds the missing one.
 	siblings, removed := make(map[string]string), make(map[string]string)
@@ -192,22 +222,22 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		time.Sleep(20 * time.Second)
 	})
 
-	if outdatedLabels {
-		// Restoring the revision in the labels would downgrade the app service to version 1.
-		for _, name := range stacks {
-			h.WaitForLogLineAfter(0, time.Minute, "waiting for the next deployment to restore them", `"stack":"`+name+`"`)
+	for _, name := range stacks {
+		restoredID := waitVersion(name, removed[name], versions[name])
 
-			if id := containerID(name, "app"); id != "" {
-				t.Fatalf("app container of %s = %s, want none before the next deployment", name, id)
-			}
+		// The deployment waits for the restored container to become ready, so do not remove it too early.
+		h.WaitForLogLineAfter(0, time.Minute, "completed stage: cleanup", `"stack":"`+name+`"`)
+
+		// An event must restore the same revision as the comparison at startup.
+		if err := removeApp(name); err != nil {
+			t.Fatalf("remove app of %s: %v", name, err)
 		}
 
-		deploy()
-		waitVersion(stack, removed[stack], "2")
-	} else {
-		for _, name := range stacks {
-			waitDeployed(name, removed[name])
-		}
+		waitVersion(name, restoredID, versions[name])
+	}
+
+	if id := containerID(stack, "extra"); id != "" {
+		t.Fatalf("extra container of %s = %s, want none because the last deployment removed the service", stack, id)
 	}
 
 	for _, name := range stacks {

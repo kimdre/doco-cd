@@ -47,6 +47,11 @@ func RecordDeployStatus(repoName, contextName, stack, commitSHA, composeHash str
 	setDeployStatusToCache(repoName, contextName, stack, deployStatus{CommitSHA: commitSHA, ComposeHash: composeHash})
 }
 
+// restoreDeployStatus sets the deploy status of a previous process unless this process already deployed the stack.
+func restoreDeployStatus(repoName, contextName, stack string, status deployStatus) {
+	deployStatusCache.LoadOrStore(getDeployStatusCacheKey(repoName, contextName, stack), status)
+}
+
 func setDeployStatusToCache(repoName, contextName, deployName string, status deployStatus) {
 	deployStatusCache.Store(getDeployStatusCacheKey(repoName, contextName, deployName), status)
 }

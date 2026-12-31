@@ -48,6 +48,8 @@ type ServiceStatus struct {
 type LatestServiceStatus struct {
 	deploymentCommitSHA   string
 	deploymentComposeHash string
+	// deploymentLabels are the container or service labels with the newest deployment timestamp.
+	deploymentLabels Labels
 
 	DeployedStatus map[Service]ServiceStatus
 }
@@ -204,6 +206,8 @@ func getLatestServiceStatus(cacheMap *sync.Map, statusMap map[Service]ServiceSta
 			latestLabels = labels
 		}
 	}
+
+	ret.deploymentLabels = latestLabels
 
 	cache, ok := getDeployStatusFromCache(cacheMap, normalizeRepositoryForLabelMatch(repository), contextName, deployName)
 	if ok {

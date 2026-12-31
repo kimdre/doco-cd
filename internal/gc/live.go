@@ -28,7 +28,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/kimdre/doco-cd/internal/common/types/set"
@@ -118,7 +120,18 @@ func addLiveRevisions(
 		return fmt.Errorf("list deployed sources in context %s: %w", result.DisplayName(), err)
 	}
 
-	for _, labels := range services {
+	deployed := slices.Collect(maps.Values(services))
+
+	if !swarmMode {
+		records, err := composeDeploymentRecords(result.Name, deployed, dataMountDestination)
+		if err != nil {
+			return fmt.Errorf("list deployment records in context %s: %w", result.DisplayName(), err)
+		}
+
+		deployed = append(deployed, records...)
+	}
+
+	for _, labels := range deployed {
 		get := docker.Labels(labels).Get
 
 		repoName, ok := get(docker.DocoCDLabels.Source.Name)
@@ -189,6 +202,30 @@ func addLiveRevisions(
 	}
 
 	return nil
+}
+
+// composeDeploymentRecords returns the labels of the last deployment of each Compose stack in services. No container has
+// these labels if the deployment only removed a service, but reconciliation still needs its artifacts after a restart.
+func composeDeploymentRecords(contextName string, services []map[string]string, dataMountDestination string) ([]map[string]string, error) {
+	records, err := docker.NewDeploymentRecords(dataMountDestination).List(contextName)
+	if err != nil {
+		return nil, err
+	}
+
+	stacks := set.New[string]()
+	for _, labels := range services {
+		stacks.Add(labels[docker.DocoCDLabels.Deployment.Name])
+	}
+
+	var result []map[string]string
+
+	for _, record := range records {
+		if stacks.Contains(record.Stack) {
+			result = append(result, record.Labels)
+		}
+	}
+
+	return result, nil
 }
 
 func repositoryFromSourceLabels(labels map[string]string) string {

@@ -261,6 +261,7 @@ type DeploymentState struct {
 	modeMigrationNeeded  bool
 	DeployedCommit       string // previously-deployed commit SHA, carried to post-deploy for the changelog
 	latestCommit         string // current commit SHA, resolved during pre-deploy for reuse by deploy
+	deployed             docker.LatestServiceStatus
 }
 
 // changedServiceNames flattens the detected changes and image digest drifts into a unique list of service names.
