@@ -230,6 +230,35 @@ func (r DeploymentRecords) load(contextName, stack string) (DeploymentRecord, bo
 	return record, err == nil
 }
 
+// latestLabels returns labels with the deployment labels of the last successful deployment of the stack.
+// It returns labels unchanged if they are newer than the record or if there is no usable record. It fails if it cannot
+// read the file, because labels can then describe an older revision.
+func (r DeploymentRecords) latestLabels(contextName string, labels map[string]string) (map[string]string, error) {
+	stack := strings.TrimSpace(labels[DocoCDLabels.Deployment.Name])
+	if !r.enabled() || stack == "" {
+		return labels, nil
+	}
+
+	record, err := readDeploymentRecord(r.path(contextName, stack))
+	if pathErr := new(fs.PathError); errors.As(err, &pathErr) && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read deployment record: %w", err)
+	}
+
+	// The record is empty if it is missing or has invalid content.
+	if record.Stack == "" || (DeploymentRecord{Labels: labels}).timestamp().After(record.timestamp()) {
+		return labels, nil
+	}
+
+	latest := maps.Clone(labels)
+	for _, key := range deploymentRecordLabels {
+		delete(latest, key)
+	}
+
+	maps.Copy(latest, record.Labels)
+
+	return latest, nil
+}
+
 func readDeploymentRecord(path string) (DeploymentRecord, error) {
 	data, err := os.ReadFile(path) // #nosec G304: the path is a hashed file name in the data mount.
 	if err != nil {

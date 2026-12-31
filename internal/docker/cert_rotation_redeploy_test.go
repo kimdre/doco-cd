@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
 
 	"github.com/kimdre/doco-cd/internal/config"
@@ -65,12 +66,18 @@ func TestRotateProjectCertificates_PauseAdmission(t *testing.T) {
 				defer releaseStack()
 
 				// Any secret access or Docker mutation panics through the nil interfaces.
+				// Only an admitted Compose rotation reads the containers of the project.
+				var dockerCli command.Cli
+				if !swarmMode && admission != "paused" {
+					dockerCli = newDeployedStacksTestCli(t, nil, nil)
+				}
+
 				// Missing source metadata distinguishes admitted rotations from paused ones.
 				provider := struct{ secretprovider.SecretProvider }{}
 				done := make(chan error, 1)
 
 				go func() {
-					done <- RotateProjectCertificates(t.Context(), contextName, nil, labels, provider, swarmMode, opts)
+					done <- RotateProjectCertificates(t.Context(), contextName, dockerCli, labels, provider, swarmMode, opts)
 				}()
 
 				select {

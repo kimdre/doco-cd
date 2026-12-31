@@ -81,6 +81,16 @@ func RotateProjectCertificates(
 		return ErrCertificateRotationPaused
 	}
 
+	labels, err = certRotationLabels(ctx, contextName, dockerCli, ref.Project, labels, opts)
+	if err != nil {
+		return err
+	}
+
+	ref, err = composeScheduledServiceRefFromLabels(labels)
+	if err != nil {
+		return fmt.Errorf("parse labels of the last deployment for cert rotation: %w", err)
+	}
+
 	// Lock the same cached-source path source.Prepare/recreateManagedProject use: reloading
 	// the project here decrypts files in place and must not race a concurrent Prepare or
 	// managed-recreate for the same repository.
@@ -137,6 +147,32 @@ func RotateProjectCertificates(
 	}
 
 	return nil
+}
+
+// certRotationLabels returns the labels of the last deployment of a Compose project. The container with the
+// certificate can have the labels of an older revision. Its project does not contain the services that were added
+// since then, so Compose would remove them as orphans. The caller must hold the stack lock.
+func certRotationLabels(ctx context.Context, contextName string, dockerCli command.Cli, project string,
+	labels map[string]string, opts CertificateRotationOptions,
+) (map[string]string, error) {
+	containers, err := GetLabeledContainers(ctx, dockerCli.Client(), api.ProjectLabel, project, true)
+	if err != nil {
+		return nil, fmt.Errorf("list containers of project %s for cert rotation: %w", project, err)
+	}
+
+	summaries := make([]api.ContainerSummary, 0, len(containers))
+
+	for _, cont := range containers {
+		if IsComposeReplica(cont.Labels) {
+			summaries = append(summaries, api.ContainerSummary{Labels: cont.Labels})
+		}
+	}
+
+	if latest := recreateProjectLabels(summaries); latest[DocoCDLabels.Deployment.Name] != "" {
+		labels = latest
+	}
+
+	return NewDeploymentRecords(opts.Scheduled.ComposeLoad.DataMountPath).latestLabels(contextName, labels)
 }
 
 // rotateSwarmProjectCertificates reissues certificates for a Docker Swarm deployment and

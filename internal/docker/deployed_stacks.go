@@ -189,7 +189,8 @@ func (c *deployedStackCollector) applyRecord(record DeploymentRecord) bool {
 	}
 
 	stack := c.newStack(record.Labels, ref, false)
-	if known.timestamp.After(stack.timestamp) {
+	// Containers that were recreated from the recorded deployment have a newer timestamp, but the same revision.
+	if known.timestamp.After(stack.timestamp) && (known.ambiguous || !known.sameDeployment(stack)) {
 		return true
 	}
 

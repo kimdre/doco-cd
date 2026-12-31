@@ -414,7 +414,11 @@ func RecreateProject(
 		return fmt.Errorf("project not found or has no containers: %s", projectName)
 	}
 
-	labels := recreateProjectLabels(containers)
+	// No container has the labels of the last deployment if it only removed a service.
+	labels, err := NewDeploymentRecords(opts.ComposeLoad.DataMountPath).latestLabels(contextName, recreateProjectLabels(containers))
+	if err != nil {
+		return err
+	}
 
 	ref, err := composeScheduledServiceRefFromLabels(labels)
 	if err != nil {

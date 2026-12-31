@@ -253,6 +253,7 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 	saveTestRecord(t, records, "", "removed-service", recordTestNewer, "new")
 	saveTestRecord(t, records, "", "current", recordTestNewer, "new")
 	saveTestRecord(t, records, "", "failed-later", recordTestOlder, "old")
+	saveTestRecord(t, records, "", "recreated", recordTestOlder, "new")
 	saveTestRecord(t, records, "", "swarm", recordTestNewer, "new")
 	saveTestRecord(t, records, "", "gone", recordTestNewer, "new")
 	saveTestRecord(t, records, "remote", "gone", recordTestNewer, "new")
@@ -261,6 +262,7 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 		{Labels: deployedStackLabels("removed-service", "web", recordTestOlder, "old")},
 		{Labels: deployedStackLabels("current", "web", recordTestNewer, "new")},
 		{Labels: deployedStackLabels("failed-later", "web", recordTestNewer, "new")},
+		{Labels: deployedStackLabels("recreated", "web", recordTestNewer, "new")},
 		{Labels: deployedStackLabels("no-record", "web", recordTestNewer, "new")},
 	}, []swarm.Service{
 		{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{Labels: deployedStackLabels("swarm", "", recordTestOlder, "old")}}},
@@ -278,6 +280,7 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 		"removed-service": {"new", true},
 		"current":         {"new", true},
 		"failed-later":    {"new", false},
+		"recreated":       {"new", true},
 		"no-record":       {"new", false},
 		"swarm":           {"old", true},
 	}
@@ -457,5 +460,39 @@ func TestSaveSelfUpdateDeploymentRecord(t *testing.T) {
 				t.Errorf("repository = %q", record.Repository)
 			}
 		})
+	}
+}
+
+func TestDeploymentRecordsLatestLabels(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	saveTestRecord(t, records, "", "app", recordTestOlder, "recorded")
+
+	if err := os.Symlink(t.TempDir(), records.path("", "unreadable")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ stack, timestamp, want string }{
+		{"app", "2024-12-31T10:00:00Z", "recorded"},
+		{"app", recordTestOlder, "recorded"},
+		{"app", recordTestNewer, "container"},
+		{"no-record", recordTestOlder, "container"},
+	} {
+		labels := deployedStackLabels(tc.stack, "web", tc.timestamp, "container")
+		labels[DocoCDLabels.Deployment.Trigger] = "poll"
+
+		got, err := records.latestLabels("", labels)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got[DocoCDLabels.Deployment.CommitSHA] != tc.want || got[DocoCDLabels.Deployment.Trigger] != "poll" {
+			t.Errorf("%s at %s = %v, want revision %s and other labels unchanged", tc.stack, tc.timestamp, got, tc.want)
+		}
+	}
+
+	if _, err := records.latestLabels("", deployedStackLabels("unreadable", "web", recordTestOlder, "container")); err == nil {
+		t.Error("latestLabels() must fail if it cannot read the record")
 	}
 }
