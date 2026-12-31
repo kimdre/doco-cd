@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/docker/compose/v5/pkg/api"
@@ -22,6 +21,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/selfupdate"
+	sourcecache "github.com/kimdre/doco-cd/internal/source/cache"
 )
 
 const (
@@ -81,10 +81,6 @@ func (r DeploymentRecord) valid() bool {
 		r.Labels[DocoCDLabels.Deployment.CommitSHA] != "" && !r.timestamp().IsZero()
 }
 
-// deploymentRecordsMu makes reading a record and then replacing or removing it one step. Startup recovery and the end of a
-// self-update do this without the stack lock.
-var deploymentRecordsMu sync.Mutex
-
 // DeploymentRecords stores one file per Compose stack in the data mount. A missing or unreadable record is not an
 // error for a deployment. The container labels then describe the stack, as in versions without records.
 type DeploymentRecords struct {
@@ -105,6 +101,12 @@ func (r DeploymentRecords) enabled() bool {
 	return r.root != ""
 }
 
+// lock makes reading a record and then replacing or removing it one step. Startup recovery and the end of a self-update
+// do this without the stack lock, and during a self-update two doco-cd processes use the same records.
+func (r DeploymentRecords) lock() func() {
+	return sourcecache.AcquireExclusivePathLock(r.root)
+}
+
 func (r DeploymentRecords) path(contextName, stack string) string {
 	sum := sha256.Sum256([]byte(lock.StackKey(contextName, stack)))
 
@@ -117,8 +119,8 @@ func (r DeploymentRecords) save(repository, contextName, stack string, labels ma
 		return nil
 	}
 
-	deploymentRecordsMu.Lock()
-	defer deploymentRecordsMu.Unlock()
+	unlock := r.lock()
+	defer unlock()
 
 	return r.saveLocked(repository, contextName, stack, labels)
 }
@@ -185,16 +187,20 @@ func (r DeploymentRecords) remove(contextName, stack string) error {
 		return nil
 	}
 
-	deploymentRecordsMu.Lock()
-	defer deploymentRecordsMu.Unlock()
+	unlock := r.lock()
+	defer unlock()
 
 	return r.removeLocked(contextName, stack)
 }
 
 // removeUnchanged removes a record unless another deployment has replaced it.
 func (r DeploymentRecords) removeUnchanged(record DeploymentRecord) error {
-	deploymentRecordsMu.Lock()
-	defer deploymentRecordsMu.Unlock()
+	// Keep an outdated record rather than remove it without protection from another process.
+	unlock, err := sourcecache.AcquireRequiredExclusivePathLock(r.root)
+	if err != nil {
+		return fmt.Errorf("lock deployment records: %w", err)
+	}
+	defer unlock()
 
 	latest, err := readDeploymentRecord(r.path(record.Context, record.Stack))
 	if errors.Is(err, os.ErrNotExist) {
@@ -363,8 +369,8 @@ func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack stri
 			labels[DocoCDLabels.Deployment.ComposeHash] == state.deploymentComposeHash
 	}
 
-	deploymentRecordsMu.Lock()
-	defer deploymentRecordsMu.Unlock()
+	unlock := r.lock()
+	defer unlock()
 
 	labels := map[string]string(state.deploymentLabels)
 	current := DeploymentRecord{Labels: labels}
@@ -393,8 +399,8 @@ func (r DeploymentRecords) SaveSelfUpdate(update selfupdate.Record) error {
 		return nil
 	}
 
-	deploymentRecordsMu.Lock()
-	defer deploymentRecordsMu.Unlock()
+	unlock := r.lock()
+	defer unlock()
 
 	if current, ok := r.load(update.Context, stack); ok &&
 		current.timestamp().After(DeploymentRecord{Labels: update.Labels}.timestamp()) {
