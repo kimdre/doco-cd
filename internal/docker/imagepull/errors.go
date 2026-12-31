@@ -1,6 +1,13 @@
 package imagepull
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
+
+// eofPattern matches an EOF error, but not an image name or tag that contains "eof".
+// Go writes EOF in uppercase and after a space, for example "Get <url>: EOF" or "unexpected EOF".
+var eofPattern = regexp.MustCompile(`(?:^|\s)EOF\b`)
 
 // IsTransientError reports temporary registry and containerd pull failures.
 // Concurrent image pruning can cause this on the containerd image store
@@ -19,5 +26,5 @@ func IsTransientError(err error) bool {
 		(strings.Contains(msg, "failed to lease content:") && strings.Contains(msg, "not found")) ||
 		strings.Contains(msg, "failed commit on ref") ||
 		(strings.Contains(msg, "failed to extract layer") && strings.Contains(msg, "no such file or directory")) ||
-		strings.Contains(msg, "eof")
+		eofPattern.MatchString(err.Error())
 }

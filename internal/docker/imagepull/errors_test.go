@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 )
 
@@ -50,6 +51,12 @@ func TestIsTransientError(t *testing.T) {
 		{name: "missing image", err: errors.New("No such image: nginx:latest"), want: false},
 		{name: "canceled", err: context.Canceled, want: false},
 		{name: "EOF", err: errors.New("Error response from daemon: Get \"https://ghcr.io/v2/\": EOF"), want: true},
+		{name: "unexpected EOF", err: errors.New("failed to copy: httpReadSeeker: failed open: unexpected EOF"), want: true},
+		{name: "EOF with details", err: errors.New(`Get "https://ghcr.io/v2/": EOF: connection closed`), want: true},
+		{name: "wrapped EOF", err: fmt.Errorf("failed to pull images: %w", io.EOF), want: true},
+		{name: "missing image with eof in its name", err: errors.New("pull access denied for geoffrey/app, repository does not exist"), want: false},
+		{name: "missing image named eof", err: errors.New(`failed to resolve reference "docker.io/library/eof:latest": not found`), want: false},
+		{name: "missing tag named EOF", err: errors.New("manifest for example/app:EOF not found: manifest unknown"), want: false},
 	}
 
 	for _, tc := range testCases {
