@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
@@ -28,6 +29,9 @@ const certRotationTrigger = "cert.rotation"
 
 // ErrCertificateRotationPaused marks a rotation intentionally skipped by admission.
 var ErrCertificateRotationPaused = errors.New("certificate rotation paused")
+
+// ErrCertificateRotationStale means the scanned deployment changed before rotation.
+var ErrCertificateRotationStale = errors.New("certificate rotation target changed")
 
 // certificateRotationLockHolder names certificate rotation as stack lock holder.
 const certificateRotationLockHolder = "certificate rotation"
@@ -163,10 +167,18 @@ func certRotationLabels(ctx context.Context, contextName string, dockerCli comma
 
 	summaries := make([]api.ContainerSummary, 0, len(containers))
 
+	found := false
+
 	for _, cont := range containers {
 		if IsComposeReplica(cont.Labels) {
+			found = found || maps.Equal(cont.Labels, labels)
 			summaries = append(summaries, api.ContainerSummary{Labels: cont.Labels})
 		}
+	}
+
+	// A deployment can remove the project while the watcher waits for the stack lock.
+	if !found {
+		return nil, ErrCertificateRotationStale
 	}
 
 	if latest := recreateProjectLabels(summaries); latest[DocoCDLabels.Deployment.Name] != "" {
@@ -203,6 +215,27 @@ func rotateSwarmProjectCertificates(
 	}
 
 	defer lock.UnlockStack(stackLockKey)
+
+	services, err := GetDeploymentServices(ctx, dockerCli.Client(), true, ref.Project)
+	if err != nil {
+		return fmt.Errorf("list services of stack %s for cert rotation: %w", ref.Project, err)
+	}
+
+	// Swarm redeploys the whole stack. A partial deployment can leave the scanned
+	// service in place while another service already runs a newer revision.
+	found := false
+
+	for _, current := range services {
+		if !deploymentTimestampAtLeast(labels[DocoCDLabels.Deployment.Timestamp], current[DocoCDLabels.Deployment.Timestamp]) {
+			return ErrCertificateRotationStale
+		}
+
+		found = found || maps.Equal(current, labels)
+	}
+
+	if !found {
+		return ErrCertificateRotationStale
+	}
 
 	if certOpts.Admission != nil && !certOpts.Admission(contextName, labels) {
 		return ErrCertificateRotationPaused
