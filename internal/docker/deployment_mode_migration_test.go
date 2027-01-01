@@ -435,8 +435,10 @@ func migrationServiceContainerID(ctx context.Context, t *testing.T, apiClient cl
 
 	var containerID string
 
+	// A busy Swarm manager can take longer than 5 seconds to schedule and start a task.
 	err := retry.New(
-		retry.Attempts(21),
+		retry.LastErrorOnly(true),
+		retry.Attempts(121),
 		retry.Delay(250*time.Millisecond),
 		retry.DelayType(retry.FixedDelay),
 	).Do(func() error {

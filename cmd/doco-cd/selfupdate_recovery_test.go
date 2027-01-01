@@ -20,6 +20,11 @@ import (
 	"github.com/kimdre/doco-cd/internal/selfupdate"
 )
 
+// coordinatorTestTimeout limits how long a test waits for the coordinator. The
+// coordinator polls and retries every second and syncs its records to disk, so
+// a few seconds are not enough on a busy CI runner.
+const coordinatorTestTimeout = 30 * time.Second
+
 type exitedApplierClient struct {
 	finalizerDockerClient
 }
@@ -400,7 +405,7 @@ func TestCoordinatorWaitsForApplierPreflightAndActiveRuns(t *testing.T) {
 
 	select {
 	case <-stopped:
-	case <-time.After(3 * time.Second):
+	case <-time.After(coordinatorTestTimeout):
 		t.Fatal("did not begin draining after applier became ready")
 	}
 
@@ -411,7 +416,7 @@ func TestCoordinatorWaitsForApplierPreflightAndActiveRuns(t *testing.T) {
 
 	close(release)
 
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(coordinatorTestTimeout)
 
 	for {
 		current, err = store.Load(record.ID)
@@ -434,7 +439,7 @@ func TestCoordinatorWaitsForApplierPreflightAndActiveRuns(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(coordinatorTestTimeout):
 		t.Fatal("coordinator did not stop")
 	}
 }
@@ -482,7 +487,7 @@ func TestCoordinatorRecoversTerminalFailureWithoutDraining(t *testing.T) {
 
 		selfupdate.RequestDrain()
 
-		deadline := time.After(3 * time.Second)
+		deadline := time.After(coordinatorTestTimeout)
 
 		for {
 			_, err := store.Load(id)
@@ -554,7 +559,7 @@ func TestCoordinatorKeepsServingWhenApplierPreflightFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(coordinatorTestTimeout)
 
 	for {
 		_, err = store.Load(failed.ID)
