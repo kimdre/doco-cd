@@ -945,19 +945,32 @@ func (s *swarmRotationStack) deploy(t *testing.T, timestamp, commit, workerComma
     stop_grace_period: 1s
     environment:
       CERT: ${CERT}
+    secrets: &secrets [cert, shared-cert]
+    configs: &configs [cert, shared-cert]
   worker:
     image: busybox:latest
     command: %s
     stop_grace_period: 1s
     environment:
       CERT: ${CERT}
+    secrets: *secrets
+    configs: *configs
     deploy:
       restart_policy:
         condition: none
       update_config:
         failure_action: rollback
         monitor: 2s
-`, workerCommand))
+secrets: &objects
+  cert:
+    environment: CERT
+  shared-cert:
+    name: %s_shared
+    environment: CERT
+    labels:
+      cd.doco.swarm.shared: "true"
+configs: *objects
+`, workerCommand, s.name))
 
 	ref, err := composeScheduledServiceRefFromSwarmLabels(map[string]string{
 		DocoCDLabels.Deployment.Name:       s.name,
@@ -1003,6 +1016,39 @@ func (s *swarmRotationStack) services(t *testing.T) map[string]swarmTypes.Servic
 	return result
 }
 
+// objects returns the sorted names of the secrets and configs of the stack.
+func (s *swarmRotationStack) objects(t *testing.T) []string {
+	t.Helper()
+
+	secrets, err := s.cli.Client().SecretList(t.Context(), client.SecretListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	configs, err := s.cli.Client().ConfigList(t.Context(), client.ConfigListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var names []string
+
+	for _, secret := range secrets.Items {
+		if strings.HasPrefix(secret.Spec.Name, s.name+"_") {
+			names = append(names, "secret "+secret.Spec.Name)
+		}
+	}
+
+	for _, config := range configs.Items {
+		if strings.HasPrefix(config.Spec.Name, s.name+"_") {
+			names = append(names, "config "+config.Spec.Name)
+		}
+	}
+
+	slices.Sort(names)
+
+	return names
+}
+
 func assertSwarmServiceUnchanged(t *testing.T, got, want swarmTypes.Service) {
 	t.Helper()
 
@@ -1012,9 +1058,9 @@ func assertSwarmServiceUnchanged(t *testing.T, got, want swarmTypes.Service) {
 	}
 }
 
-// TestRotateSwarmProjectCertificatesKeepsRolledBackService verifies that a rotation does not deploy
+// TestSwarmRotationKeepsRollback verifies that a rotation does not deploy
 // the configuration again that made Swarm roll back a service.
-func TestRotateSwarmProjectCertificatesKeepsRolledBackService(t *testing.T) {
+func TestSwarmRotationKeepsRollback(t *testing.T) {
 	stack := newSwarmRotationStack(t)
 
 	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
@@ -1079,9 +1125,9 @@ func (c hookedClient) NetworkList(ctx context.Context, opts client.NetworkListOp
 	return c.APIClient.NetworkList(ctx, opts)
 }
 
-// TestRotateSwarmProjectCertificatesRollbackDuringRotation verifies that a rotation stops if Swarm
+// TestSwarmRotationStopsOnRollback verifies that a rotation stops if Swarm
 // rolls back a service after the rotation has checked the stack. The stack lock does not prevent this.
-func TestRotateSwarmProjectCertificatesRollbackDuringRotation(t *testing.T) {
+func TestSwarmRotationStopsOnRollback(t *testing.T) {
 	stack := newSwarmRotationStack(t)
 
 	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
@@ -1095,6 +1141,11 @@ func TestRotateSwarmProjectCertificatesRollbackDuringRotation(t *testing.T) {
 			}
 
 			before := stack.services(t)
+
+			objectsBefore := stack.objects(t)
+			if len(objectsBefore) < 4 {
+				t.Fatalf("expected the stack to have secrets and configs, got %v", objectsBefore)
+			}
 
 			var rolledBack swarmTypes.Service
 
@@ -1136,6 +1187,10 @@ func TestRotateSwarmProjectCertificatesRollbackDuringRotation(t *testing.T) {
 			// Swarm still updates the status of the rollback, which changes the version.
 			if got := after["worker"].Spec; !reflect.DeepEqual(got, rolledBack.Spec) {
 				t.Errorf("expected the rotation not to update the worker, got spec %+v, want %+v", got, rolledBack.Spec)
+			}
+
+			if got := stack.objects(t); !slices.Equal(got, objectsBefore) {
+				t.Errorf("secrets and configs after the rotation = %v, want %v", got, objectsBefore)
 			}
 		})
 	}

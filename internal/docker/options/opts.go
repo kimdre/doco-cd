@@ -37,7 +37,7 @@ type Deploy struct {
 	// must neither update nor prune.
 	KeepServices []string
 	// CheckServices receives the current services of the stack before the deployment changes
-	// any of them. An error stops the deployment.
+	// any of them. An error stops the deployment and removes the secrets and configs it created.
 	CheckServices func([]swarm.Service) error
 	// PrepareVolumes makes volume changes after the Swarm compatibility checks.
 	PrepareVolumes func(context.Context) error

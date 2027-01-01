@@ -82,11 +82,13 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		return err
 	}
 
-	if err = createSecrets(ctx, dockerCli, namespace, secrets); err != nil {
+	createdSecrets, err := createSecrets(ctx, dockerCli, namespace, secrets)
+	if err != nil {
 		return err
 	}
 
-	if err = createConfigs(ctx, dockerCli, namespace, configs); err != nil {
+	createdConfigs, err := createConfigs(ctx, dockerCli, namespace, configs)
+	if err != nil {
 		return err
 	}
 
@@ -113,6 +115,12 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 	}()
 
 	if err != nil {
+		// No service was updated, so nothing prunes the new revisions.
+		if errors.Is(err, errServicesRejected) {
+			removeCreatedObjects(ctx, secretStore(dockerCli.Client()), opts.Logger, namespace.Name(), createdSecrets)
+			removeCreatedObjects(ctx, configStore(dockerCli.Client()), opts.Logger, namespace.Name(), createdConfigs)
+		}
+
 		return err
 	}
 
@@ -333,18 +341,46 @@ func checkMemoryObjectOwner(kind string, desired, current swarmTypes.Annotations
 	return fmt.Errorf("%s %q already exists and is not owned by stack %q; choose a different name", kind, desired.Name, stack)
 }
 
-func createSecrets(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, secrets []swarmTypes.SecretSpec) error {
+// errServicesRejected marks a deployment that CheckServices stopped.
+var errServicesRejected = errors.New("deployment rejected the current services")
+
+// removeCreatedObjects removes the secrets or configs that a stopped deployment created.
+// It keeps a shared object that another stack uses in the meantime.
+func removeCreatedObjects(ctx context.Context, store sharedObjectStore, log *slog.Logger, stack string, objects []sharedObject) {
+	for _, obj := range objects {
+		var err error
+		if isSharedObject(obj.Annotations.Labels) {
+			err = releaseSharedObject(ctx, store, obj, stack)
+		} else {
+			err = store.remove(ctx, obj.ID)
+		}
+
+		if err != nil && !errdefs.IsNotFound(err) && log != nil {
+			log.Warn("failed to remove unused "+store.kind+" of stopped deployment",
+				slog.String("name", obj.Annotations.Name), slog.Any("error", err))
+		}
+	}
+}
+
+// createSecrets creates or updates the secrets of a stack and returns those that did not exist before.
+func createSecrets(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, secrets []swarmTypes.SecretSpec) ([]sharedObject, error) {
 	apiClient := dockerCLI.Client()
 	store := secretStore(apiClient)
+
+	var created []sharedObject
 
 	for _, secretSpec := range secrets {
 		if isSharedObject(secretSpec.Labels) {
 			desired := sharedObjectSpec{Annotations: secretSpec.Annotations, Data: secretSpec.Data, Templating: secretSpec.Templating}
 			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), desired, namespace.Name(), func(ctx context.Context) error {
-				_, err := apiClient.SecretCreate(ctx, client.SecretCreateOptions{Spec: secretSpec})
+				result, err := apiClient.SecretCreate(ctx, client.SecretCreateOptions{Spec: secretSpec})
+				if err == nil {
+					created = append(created, sharedObject{ID: result.ID, Annotations: secretSpec.Annotations})
+				}
+
 				return err
 			}); err != nil {
-				return err
+				return created, err
 			}
 
 			continue
@@ -354,7 +390,7 @@ func createSecrets(ctx context.Context, dockerCLI command.Cli, namespace convert
 		switch {
 		case err == nil:
 			if err = checkMemoryObjectOwner("secret", secretSpec.Annotations, result.Secret.Spec.Annotations); err != nil {
-				return err
+				return created, err
 			}
 
 			// secret already exists, then we update that
@@ -362,34 +398,45 @@ func createSecrets(ctx context.Context, dockerCLI command.Cli, namespace convert
 				Version: result.Secret.Version,
 				Spec:    secretSpec,
 			}); err != nil {
-				return fmt.Errorf("failed to update secret %s: %w", secretSpec.Name, err)
+				return created, fmt.Errorf("failed to update secret %s: %w", secretSpec.Name, err)
 			}
 		case errdefs.IsNotFound(err):
 			// secret does not exist, then we create a new one.
 			_, _ = fmt.Fprintln(dockerCLI.Out(), "Creating secret", secretSpec.Name)
-			if _, err := apiClient.SecretCreate(ctx, client.SecretCreateOptions{Spec: secretSpec}); err != nil {
-				return fmt.Errorf("failed to create secret %s: %w", secretSpec.Name, err)
+
+			result, err := apiClient.SecretCreate(ctx, client.SecretCreateOptions{Spec: secretSpec})
+			if err != nil {
+				return created, fmt.Errorf("failed to create secret %s: %w", secretSpec.Name, err)
 			}
+
+			created = append(created, sharedObject{ID: result.ID, Annotations: secretSpec.Annotations})
 		default:
-			return err
+			return created, err
 		}
 	}
 
-	return nil
+	return created, nil
 }
 
-func createConfigs(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, configs []swarmTypes.ConfigSpec) error {
+// createConfigs creates or updates the configs of a stack and returns those that did not exist before.
+func createConfigs(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, configs []swarmTypes.ConfigSpec) ([]sharedObject, error) {
 	apiClient := dockerCLI.Client()
 	store := configStore(apiClient)
+
+	var created []sharedObject
 
 	for _, configSpec := range configs {
 		if isSharedObject(configSpec.Labels) {
 			desired := sharedObjectSpec{Annotations: configSpec.Annotations, Data: configSpec.Data, Templating: configSpec.Templating}
 			if err := ensureSharedObject(ctx, store, dockerCLI.Out(), desired, namespace.Name(), func(ctx context.Context) error {
-				_, err := apiClient.ConfigCreate(ctx, client.ConfigCreateOptions{Spec: configSpec})
+				result, err := apiClient.ConfigCreate(ctx, client.ConfigCreateOptions{Spec: configSpec})
+				if err == nil {
+					created = append(created, sharedObject{ID: result.ID, Annotations: configSpec.Annotations})
+				}
+
 				return err
 			}); err != nil {
-				return err
+				return created, err
 			}
 
 			continue
@@ -399,7 +446,7 @@ func createConfigs(ctx context.Context, dockerCLI command.Cli, namespace convert
 		switch {
 		case err == nil:
 			if err = checkMemoryObjectOwner("config", configSpec.Annotations, result.Config.Spec.Annotations); err != nil {
-				return err
+				return created, err
 			}
 
 			// config already exists, then we update that
@@ -407,20 +454,24 @@ func createConfigs(ctx context.Context, dockerCLI command.Cli, namespace convert
 				Version: result.Config.Version,
 				Spec:    configSpec,
 			}); err != nil {
-				return fmt.Errorf("failed to update config %s: %w", configSpec.Name, err)
+				return created, fmt.Errorf("failed to update config %s: %w", configSpec.Name, err)
 			}
 		case errdefs.IsNotFound(err):
 			// config does not exist, then we create a new one.
 			_, _ = fmt.Fprintln(dockerCLI.Out(), "Creating config", configSpec.Name)
-			if _, err := apiClient.ConfigCreate(ctx, client.ConfigCreateOptions{Spec: configSpec}); err != nil {
-				return fmt.Errorf("failed to create config %s: %w", configSpec.Name, err)
+
+			result, err := apiClient.ConfigCreate(ctx, client.ConfigCreateOptions{Spec: configSpec})
+			if err != nil {
+				return created, fmt.Errorf("failed to create config %s: %w", configSpec.Name, err)
 			}
+
+			created = append(created, sharedObject{ID: result.ID, Annotations: configSpec.Annotations})
 		default:
-			return err
+			return created, err
 		}
 	}
 
-	return nil
+	return created, nil
 }
 
 func createNetworks(ctx context.Context, dockerCLI command.Cli, namespace convert.Namespace, networks map[string]client.NetworkCreateOptions) error {
@@ -568,7 +619,7 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 	// Updates use the versions from this list, so Docker rejects them if a service changes after this check.
 	if opts.CheckServices != nil {
 		if err := opts.CheckServices(existingServices); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errServicesRejected, err)
 		}
 	}
 
