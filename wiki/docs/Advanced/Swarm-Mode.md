@@ -29,6 +29,18 @@ To let an external tool, for example an autoscaler, control the replica count of
 set the `cd.doco.deployment.preserve_replicas` service label to `true`.
 See [Let an external tool control Swarm replicas](../Deploy-Settings.md#let-an-external-tool-control-swarm-replicas).
 
+## Registry outages
+
+On each deployment, doco-cd asks the registry for the current digest of every service image.
+If this lookup fails and the image reference in the Compose file is unchanged, doco-cd keeps the image digest of the running service and logs a warning.
+Unchanged services keep running, and other changes to a service roll out with the deployed image.
+Lookups can fail because of an outage, a rate limit or expired credentials.
+
+The fallback needs a deployed digest. It does not apply if another tool, for example `docker service update --image`, changed the service to another image than configured.
+It also does not cover new services or services with a changed image reference, because their nodes must pull the image from the registry.
+
+Without `force_image_pull`, doco-cd does not check for a newer image again until the next deployment of the stack.
+
 ## Rollout timeouts
 
 If a rollout times out, the error includes the last available task counts for the service being checked.

@@ -656,8 +656,8 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 
 			switch opts.ResolveImage {
 			case ResolveImageAlways:
-				// image should be updated by the server using QueryRegistry
-				updateOpts.QueryRegistry = true
+				// The Docker client resolves the image unless this already did.
+				updateOpts.QueryRegistry = !resolveUnchangedImage(ctx, apiClient, log, identity, &serviceSpec, service.Spec, encodedAuth)
 			case ResolveImageChanged:
 				if image != service.Spec.Labels[convert.LabelImage] {
 					// Query the registry to resolve digest for the updated image
