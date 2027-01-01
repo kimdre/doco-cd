@@ -445,10 +445,8 @@ func TestSourceReferencesOf_DeploymentRecords(t *testing.T) {
 		}
 	}
 
-	writeDeploymentRecords(t, dataMount, map[string]docker.DeploymentRecord{
-		"deployed.json": {Version: 1, Context: "remote", Stack: "app", Labels: labels("app", "new")},
-		"removed.json":  {Version: 1, Context: "remote", Stack: "removed", Labels: labels("removed", "unused")},
-	})
+	writeDeploymentRecord(t, dataMount, "remote", labels("app", "new"))
+	writeDeploymentRecord(t, dataMount, "remote", labels("removed", "unused"))
 
 	results := []docker.ContextClientResult{{Name: "remote", Cli: liveTestCli{apiClient: &sourceRefsTestClient{
 		containers: []container.Summary{{Labels: labels("app", "old")}},

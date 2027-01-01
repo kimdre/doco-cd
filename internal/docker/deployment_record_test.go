@@ -544,6 +544,26 @@ func TestSaveSelfUpdateDeploymentRecord(t *testing.T) {
 	}
 }
 
+func TestDeploymentRecordsRejectMisplacedRecord(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	saveTestRecord(t, records, "remote", "app", recordTestNewer, "remote")
+
+	if err := os.Rename(records.path("remote", "app"), records.path("", "app")); err != nil {
+		t.Fatal(err)
+	}
+
+	labels := deployedStackLabels("app", "web", recordTestOlder, "local")
+	if _, err := records.latestLabels("", labels); err == nil {
+		t.Error("recreation accepted a record from another Docker context")
+	}
+
+	if got, err := records.List("remote"); err != nil || len(got) != 0 {
+		t.Fatalf("recovery found a misplaced record: %+v, %v", got, err)
+	}
+}
+
 func TestDeploymentRecordsLatestLabels(t *testing.T) {
 	t.Parallel()
 
