@@ -25,6 +25,14 @@ type recordingRunReporter struct {
 	starts   []RunExecution
 	finishes []string
 	errors   []error
+	// history contains the start times of stored runs.
+	history map[string]time.Time
+}
+
+func (r *recordingRunReporter) ScheduledRunStartTime(runID string) (time.Time, bool) {
+	startedAt, ok := r.history[runID]
+
+	return startedAt, ok
 }
 
 func (r *recordingRunReporter) ScheduledRunStarted(run RunExecution) {
@@ -297,7 +305,7 @@ func TestRecoveredExecutionUsesOriginalIDAndTime(t *testing.T) {
 
 	worker.recoverExecution(context.Background(), &record, job)
 
-	if len(reporter.starts) != 1 || !reporter.starts[0].StartedAt.Equal(originalStart) || reporter.starts[0].RunID != record.RunID {
+	if len(reporter.starts) != 1 || !reporter.starts[0].Recovered || !reporter.starts[0].StartedAt.Equal(originalStart) || reporter.starts[0].RunID != record.RunID {
 		t.Fatalf("recovery lost original identity: %#v", reporter.starts)
 	}
 

@@ -157,7 +157,7 @@ func (s *scheduler) triggerNow(ctx context.Context, runID, jobName, stackName st
 	runLog.Info("triggered scheduled job now")
 
 	runStart := time.Now()
-	s.startTrackedRun(job, runID, runStart)
+	s.startTrackedRun(job, runID, runStart, false)
 
 	var runErr error
 

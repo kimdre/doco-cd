@@ -583,8 +583,11 @@ func assertScheduledOneOffRecovery(t *testing.T, instance string) {
 			job = getScheduledOneOffJob(t, h, "remote", scheduledOneOffRecoveryStack)
 
 			return job.LastRun != nil && job.LastRun.JobID == runID && job.LastRun.StartedAt != nil &&
-				job.LastRun.StartedAt.Equal(*startedAt)
+				job.LastRun.StartedAt.Equal(*startedAt) && job.LastRun.Status == controlplane.RunStatusRunning
 		})
+
+		// A shutdown cancels the recovery, but the next daemon must still report the result of the job.
+		h.StopAndRestartDaemon()
 	}
 
 	h.WaitFor(2*time.Minute, "recovered one-off job artifact cleanup", func() bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -382,6 +383,66 @@ func TestRecoveredRunWithoutOriginalTimeDoesNotReplaceHistory(t *testing.T) {
 
 	if got := worker.runtime.latestRunsSnapshot()[job.key].id; got != "known-run" {
 		t.Fatalf("latest run = %q, want known-run", got)
+	}
+}
+
+// The history knows the start time if Docker cannot report it at first, so the run still gets the result of the job.
+func TestRecoveredRunUsesStartTimeFromHistory(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		failPath string
+		exitCode int
+	}{
+		{name: "container list fails", failPath: "/containers/json"},
+		{name: "inspection fails", failPath: "/containers/artifact/json"},
+		{name: "failed job", failPath: "/containers/artifact/json", exitCode: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var failed, removed atomic.Bool
+
+			worker, reporter := newRunTestWorker(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				switch {
+				case strings.HasSuffix(r.URL.Path, tc.failPath) && failed.CompareAndSwap(false, true):
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"message":"temporary failure"}`))
+				case strings.HasSuffix(r.URL.Path, "/containers/json"):
+					_, _ = w.Write([]byte(`[{"Id":"artifact","Names":["/artifact"]}]`))
+				case strings.HasSuffix(r.URL.Path, "/containers/artifact/json"):
+					_, _ = fmt.Fprintf(w, `{"Id":"artifact","State":{"Status":"exited","Running":false,"ExitCode":%d}}`, tc.exitCode)
+				case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/containers/artifact"):
+					removed.Store(true)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected recovery request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			job := testRunJob()
+			record := worker.newExecutionRecord("stored-run", job, docker.JobScheduleConfig{ExecutionMode: docker.JobExecutionModeOneOff})
+			startedAt := time.Now().Add(-time.Hour)
+			reporter.history = map[string]time.Time{record.RunID: startedAt}
+
+			worker.recoverExecution(t.Context(), &record, job)
+
+			if !failed.Load() || !removed.Load() {
+				t.Fatalf("Docker request failed = %t, artifact removed = %t", failed.Load(), removed.Load())
+			}
+
+			if len(reporter.starts) != 1 || reporter.starts[0].RunID != record.RunID || !reporter.starts[0].Recovered ||
+				!reporter.starts[0].StartedAt.Equal(startedAt) {
+				t.Fatalf("recovered starts = %#v", reporter.starts)
+			}
+
+			if len(reporter.finishes) != 1 || reporter.finishes[0] != record.RunID || (reporter.errors[0] != nil) != (tc.exitCode != 0) {
+				t.Fatalf("recovered results = %v, %v", reporter.finishes, reporter.errors)
+			}
+		})
 	}
 }
 

@@ -114,13 +114,15 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 		return waitVersion(stack, oldID, "1")
 	}
 
-	deploy := func() {
+	deploy := func() controlplane.Run {
 		t.Helper()
 
 		run := h.WaitForRun(3*time.Minute, "completed deployment", deploymentPauseTrigger(h))
 		if run.Status == controlplane.RunStatusFailed {
 			t.Fatalf("deployment run = %#v, want no failure", run)
 		}
+
+		return run
 	}
 
 	deploy()
@@ -143,7 +145,8 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 	h.ReplaceInWorktree(".doco-cd.yml", "pause: false", "pause: true")
 	h.ReplaceInWorktree("paused/compose.yaml", `VERSION: "1"`, `VERSION: "2"`)
 	h.RepoPush("pause the second stack and update it")
-	deploy()
+
+	lastRun := deploy()
 
 	h.ReplaceInWorktree("app/compose.yaml", `VERSION: "1"`, `VERSION: "2"`)
 
@@ -173,6 +176,11 @@ func testReconciliationRestart(t *testing.T, h *Harness, containerID func(stack,
 
 	// The new container has its own log, so this line is from the recovered job.
 	h.WaitForLog("reconciliation event listeners ready", 2*time.Minute)
+
+	if run := h.WaitForRun(time.Minute, "run history after the restart", lastRun.JobID); run.Status != lastRun.Status ||
+		run.Message != lastRun.Message || !run.FinishedAt.Equal(*lastRun.FinishedAt) {
+		t.Fatalf("run after the restart = %#v, want %#v", run, lastRun)
+	}
 
 	for _, name := range stacks {
 		waitDeployed(name, "")

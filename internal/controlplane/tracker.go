@@ -2,13 +2,17 @@ package controlplane
 
 import (
 	"errors"
+	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/kimdre/doco-cd/internal/common/types/clone"
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/logger"
 )
 
 type (
@@ -61,7 +65,11 @@ const (
 	deploymentRunTriggerScheduledJob = RunTriggerScheduledJob
 )
 
-const deploymentRunTTL = 7 * 24 * time.Hour
+const (
+	deploymentRunTTL = 7 * 24 * time.Hour
+	// interruptedRunMessage is the message of a run whose process ended before the run did.
+	interruptedRunMessage = "doco-cd stopped before the run finished, its result is unknown"
+)
 
 var (
 	// ErrInvalidRunStatus indicates an unsupported run status filter.
@@ -70,7 +78,8 @@ var (
 	ErrInvalidRunTrigger = errors.New("invalid deployment run trigger")
 )
 
-// Run is the serializable lifecycle record for one control-plane operation.
+// Run is the serializable lifecycle record for one control-plane operation. It is also stored in the data mount, see
+// storedRun.
 type Run struct {
 	JobID       string      `json:"job_id"`
 	Trigger     RunTrigger  `json:"trigger"`
@@ -97,7 +106,8 @@ type RunTarget struct {
 
 type deploymentRunTarget = RunTarget
 
-// deploymentRunTracker is a thread-safe, in-memory registry for tracking deployment runs.
+// deploymentRunTracker is a thread-safe registry for tracking deployment runs. It keeps all runs in memory and, after
+// restoreHistory, also stores them in the data mount.
 // Runs are stored by jobID and organized by trigger type (webhook, poll, scheduled_job, mirror_compaction).
 // Memory is bounded for terminal runs by: max entries per type + 7-day TTL expiration.
 // Active (accepted/running) runs are never evicted until they reach a terminal status.
@@ -108,6 +118,18 @@ type deploymentRunTracker struct {
 	orderByTrigger    map[deploymentRunTrigger][]string
 	maxEntriesPerType map[deploymentRunTrigger]int
 	ttl               time.Duration
+	// history is nil if runs are only kept in memory.
+	history *runHistory
+	// foreign contains the runs that another process stored last.
+	foreign set.Set[string]
+	// interrupted contains the runs that failed only because they were cut off: their process ended, or a shutdown or a
+	// canceled request ended a scheduled run. The scheduler may continue such a run.
+	interrupted set.Set[string]
+	// recovered contains the runs that the scheduler continued in this process. Only the scheduler can finish them,
+	// because the original request can report its cancellation at any time after that.
+	recovered set.Set[string]
+	// historyShared is set while another process can still change the stored runs, for example during a self-update.
+	historyShared bool
 }
 
 // newDeploymentRunTracker creates a new deployment run tracker with per-type limits.
@@ -140,6 +162,148 @@ func newDeploymentRunTracker(maxPerType map[deploymentRunTrigger]int) *deploymen
 		orderByTrigger:    make(map[deploymentRunTrigger][]string),
 		maxEntriesPerType: maxPerType,
 		ttl:               deploymentRunTTL,
+		foreign:           set.New[string](),
+		interrupted:       set.New[string](),
+		recovered:         set.New[string](),
+	}
+}
+
+// restoreHistory loads the runs of previous processes from storageDir and stores all changes there from now on.
+// An empty storageDir keeps the runs in memory only.
+func (t *deploymentRunTracker) restoreHistory(storageDir string, log *slog.Logger) {
+	if strings.TrimSpace(storageDir) == "" {
+		return
+	}
+
+	history, err := openRunHistory(storageDir, log)
+	if err != nil {
+		log.Warn("cannot use the run history in the data mount, runs will be lost after a restart", logger.ErrAttr(err))
+
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.history = history
+	t.historyShared = true
+
+	now := time.Now().UTC()
+	t.syncHistoryLocked(now)
+	t.cleanupLocked(now)
+}
+
+// syncHistoryLocked reads the stored runs until no other process can change them. A run of a process that ended can no
+// longer finish, so it is marked as failed.
+func (t *deploymentRunTracker) syncHistoryLocked(now time.Time) {
+	if t.history == nil || !t.historyShared {
+		return
+	}
+
+	// Check the processes first. The files of a process that has ended are then up to date.
+	running, err := t.history.runningOwners()
+	if err != nil {
+		t.history.report("read runs", err)
+
+		return
+	}
+
+	stored, err := t.history.load(now.Add(-t.ttl))
+	if err != nil {
+		t.history.report("read runs", err)
+
+		return
+	}
+
+	previous, loaded := t.foreign, set.New[string]()
+	t.foreign = set.New[string]()
+
+	for _, record := range stored {
+		run := record.Run
+		if _, known := t.runs[run.JobID]; known && !previous.Contains(run.JobID) {
+			continue // This process has the current state.
+		}
+
+		loaded.Add(run.JobID)
+		t.foreign.Add(run.JobID)
+
+		t.runs[run.JobID] = run
+		t.interrupted.Remove(run.JobID)
+
+		if record.Interrupted {
+			t.interrupted.Add(run.JobID)
+		}
+
+		if !isTerminalDeploymentRunStatus(run.Status) && !running.Contains(record.Owner) {
+			t.interruptLocked(run, now)
+		}
+	}
+
+	for jobID := range previous.Difference(loaded) {
+		delete(t.runs, jobID) // The other process removed it.
+		t.interrupted.Remove(jobID)
+	}
+
+	t.orderRunsLocked()
+
+	for trigger := range t.orderByTrigger {
+		t.pruneTerminalRuns(trigger)
+	}
+
+	t.historyShared = running.Len() > 0
+}
+
+// interruptLocked marks the run of an ended process as failed. The time of its last change is the best known end.
+func (t *deploymentRunTracker) interruptLocked(run deploymentRun, now time.Time) {
+	stoppedAt := run.UpdatedAt
+
+	run.Status = deploymentRunStatusFailed
+	run.Message = interruptedRunMessage
+	run.UpdatedAt = now
+	run.FinishedAt = &stoppedAt
+
+	if run.StartedAt == nil {
+		run.StartedAt = &stoppedAt
+	}
+
+	t.interrupted.Add(run.JobID)
+	t.storeLocked(run)
+}
+
+func (t *deploymentRunTracker) orderRunsLocked() {
+	runs := slices.SortedFunc(maps.Values(t.runs), func(a, b deploymentRun) int {
+		if order := a.CreatedAt.Compare(b.CreatedAt); order != 0 {
+			return order
+		}
+
+		return strings.Compare(a.JobID, b.JobID)
+	})
+
+	clear(t.orderByTrigger)
+
+	for _, run := range runs {
+		t.orderByTrigger[run.Trigger] = append(t.orderByTrigger[run.Trigger], run.JobID)
+	}
+}
+
+// storeLocked changes a run in memory and in the data mount. The run then belongs to this process.
+func (t *deploymentRunTracker) storeLocked(run deploymentRun) {
+	t.runs[run.JobID] = run
+	t.foreign.Remove(run.JobID)
+
+	if t.history != nil {
+		t.history.save(run, t.interrupted.Contains(run.JobID))
+	}
+}
+
+func (t *deploymentRunTracker) forgetLocked(jobID string) {
+	delete(t.runs, jobID)
+	t.foreign.Remove(jobID)
+	t.interrupted.Remove(jobID)
+	t.recovered.Remove(jobID)
+
+	if t.history != nil {
+		t.history.remove(jobID)
 	}
 }
 
@@ -165,7 +329,8 @@ func (t *deploymentRunTracker) TrackAccepted(jobID string, trigger deploymentRun
 }
 
 // TrackScheduledRunStarted creates or updates a resolved execution, preserving admission timestamps.
-func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextName, stackName string, startedAt time.Time) {
+// If recovered is set, the scheduler continues an execution, which can reopen an interrupted run.
+func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextName, stackName string, startedAt time.Time, recovered bool) {
 	if t == nil || jobID == "" {
 		return
 	}
@@ -180,12 +345,24 @@ func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextN
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.syncHistoryLocked(now)
+
 	run, exists := t.runs[jobID]
-	if exists && isTerminalDeploymentRunStatus(run.Status) {
+	if exists && recovered && t.interrupted.Contains(jobID) {
+		run.Status = deploymentRunStatusRunning
+		run.Message = ""
+		run.FinishedAt = nil
+		t.runs[jobID] = run // The cleanup below must not remove the run, even if it is older than the TTL.
+	} else if exists && isTerminalDeploymentRunStatus(run.Status) {
 		return
 	}
 
+	t.interrupted.Remove(jobID)
 	t.cleanupLocked(now)
+
+	if recovered {
+		t.recovered.Add(jobID)
+	}
 
 	if !exists {
 		run = deploymentRun{
@@ -193,7 +370,6 @@ func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextN
 			Trigger:   deploymentRunTriggerScheduledJob,
 			CreatedAt: startedAt,
 		}
-		t.orderByTrigger[run.Trigger] = append(t.orderByTrigger[run.Trigger], jobID)
 	}
 
 	run.Status = deploymentRunStatusRunning
@@ -209,11 +385,17 @@ func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextN
 		run.StartedAt = &startedAt
 	}
 
-	t.runs[jobID] = run
+	t.storeLocked(run)
+
+	if !exists {
+		t.orderRunsLocked() // A recovered run can be older than the other runs.
+	}
+
 	t.pruneTerminalRuns(run.Trigger)
 }
 
 // MarkScheduledRunFinished leaves already-terminal records unchanged, including during recovery retries.
+// A canceled run is marked as interrupted, because the scheduler keeps its job and can continue it.
 func (t *deploymentRunTracker) MarkScheduledRunFinished(jobID string, err error) {
 	if t == nil {
 		return
@@ -231,6 +413,10 @@ func (t *deploymentRunTracker) MarkScheduledRunFinished(jobID string, err error)
 		if err != nil {
 			run.Status = deploymentRunStatusFailed
 			run.Message = strings.TrimSpace(err.Error())
+
+			if IsLifecycleCancellation(err) {
+				t.interrupted.Add(jobID)
+			}
 		}
 
 		run.UpdatedAt = now
@@ -282,6 +468,12 @@ func (t *deploymentRunTracker) MarkSucceeded(jobID, message string) {
 
 // MarkFailed marks a run as failed with an error message.
 func (t *deploymentRunTracker) MarkFailed(jobID, message string) {
+	t.markFailed(jobID, message, false)
+}
+
+// markFailed marks a run as failed. If it was interrupted, the scheduler may continue it.
+// It does not change a run that the scheduler already continues or has finished after that.
+func (t *deploymentRunTracker) markFailed(jobID, message string, interrupted bool) {
 	if t == nil {
 		return
 	}
@@ -289,6 +481,16 @@ func (t *deploymentRunTracker) MarkFailed(jobID, message string) {
 	now := time.Now().UTC()
 
 	t.update(jobID, func(r *deploymentRun) {
+		if t.recovered.Contains(jobID) {
+			return
+		}
+
+		t.interrupted.Remove(jobID)
+
+		if interrupted {
+			t.interrupted.Add(jobID)
+		}
+
 		r.Status = deploymentRunStatusFailed
 		r.Message = strings.TrimSpace(message)
 		r.UpdatedAt = now
@@ -407,6 +609,8 @@ func (t *deploymentRunTracker) Get(jobID string) (deploymentRun, bool) {
 	if t == nil {
 		return deploymentRun{}, false
 	}
+
+	t.syncHistory()
 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -551,7 +755,24 @@ func (t *deploymentRunTracker) cleanup(now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.syncHistoryLocked(now)
 	t.cleanupLocked(now)
+}
+
+// syncHistory includes changes that another process made to the stored runs.
+func (t *deploymentRunTracker) syncHistory() {
+	t.mu.RLock()
+	shared := t.historyShared
+	t.mu.RUnlock()
+
+	if !shared {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.syncHistoryLocked(time.Now().UTC())
 }
 
 // cleanupLocked performs the actual cleanup of expired runs. Assumes the caller holds the write lock.
@@ -565,7 +786,7 @@ func (t *deploymentRunTracker) cleanupLocked(now time.Time) {
 			if ok && (run.CreatedAt.After(cutoffTime) || !isTerminalDeploymentRunStatus(run.Status)) {
 				newOrder = append(newOrder, jobID)
 			} else if ok {
-				delete(t.runs, jobID)
+				t.forgetLocked(jobID)
 			}
 		}
 
@@ -583,13 +804,13 @@ func (t *deploymentRunTracker) upsert(run deploymentRun) {
 			run.CreatedAt = existing.CreatedAt
 		}
 
-		t.runs[run.JobID] = run
+		t.storeLocked(run)
 		t.pruneTerminalRuns(run.Trigger)
 
 		return
 	}
 
-	t.runs[run.JobID] = run
+	t.storeLocked(run)
 	order := t.orderByTrigger[run.Trigger]
 	t.orderByTrigger[run.Trigger] = append(order, run.JobID)
 	t.pruneTerminalRuns(run.Trigger)
@@ -613,7 +834,7 @@ func (t *deploymentRunTracker) pruneTerminalRuns(trigger deploymentRunTrigger) {
 
 		jobID := t.orderByTrigger[trigger][terminalIndex]
 		t.orderByTrigger[trigger] = slices.Delete(t.orderByTrigger[trigger], terminalIndex, terminalIndex+1)
-		delete(t.runs, jobID)
+		t.forgetLocked(jobID)
 	}
 }
 
@@ -629,7 +850,7 @@ func (t *deploymentRunTracker) update(jobID string, fn func(*deploymentRun)) {
 	}
 
 	fn(&run)
-	t.runs[jobID] = run
+	t.storeLocked(run)
 	t.pruneTerminalRuns(run.Trigger)
 }
 

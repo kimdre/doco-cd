@@ -73,12 +73,22 @@ func (c *Runs) ListScheduledJobs(ctx context.Context, contextName, stackName str
 
 // ScheduledRunStarted records a resolved scheduler execution without resetting an admitted run.
 func (c *Runs) ScheduledRunStarted(execution scheduler.RunExecution) {
-	c.tracker.TrackScheduledRunStarted(execution.RunID, execution.JobName, execution.Context, execution.Stack, execution.StartedAt)
+	c.tracker.TrackScheduledRunStarted(execution.RunID, execution.JobName, execution.Context, execution.Stack, execution.StartedAt, execution.Recovered)
 }
 
 // ScheduledRunFinished finalizes scheduler-owned executions at most once.
 func (c *Runs) ScheduledRunFinished(runID string, err error) {
 	c.tracker.MarkScheduledRunFinished(runID, err)
+}
+
+// ScheduledRunStartTime returns the start time of a scheduled run, which can be from a previous process.
+func (c *Runs) ScheduledRunStartTime(runID string) (time.Time, bool) {
+	run, ok := c.tracker.Get(runID)
+	if !ok || run.Trigger != deploymentRunTriggerScheduledJob || run.StartedAt == nil {
+		return time.Time{}, false
+	}
+
+	return *run.StartedAt, true
 }
 
 // TriggerScheduledJob accepts and executes one scheduled job under the shared run lifecycle.

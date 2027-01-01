@@ -19,6 +19,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/notification"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/source/oci"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/syncwindow"
@@ -260,6 +261,7 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 		close(errs)
 
 		failedRuns := 0
+		handovers := 0
 
 		var (
 			lifecycleErr error
@@ -314,6 +316,10 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 
 			failedRuns++
 
+			if errors.Is(runErr, selfupdate.ErrHandover) {
+				handovers++
+			}
+
 			if lifecycleErr == nil && IsLifecycleCancellation(runErr) {
 				lifecycleErr = runErr
 			}
@@ -321,6 +327,11 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 
 		if failedRuns > 0 {
 			err := &PollRunsFailedError{Failed: failedRuns, Total: len(configs), Cause: lifecycleErr}
+
+			// The new doco-cd process reports the result of a self-update.
+			if handovers == failedRuns {
+				return SkippedRun(selfupdate.ErrHandover.Error()), err
+			}
 
 			return FailedRun(err.Error()), err
 		}
@@ -403,6 +414,11 @@ func (c *Runs) RunConfiguredPoll(
 		if errors.Is(err, stages.ErrSyncWindowBlocked) || errors.Is(err, stages.ErrRetrySuppressed) ||
 			errors.Is(err, stages.ErrDeploymentPaused) {
 			return SkippedRun(err.Error()), nil
+		}
+
+		// The new doco-cd process reports the result of a self-update.
+		if errors.Is(err, selfupdate.ErrHandover) {
+			return SkippedRun(selfupdate.ErrHandover.Error()), err
 		}
 
 		if err != nil {

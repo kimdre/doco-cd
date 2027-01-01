@@ -72,7 +72,7 @@ type Dependencies struct {
 	SecretProvider    secretprovider.SecretProvider
 	Poll              PollDependencies
 	// StorageDir is the data directory holding the source stores whose Git
-	// mirrors TriggerMirrorCompaction compacts.
+	// mirrors TriggerMirrorCompaction compacts. It also holds the run history.
 	StorageDir string
 }
 
@@ -82,7 +82,7 @@ func NewRuns(applicationCtx context.Context, log *slog.Logger, dependencies Depe
 		panic(fmt.Errorf("validate control-plane dependencies: %w", err))
 	}
 
-	return newRuns(
+	runs := newRuns(
 		applicationCtx,
 		newBackgroundWork(),
 		newDeploymentRunTracker(dependencies.MaxRunsPerTrigger),
@@ -98,6 +98,10 @@ func NewRuns(applicationCtx context.Context, log *slog.Logger, dependencies Depe
 		),
 		newControlPlaneStorage(dependencies.StorageDir),
 	)
+
+	runs.tracker.restoreHistory(dependencies.StorageDir, log)
+
+	return runs
 }
 
 func newRuns(
@@ -278,7 +282,7 @@ func (c *Runs) executeRegistered(
 func (c *Runs) finish(jobID string, result RunResult, err error) {
 	if result.Status == "" {
 		if err != nil {
-			c.MarkFailed(jobID, err.Error())
+			c.tracker.markFailed(jobID, err.Error(), IsLifecycleCancellation(err))
 
 			return
 		}
@@ -295,7 +299,7 @@ func (c *Runs) finish(jobID string, result RunResult, err error) {
 			message = err.Error()
 		}
 
-		c.MarkFailed(jobID, message)
+		c.tracker.markFailed(jobID, message, IsLifecycleCancellation(err))
 	case deploymentRunStatusSkipped:
 		c.MarkSkipped(jobID, result.Message)
 	default:

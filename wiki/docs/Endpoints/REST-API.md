@@ -193,7 +193,7 @@ If the application is not healthy, the endpoint returns a `503` status code and 
 
 ### Deployment Runs
 
-The API tracks deployment-related runs (for example webhook-triggered deployments, API- or [signal](../Poll-Settings.md#trigger-a-poll-run-with-a-signal)-triggered poll runs, and automatic, manual, or recovered scheduled-job executions) in memory.
+The API tracks deployment-related runs (for example webhook-triggered deployments, API- or [signal](../Poll-Settings.md#trigger-a-poll-run-with-a-signal)-triggered poll runs, and automatic, manual, or recovered scheduled-job executions).
 Use these endpoints to inspect the current status and recent history by `job_id`.
 Each run's `deployments` collection reports the resolved stack and Docker context targets. A single poll or webhook run can contain targets from multiple contexts.
 For failed Compose post-start checks, each affected target can include a `container_diagnostics` array with up to three containers.
@@ -212,8 +212,16 @@ Mixed paused/active runs succeed if active work succeeds; any real failure takes
 
 History is bounded by the configured per-trigger limit (currently 50 runs in the application) and a seven-day TTL.
 All run timestamps use doco-cd's configured timezone (`TZ`), including the UTC offset for each timestamp.
-Accepted and running records are protected from eviction until they become terminal. History is not persisted across
-doco-cd restarts; retained `one_off` scheduled executions can be reconstructed during recovery.
+Accepted and running records are protected from eviction until they become terminal.
+
+The history is stored in the `run-history` directory of the [data mount](../App-Settings.md#storage-settings), so it is still
+available after a restart or [self-update](../Advanced/Self-Updating.md) of doco-cd. A run that was accepted or running when doco-cd
+stopped is then `failed` with the message `doco-cd stopped before the run finished, its result is unknown`, and its `finished_at`
+is the time of its last recorded change. doco-cd does not repeat such a run. If it [recovers](../Advanced/Job-Scheduling.md#one_off)
+a `one_off` scheduled job, the run continues and gets the result of the job. This also applies if a shutdown canceled the run and it
+is `failed` with a message such as `context canceled`.
+
+A run that starts a self-update is `skipped` with the message `self-update handover in progress`.
 
 #### Example Requests
 
