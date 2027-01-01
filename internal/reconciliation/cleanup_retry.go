@@ -279,6 +279,9 @@ func (m *Manager) refreshCleanupRetry(ctx context.Context, key string, entry *cl
 		return false, nil
 	}
 
+	// A retry is not part of a run, so no run releases the results of its removals.
+	defer m.releaseStackCompletions(req.key())
+
 	fresh, release, err := req.RefreshCleanup(ctx)
 	if release != nil {
 		defer release()

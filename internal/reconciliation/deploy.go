@@ -52,6 +52,9 @@ func (m *Manager) Deploy(ctx context.Context, req DeployRequest) error {
 		return fmt.Errorf("%w: refusing to use its deployment configuration before trust-policy verification", ErrOCIArtifactNotVerified)
 	}
 
+	finishRun := m.beginRun(req)
+	defer finishRun()
+
 	req.pauseGeneration = m.observePause(req)
 	m.cancelCleanupRetry(req)
 
@@ -186,7 +189,8 @@ func (m *Manager) cleanupObsolete(ctx context.Context, req DeployRequest, gate *
 		for swarmMode, modeConfigs := range modes {
 			deferred, err := cleanupObsoleteAutoDiscoveredContainersResult(ctx, req.Logger,
 				entry.cli, swarmMode, contextName, cleanupReq,
-				modeConfigs, m.notifier, m.removalPredicate(cleanupReq, contextName, gate))
+				modeConfigs, m.notifier, m.removalPredicate(cleanupReq, contextName, gate),
+				m.removalRecorder(cleanupReq, contextName))
 			pending = pending || deferred
 
 			if err != nil {

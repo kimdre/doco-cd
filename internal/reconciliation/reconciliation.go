@@ -577,6 +577,9 @@ func (j *job) cleanupObsoleteStacks(ctx context.Context, jobLog *slog.Logger, co
 	// for cleanup, so we inspect the correct remote daemon for obsolete containers.
 	contextCLI := j.cliForContext(contextName)
 	cleanupReq := j.cleanupRequest()
+
+	defer j.manager.releaseStackCompletions(cleanupReq.key())
+
 	contextDCs := filterConfigsByMode(filterConfigsByContext(cleanupReq.DeployConfigs, contextName), j.swarmModeForContext(contextName), swarmMode)
 
 	// Removing an obsolete stack is a change, not the recovery of a deployed
@@ -588,7 +591,8 @@ func (j *job) cleanupObsoleteStacks(ctx context.Context, jobLog *slog.Logger, co
 
 	pending, cleanupErr := cleanupObsoleteAutoDiscoveredContainersResult(ctx, jobLog,
 		contextCLI, swarmMode, contextName, cleanupReq,
-		contextDCs, j.manager.notifier, j.manager.removalPredicate(cleanupReq, contextName, removalGate))
+		contextDCs, j.manager.notifier, j.manager.removalPredicate(cleanupReq, contextName, removalGate),
+		j.manager.removalRecorder(cleanupReq, contextName))
 	// This event covers one context. It must not clear retries for other contexts.
 	if pending || cleanupErr != nil {
 		j.manager.scheduleCleanupRetry(ctx, cleanupReq, true)

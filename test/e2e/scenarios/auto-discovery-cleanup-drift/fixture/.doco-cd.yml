@@ -1,0 +1,10 @@
+name: e2e-ad-drift-root
+working_dir: apps
+auto_discovery:
+  enabled: true
+  delete: true
+reconciliation:
+  enabled: true
+  events: [die]
+swarm:
+  enabled: false
