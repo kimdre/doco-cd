@@ -297,7 +297,7 @@ func TestRecoveredExecutionUsesOriginalIDAndTime(t *testing.T) {
 
 	worker.recoverExecution(context.Background(), &record, job)
 
-	if len(reporter.starts) != 1 || !reporter.starts[0].StartedAt.Equal(originalStart) || reporter.starts[0].RunID != record.RunID {
+	if len(reporter.starts) != 1 || !reporter.starts[0].Recovered || !reporter.starts[0].StartedAt.Equal(originalStart) || reporter.starts[0].RunID != record.RunID {
 		t.Fatalf("recovery lost original identity: %#v", reporter.starts)
 	}
 

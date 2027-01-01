@@ -162,7 +162,7 @@ func (s *scheduler) recoverExecution(ctx context.Context, record *executionRecor
 
 		if artifact.startedAt != nil {
 			runStart = artifact.startedAt
-			s.startTrackedRun(job, record.RunID, *runStart)
+			s.startTrackedRun(job, record.RunID, *runStart, true)
 
 			defer func() {
 				s.finishTrackedRun(record.RunID, &runErr, recover())

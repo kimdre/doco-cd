@@ -15,6 +15,8 @@ type RunExecution struct {
 	Stack     string
 	Mode      string
 	StartedAt time.Time
+	// Recovered is set if the scheduler continues an execution whose original run was canceled or lost.
+	Recovered bool
 }
 
 // RunReporter connects scheduler executions to the shared run history.
@@ -24,7 +26,7 @@ type RunReporter interface {
 }
 
 // startTrackedRun records the start of a scheduled run in the shared run history.
-func (s *scheduler) startTrackedRun(job scheduledJob, runID string, startedAt time.Time) {
+func (s *scheduler) startTrackedRun(job scheduledJob, runID string, startedAt time.Time, recovered bool) {
 	if s.runReporter != nil {
 		s.runReporter.ScheduledRunStarted(RunExecution{
 			RunID:     runID,
@@ -33,6 +35,7 @@ func (s *scheduler) startTrackedRun(job scheduledJob, runID string, startedAt ti
 			Stack:     getJobStackName(job),
 			Mode:      string(job.mode),
 			StartedAt: startedAt,
+			Recovered: recovered,
 		})
 	}
 

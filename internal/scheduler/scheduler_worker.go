@@ -281,7 +281,7 @@ func (s *scheduler) triggerRun(ctx context.Context, job scheduledJob, cfg docker
 
 		runStart := time.Now()
 		runID := id.New()
-		s.startTrackedRun(job, runID, runStart)
+		s.startTrackedRun(job, runID, runStart, false)
 
 		var runErr error
 		defer func() {

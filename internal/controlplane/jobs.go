@@ -73,7 +73,7 @@ func (c *Runs) ListScheduledJobs(ctx context.Context, contextName, stackName str
 
 // ScheduledRunStarted records a resolved scheduler execution without resetting an admitted run.
 func (c *Runs) ScheduledRunStarted(execution scheduler.RunExecution) {
-	c.tracker.TrackScheduledRunStarted(execution.RunID, execution.JobName, execution.Context, execution.Stack, execution.StartedAt)
+	c.tracker.TrackScheduledRunStarted(execution.RunID, execution.JobName, execution.Context, execution.Stack, execution.StartedAt, execution.Recovered)
 }
 
 // ScheduledRunFinished finalizes scheduler-owned executions at most once.

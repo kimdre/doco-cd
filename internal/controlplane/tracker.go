@@ -125,6 +125,9 @@ type deploymentRunTracker struct {
 	// interrupted contains the runs that failed only because they were cut off: their process ended, or a shutdown or a
 	// canceled request ended a scheduled run. The scheduler may continue such a run.
 	interrupted set.Set[string]
+	// recovered contains the runs that the scheduler continued in this process. Only the scheduler can finish them,
+	// because the original request can report its cancellation at any time after that.
+	recovered set.Set[string]
 	// historyShared is set while another process can still change the stored runs, for example during a self-update.
 	historyShared bool
 }
@@ -161,6 +164,7 @@ func newDeploymentRunTracker(maxPerType map[deploymentRunTrigger]int) *deploymen
 		ttl:               deploymentRunTTL,
 		foreign:           set.New[string](),
 		interrupted:       set.New[string](),
+		recovered:         set.New[string](),
 	}
 }
 
@@ -296,6 +300,7 @@ func (t *deploymentRunTracker) forgetLocked(jobID string) {
 	delete(t.runs, jobID)
 	t.foreign.Remove(jobID)
 	t.interrupted.Remove(jobID)
+	t.recovered.Remove(jobID)
 
 	if t.history != nil {
 		t.history.remove(jobID)
@@ -324,7 +329,8 @@ func (t *deploymentRunTracker) TrackAccepted(jobID string, trigger deploymentRun
 }
 
 // TrackScheduledRunStarted creates or updates a resolved execution, preserving admission timestamps.
-func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextName, stackName string, startedAt time.Time) {
+// If recovered is set, the scheduler continues an execution, which can reopen an interrupted run.
+func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextName, stackName string, startedAt time.Time, recovered bool) {
 	if t == nil || jobID == "" {
 		return
 	}
@@ -342,8 +348,7 @@ func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextN
 	t.syncHistoryLocked(now)
 
 	run, exists := t.runs[jobID]
-	if exists && t.interrupted.Contains(jobID) {
-		// The scheduler found the job of the interrupted run and continues it.
+	if exists && recovered && t.interrupted.Contains(jobID) {
 		run.Status = deploymentRunStatusRunning
 		run.Message = ""
 		run.FinishedAt = nil
@@ -355,13 +360,16 @@ func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextN
 	t.interrupted.Remove(jobID)
 	t.cleanupLocked(now)
 
+	if recovered {
+		t.recovered.Add(jobID)
+	}
+
 	if !exists {
 		run = deploymentRun{
 			JobID:     jobID,
 			Trigger:   deploymentRunTriggerScheduledJob,
 			CreatedAt: startedAt,
 		}
-		t.orderByTrigger[run.Trigger] = append(t.orderByTrigger[run.Trigger], jobID)
 	}
 
 	run.Status = deploymentRunStatusRunning
@@ -378,22 +386,25 @@ func (t *deploymentRunTracker) TrackScheduledRunStarted(jobID, jobName, contextN
 	}
 
 	t.storeLocked(run)
+
+	if !exists {
+		t.orderRunsLocked() // A recovered run can be older than the other runs.
+	}
+
 	t.pruneTerminalRuns(run.Trigger)
 }
 
 // MarkScheduledRunFinished leaves already-terminal records unchanged, including during recovery retries.
-// A canceled run is not final, because the scheduler keeps its job for recovery and reports the real result later.
+// A canceled run is marked as interrupted, because the scheduler keeps its job and can continue it.
 func (t *deploymentRunTracker) MarkScheduledRunFinished(jobID string, err error) {
 	if t == nil {
 		return
 	}
 
 	t.update(jobID, func(run *deploymentRun) {
-		if isTerminalDeploymentRunStatus(run.Status) && !t.interrupted.Contains(jobID) {
+		if isTerminalDeploymentRunStatus(run.Status) {
 			return
 		}
-
-		t.interrupted.Remove(jobID)
 
 		now := time.Now().UTC()
 		run.Status = deploymentRunStatusSucceeded
@@ -460,8 +471,8 @@ func (t *deploymentRunTracker) MarkFailed(jobID, message string) {
 	t.markFailed(jobID, message, false)
 }
 
-// markFailed marks a run as failed. If it was interrupted, the scheduler may continue it. The scheduler can even finish
-// it before the interruption is reported, so an interruption does not replace the result of a scheduled run.
+// markFailed marks a run as failed. If it was interrupted, the scheduler may continue it.
+// It does not change a run that the scheduler already continues or has finished after that.
 func (t *deploymentRunTracker) markFailed(jobID, message string, interrupted bool) {
 	if t == nil {
 		return
@@ -470,7 +481,7 @@ func (t *deploymentRunTracker) markFailed(jobID, message string, interrupted boo
 	now := time.Now().UTC()
 
 	t.update(jobID, func(r *deploymentRun) {
-		if interrupted && r.Trigger == deploymentRunTriggerScheduledJob && isTerminalDeploymentRunStatus(r.Status) {
+		if t.recovered.Contains(jobID) {
 			return
 		}
 

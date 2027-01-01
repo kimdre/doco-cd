@@ -187,8 +187,8 @@ func TestRunHistoryContinuesRecoveredScheduledRun(t *testing.T) {
 
 	before, stop := startTestTracker(t, dir, nil)
 	before.TrackAccepted("recovered", RunTriggerScheduledJob)
-	before.TrackScheduledRunStarted("recovered", "backup", "", "app", startedAt)
-	before.TrackScheduledRunStarted("failed", "backup", "", "app", startedAt)
+	before.TrackScheduledRunStarted("recovered", "backup", "", "app", startedAt, false)
+	before.TrackScheduledRunStarted("failed", "backup", "", "app", startedAt, false)
 	before.MarkScheduledRunFinished("failed", errors.New("exit code 1"))
 	stop()
 
@@ -198,7 +198,7 @@ func TestRunHistoryContinuesRecoveredScheduledRun(t *testing.T) {
 	stop()
 
 	after, _ := startTestTracker(t, dir, nil)
-	after.TrackScheduledRunStarted("recovered", "backup", "", "app", startedAt)
+	after.TrackScheduledRunStarted("recovered", "backup", "", "app", startedAt, true)
 
 	if run := requireRun(t, after, "recovered", RunStatusRunning); run.Message != "" || run.FinishedAt != nil {
 		t.Fatalf("continued run = %#v", run)
@@ -207,7 +207,7 @@ func TestRunHistoryContinuesRecoveredScheduledRun(t *testing.T) {
 	after.MarkScheduledRunFinished("recovered", nil)
 	requireRun(t, after, "recovered", RunStatusSucceeded)
 
-	after.TrackScheduledRunStarted("failed", "backup", "", "app", startedAt)
+	after.TrackScheduledRunStarted("failed", "backup", "", "app", startedAt, true)
 
 	if run := requireRun(t, after, "failed", RunStatusFailed); run.Message != "exit code 1" {
 		t.Fatalf("a finished run changed: %#v", run)
@@ -221,8 +221,8 @@ func TestRunHistoryContinuesCanceledScheduledRun(t *testing.T) {
 	const jobID = "recovered"
 
 	canceled := errors.Join(errors.New("wait for container"), context.Canceled)
-	start := func(tracker *deploymentRunTracker) {
-		tracker.TrackScheduledRunStarted(jobID, "backup", "", "app", time.Now().Add(-time.Minute))
+	start := func(tracker *deploymentRunTracker, recovered bool) {
+		tracker.TrackScheduledRunStarted(jobID, "backup", "", "app", time.Now().Add(-time.Minute), recovered)
 	}
 
 	for _, tc := range []struct {
@@ -231,7 +231,7 @@ func TestRunHistoryContinuesCanceledScheduledRun(t *testing.T) {
 		cancel func(t *testing.T, tracker *deploymentRunTracker)
 	}{
 		{"scheduled", func(_ *testing.T, tracker *deploymentRunTracker) {
-			start(tracker)
+			start(tracker, false)
 			tracker.MarkScheduledRunFinished(jobID, canceled)
 		}},
 		{"triggered", func(t *testing.T, tracker *deploymentRunTracker) {
@@ -241,7 +241,7 @@ func TestRunHistoryContinuesCanceledScheduledRun(t *testing.T) {
 				tracker: tracker,
 				scheduledJobs: testScheduledJobOperations{
 					triggerNow: func(context.Context, string, string, string, secretprovider.SecretProvider) (string, error) {
-						start(tracker)
+						start(tracker, false)
 
 						return jobID, canceled
 					},
@@ -263,41 +263,79 @@ func TestRunHistoryContinuesCanceledScheduledRun(t *testing.T) {
 
 			// The second process recovers the job and is stopped as well.
 			second, stop := startTestTracker(t, dir, nil)
-			start(second)
+			start(second, true)
 			requireRun(t, second, jobID, RunStatusRunning)
 			second.MarkScheduledRunFinished(jobID, canceled)
 			requireRun(t, second, jobID, RunStatusFailed)
 			stop()
 
 			third, stop := startTestTracker(t, dir, nil)
-			start(third)
+			start(third, true)
 			third.MarkScheduledRunFinished(jobID, nil)
 			requireRun(t, third, jobID, RunStatusSucceeded)
 			stop()
 
 			// A real result is final.
 			fourth, _ := startTestTracker(t, dir, nil)
-			start(fourth)
+			start(fourth, true)
 			fourth.MarkScheduledRunFinished(jobID, errors.New("exit code 1"))
 			requireRun(t, fourth, jobID, RunStatusSucceeded)
 		})
 	}
 }
 
-// After a canceled request, recovery in the same process can start before the request marks the run as failed.
-func TestCanceledScheduledRunGetsRecoveredResult(t *testing.T) {
+// After a canceled request, recovery in the same process can start before the request reports the cancellation.
+func TestCanceledScheduledRunStaysActiveDuringRecovery(t *testing.T) {
 	t.Parallel()
 
-	tracker := newDeploymentRunTracker(nil)
+	tracker := newDeploymentRunTracker(map[RunTrigger]int{RunTriggerScheduledJob: 1})
 	runs := &Runs{tracker: tracker}
 
-	tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
-	tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now(), false)
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now(), true)
 	runs.finish("run", FailedRun("canceled"), context.Canceled)
+	requireRun(t, tracker, "run", RunStatusRunning)
+
+	// An active run must not be removed for a new one.
+	tracker.TrackAccepted("newer", RunTriggerScheduledJob)
+	requireRun(t, tracker, "run", RunStatusRunning)
+	tracker.MarkSucceeded("newer", "done")
+
 	tracker.MarkScheduledRunFinished("run", nil)
 
 	if run := requireRun(t, tracker, "run", RunStatusSucceeded); run.Message != "scheduled job run completed" {
 		t.Fatalf("message = %q", run.Message)
+	}
+}
+
+// A recovered run that the cleanup at startup removed must return to its old position in the list.
+func TestRunHistoryOrdersRecoveredRun(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	startedAt := time.Now().Add(-deploymentRunTTL - time.Hour)
+
+	before, stop := startTestTracker(t, dir, nil)
+	before.TrackScheduledRunStarted("old", "backup", "", "app", startedAt, false)
+	before.TrackScheduledRunStarted("new", "backup", "", "app", time.Now(), false)
+	before.MarkScheduledRunFinished("new", nil)
+	stop()
+
+	after, _ := startTestTracker(t, dir, nil)
+	if _, ok := after.Get("old"); ok {
+		t.Fatal("expired run was not removed at startup")
+	}
+
+	after.TrackScheduledRunStarted("old", "backup", "", "app", startedAt, true)
+
+	for _, trigger := range []RunTrigger{"", RunTriggerScheduledJob} {
+		if got := runIDs(after.List(0, string(trigger), "")); !slices.Equal(got, []string{"new", "old"}) {
+			t.Errorf("runs for trigger %q = %v", trigger, got)
+		}
+
+		if got := runIDs(after.List(1, string(trigger), "")); !slices.Equal(got, []string{"new"}) {
+			t.Errorf("latest run for trigger %q = %v", trigger, got)
+		}
 	}
 }
 
@@ -320,8 +358,8 @@ func TestCanceledScheduledRunKeepsRecoveredResult(t *testing.T) {
 			tracker, stop := startTestTracker(t, dir, nil)
 			runs := &Runs{tracker: tracker}
 
-			tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
-			tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+			tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now(), false)
+			tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now(), true)
 			tracker.MarkScheduledRunFinished("run", tc.err)
 			recovered := requireRun(t, tracker, "run", tc.status)
 
@@ -336,7 +374,7 @@ func TestCanceledScheduledRunKeepsRecoveredResult(t *testing.T) {
 			}
 
 			// The recovered result is final.
-			restarted.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+			restarted.TrackScheduledRunStarted("run", "backup", "", "app", time.Now(), true)
 			requireRun(t, restarted, "run", tc.status)
 		})
 	}
@@ -349,9 +387,9 @@ func TestRunHistoryContinuesExpiredScheduledRun(t *testing.T) {
 	startedAt := time.Now().Add(-deploymentRunTTL - time.Hour)
 
 	tracker, _ := startTestTracker(t, dir, nil)
-	tracker.TrackScheduledRunStarted("run", "backup", "", "app", startedAt)
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", startedAt, false)
 	tracker.MarkScheduledRunFinished("run", context.Canceled)
-	tracker.TrackScheduledRunStarted("run", "backup", "", "app", startedAt)
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", startedAt, true)
 
 	if run := requireRun(t, tracker, "run", RunStatusRunning); !run.CreatedAt.Equal(startedAt) || !run.StartedAt.Equal(startedAt) {
 		t.Fatalf("continued run = %#v", run)
@@ -534,7 +572,7 @@ func TestRunHistoryRejectsUnsafeJobIDs(t *testing.T) {
 
 	storageDir := t.TempDir()
 	tracker, _ := startTestTracker(t, storageDir, nil)
-	tracker.TrackScheduledRunStarted("../outside", "backup", "", "app", time.Now())
+	tracker.TrackScheduledRunStarted("../outside", "backup", "", "app", time.Now(), false)
 	requireRun(t, tracker, "../outside", RunStatusRunning)
 
 	if _, err := os.Stat(filepath.Join(storageDir, "outside.json")); !errors.Is(err, os.ErrNotExist) {
