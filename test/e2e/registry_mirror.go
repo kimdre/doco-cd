@@ -18,6 +18,11 @@ const (
 	registryMirrorAlias = "registry-mirror"
 	registryMirrorURL   = "http://" + registryMirrorAlias + ":" + ociRegistryPort
 	dockerHubURL        = "https://registry-1.docker.io"
+
+	// registryMirrorStartTimeout limits the whole start of the cache, including
+	// the image pull, which Testcontainers can otherwise retry for up to 15 minutes.
+	// All remote scenarios wait for the start before they can run without the cache.
+	registryMirrorStartTimeout = 2 * time.Minute
 )
 
 // registryMirror is a pull-through cache for Docker Hub that all remote Docker
@@ -49,12 +54,16 @@ func ensureRegistryMirror(ctx context.Context) (*registryMirror, error) {
 }
 
 func startRegistryMirror(ctx context.Context) (*registryMirror, error) {
-	net, err := tcnetwork.New(ctx)
+	// Cleanup uses ctx, so it also works after the start timed out.
+	startCtx, cancel := context.WithTimeout(ctx, registryMirrorStartTimeout)
+	defer cancel()
+
+	net, err := tcnetwork.New(startCtx)
 	if err != nil {
 		return nil, fmt.Errorf("create registry mirror network: %w", err)
 	}
 
-	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+	c, err := testcontainers.GenericContainer(startCtx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:          ociRegistryImage,
 			Name:           fmt.Sprintf("doco-cd-e2e-registry-mirror-%d", os.Getpid()),
