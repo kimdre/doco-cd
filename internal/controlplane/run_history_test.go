@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -297,6 +298,81 @@ func TestCanceledScheduledRunGetsRecoveredResult(t *testing.T) {
 
 	if run := requireRun(t, tracker, "run", RunStatusSucceeded); run.Message != "scheduled job run completed" {
 		t.Fatalf("message = %q", run.Message)
+	}
+}
+
+// Recovery can also finish before the canceled request marks the run as failed.
+func TestCanceledScheduledRunKeepsRecoveredResult(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status RunStatus
+	}{
+		{name: "succeeded", status: RunStatusSucceeded},
+		{name: "failed", err: errors.New("exit code 1"), status: RunStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			tracker, stop := startTestTracker(t, dir, nil)
+			runs := &Runs{tracker: tracker}
+
+			tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+			tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+			tracker.MarkScheduledRunFinished("run", tc.err)
+			recovered := requireRun(t, tracker, "run", tc.status)
+
+			runs.finish("run", FailedRun("context canceled"), context.Canceled)
+			stop()
+
+			restarted, _ := startTestTracker(t, dir, nil)
+			for _, tracker := range []*deploymentRunTracker{tracker, restarted} {
+				if run := requireRun(t, tracker, "run", tc.status); run.Message != recovered.Message {
+					t.Fatalf("message = %q, want %q", run.Message, recovered.Message)
+				}
+			}
+
+			// The recovered result is final.
+			restarted.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+			requireRun(t, restarted, "run", tc.status)
+		})
+	}
+}
+
+func TestRunHistoryContinuesExpiredScheduledRun(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	startedAt := time.Now().Add(-deploymentRunTTL - time.Hour)
+
+	tracker, _ := startTestTracker(t, dir, nil)
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", startedAt)
+	tracker.MarkScheduledRunFinished("run", context.Canceled)
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", startedAt)
+
+	if run := requireRun(t, tracker, "run", RunStatusRunning); !run.CreatedAt.Equal(startedAt) || !run.StartedAt.Equal(startedAt) {
+		t.Fatalf("continued run = %#v", run)
+	}
+
+	if got := runIDs(tracker.List(0, "", "")); !slices.Equal(got, []string{"run"}) {
+		t.Fatalf("listed runs = %v", got)
+	}
+
+	tracker.MarkScheduledRunFinished("run", nil)
+
+	if got := runIDs(tracker.List(0, "", "")); len(got) != 0 {
+		t.Fatalf("expired runs after completion = %v", got)
+	}
+
+	if _, ok := tracker.Get("run"); ok {
+		t.Fatal("expired run was not removed after completion")
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, runHistoryDir, "run.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stored run after completion: %v", err)
 	}
 }
 
