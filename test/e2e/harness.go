@@ -624,16 +624,21 @@ func (h *Harness) daemonEnv() map[string]string {
 func (h *Harness) startRemoteDocker() {
 	h.t.Helper()
 
+	mirror, err := ensureRegistryMirror(h.ctx)
+	if err != nil {
+		h.t.Fatalf("start registry mirror: %v", err)
+	}
+
 	h.logf("waiting for remote Docker API")
 
 	remote, err := testcontainers.GenericContainer(h.ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:          docker.TestRemoteDockerImage,
 			Name:           h.containerName("remote-docker"),
-			Networks:       []string{h.net.Name},
+			Networks:       []string{h.net.Name, mirror.net.Name},
 			NetworkAliases: map[string][]string{h.net.Name: {"remote-docker"}},
 			Env:            map[string]string{"DOCKER_TLS_CERTDIR": ""},
-			Cmd:            []string{"--host=tcp://0.0.0.0:2375"},
+			Cmd:            []string{"--host=tcp://0.0.0.0:2375", "--registry-mirror=" + registryMirrorURL},
 			ExposedPorts:   []string{"2375/tcp"},
 			HostConfigModifier: func(hc *container.HostConfig) {
 				hc.Privileged = true
