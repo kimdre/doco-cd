@@ -68,8 +68,10 @@ func resolveUnchangedImage(ctx context.Context, apiClient client.DistributionAPI
 	result, err := apiClient.DistributionInspect(ctx, reference.FamiliarString(ref),
 		client.DistributionInspectOptions{EncodedRegistryAuth: encodedAuth})
 	if err == nil && !pinned {
-		// An unusable digest counts as a failed lookup.
-		ref, err = reference.WithDigest(ref, result.Descriptor.Digest)
+		// An invalid digest counts as a failed lookup. WithDigest does not check its length.
+		if err = result.Descriptor.Digest.Validate(); err == nil {
+			ref, err = reference.WithDigest(ref, result.Descriptor.Digest)
+		}
 	}
 
 	if err != nil {

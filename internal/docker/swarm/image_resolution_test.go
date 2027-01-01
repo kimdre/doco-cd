@@ -54,6 +54,7 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 		errLookup     = errors.New("toomanyrequests")
 
 		malformedDigest = digest.Digest("sha256:invalid")
+		truncatedDigest = newDigest[:len("sha256:")+32]
 	)
 
 	for _, tc := range []struct {
@@ -82,6 +83,10 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 		{
 			name: "malformed digest keeps the deployed digest", image: "example:1", liveLabel: "example:1", liveImage: pinned,
 			badDigest: &malformedDigest, want: pinned, wantPlatforms: livePlatforms, wantLookup: "example:1",
+		},
+		{
+			name: "truncated digest keeps the deployed digest", image: "example:1", liveLabel: "example:1", liveImage: pinned,
+			badDigest: &truncatedDigest, want: pinned, wantPlatforms: livePlatforms, wantLookup: "example:1",
 		},
 		{
 			name: "failed lookup replaces another repository", image: "example:1", liveLabel: "example:1", liveImage: "other:1@" + oldDigest.String(),
