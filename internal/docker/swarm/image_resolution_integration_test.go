@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,21 @@ func TestDeployServicesRegistryOutageIntegration(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
+
+	info, err := apiClient.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		t.Fatalf("get Docker info: %v", err)
+	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatalf("get hostname: %v", err)
+	}
+
+	// The test registry listens on the loopback address of this host.
+	if info.Info.Name != hostname {
+		t.Skipf("Docker runs on %s instead of this host (%s), skipping registry outage integration test", info.Info.Name, hostname)
+	}
 
 	const source = "busybox:latest"
 
@@ -91,6 +107,9 @@ func TestDeployServicesRegistryOutageIntegration(t *testing.T) {
 			Mode:   swarmTypes.ServiceMode{Replicated: &swarmTypes.ReplicatedService{Replicas: &replicas}},
 			TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{
 				Image: image, Command: []string{"sleep", "600"}, Env: env, StopGracePeriod: &gracePeriod,
+			}, Placement: &swarmTypes.Placement{
+				// Other nodes cannot reach the loopback address of this host.
+				Constraints: []string{"node.id==" + info.Info.Swarm.NodeID},
 			}},
 		}
 

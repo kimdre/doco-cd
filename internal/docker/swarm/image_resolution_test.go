@@ -73,6 +73,26 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 			lookupErr: errLookup, want: pinned, wantPlatforms: livePlatforms, wantLookup: pinned,
 		},
 		{
+			name: "failed lookup replaces another repository", image: "example:1", liveLabel: "example:1", liveImage: "other:1@" + oldDigest.String(),
+			lookupErr: errLookup, want: "example:1",
+		},
+		{
+			name: "failed lookup replaces another tag", image: "example:1", liveLabel: "example:1", liveImage: "example:2@" + oldDigest.String(),
+			lookupErr: errLookup, want: "example:1",
+		},
+		{
+			name: "failed lookup replaces an unknown tag", image: "example", liveLabel: "example", liveImage: "example@" + oldDigest.String(),
+			lookupErr: errLookup, want: "example",
+		},
+		{
+			name: "failed lookup replaces another pinned digest", image: pinned, liveLabel: pinned, liveImage: "example:1@" + newDigest.String(),
+			lookupErr: errLookup, want: pinned,
+		},
+		{
+			name: "failed lookup restores the tag of a pinned image", image: pinned, liveLabel: pinned, liveImage: "example:2@" + oldDigest.String(),
+			lookupErr: errLookup, want: pinned, wantPlatforms: livePlatforms, wantLookup: pinned,
+		},
+		{
 			name: "moved tag updates the image", image: "example:1", liveLabel: "example:1", liveImage: pinned,
 			want: "example:1@" + newDigest.String(), wantPlatforms: newPlatforms, wantLookup: "example:1",
 		},

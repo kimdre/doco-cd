@@ -36,7 +36,8 @@ If this lookup fails and the image reference in the Compose file is unchanged, d
 Unchanged services keep running, and other changes to a service roll out with the deployed image.
 Lookups can fail because of an outage, a rate limit or expired credentials.
 
-The fallback needs a deployed digest. It does not cover new services or services with a changed image reference, because their nodes must pull the image from the registry.
+The fallback needs a deployed digest. It does not apply if another tool, for example `docker service update --image`, changed the service to another image than configured.
+It also does not cover new services or services with a changed image reference, because their nodes must pull the image from the registry.
 
 Without `force_image_pull`, doco-cd does not check for a newer image again until the next deployment of the stack.
 

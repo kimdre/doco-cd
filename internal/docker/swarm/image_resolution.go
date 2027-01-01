@@ -10,6 +10,8 @@ import (
 	"github.com/docker/cli/cli/compose/convert"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
+
+	"github.com/kimdre/doco-cd/internal/docker/imageref"
 )
 
 // resolveUnchangedImage pins the image in spec to its current registry digest.
@@ -17,8 +19,10 @@ import (
 // live service. Otherwise, Swarm would replace running tasks with tasks for a
 // bare tag, which nodes reject while they cannot reach the registry.
 //
-// It returns false without a lookup if the image reference changed or if the
-// live service has no digest. The Docker client must resolve the image then.
+// It returns false without a lookup if the image reference changed, if the live
+// service has no digest or if it runs another image than configured, for example
+// after "docker service update --image". The Docker client must resolve the
+// image then.
 //
 // The lookup replaces the one of the Docker client. The client reports a failed
 // lookup only after it has submitted the update, and a second lookup could fail
@@ -32,17 +36,30 @@ func resolveUnchangedImage(ctx context.Context, apiClient client.DistributionAPI
 		return false
 	}
 
-	liveRef, err := reference.ParseNormalizedNamed(live.TaskTemplate.ContainerSpec.Image)
-	if err != nil {
-		return false
-	}
-
-	if _, pinned := liveRef.(reference.Digested); !pinned {
-		return false
-	}
-
 	ref, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
+		return false
+	}
+
+	_, pinned := ref.(reference.Digested)
+
+	// The label does not change if another tool updates the image of the service.
+	liveImage := live.TaskTemplate.ContainerSpec.Image
+	if !imageref.Equal(image, liveImage) {
+		return false
+	}
+
+	liveRef, err := reference.ParseNormalizedNamed(liveImage)
+	if err != nil {
+		return false
+	}
+
+	if _, ok := liveRef.(reference.Digested); !ok {
+		return false
+	}
+
+	// Without a tag, the digest can belong to any tag of the repository.
+	if _, ok := liveRef.(reference.Tagged); !ok && !pinned {
 		return false
 	}
 
@@ -54,10 +71,13 @@ func resolveUnchangedImage(ctx context.Context, apiClient client.DistributionAPI
 		if log != nil {
 			log.Warn("failed to resolve image digest, keeping the deployed image",
 				append(ServiceLogAttrs(service.name, service.id),
-					slog.String("image", live.TaskTemplate.ContainerSpec.Image), slog.Any("error", err))...)
+					slog.String("image", liveImage), slog.Any("error", err))...)
 		}
 
-		spec.TaskTemplate.ContainerSpec.Image = live.TaskTemplate.ContainerSpec.Image
+		// A configured digest already selects the deployed image.
+		if !pinned {
+			spec.TaskTemplate.ContainerSpec.Image = liveImage
+		}
 
 		if live.TaskTemplate.Placement != nil {
 			setPlatforms(&spec.TaskTemplate, live.TaskTemplate.Placement.Platforms)
@@ -66,7 +86,7 @@ func resolveUnchangedImage(ctx context.Context, apiClient client.DistributionAPI
 		return true
 	}
 
-	if _, pinned := ref.(reference.Digested); !pinned {
+	if !pinned {
 		pinnedRef, err := reference.WithDigest(ref, result.Descriptor.Digest)
 		if err != nil {
 			return false
