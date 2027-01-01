@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -201,6 +202,53 @@ func TestRotateProjectCertificates_StaleSwarmScan(t *testing.T) {
 			err := RotateProjectCertificates(t.Context(), "", cli, original, nil, true, opts)
 			if !errors.Is(err, ErrCertificateRotationStale) {
 				t.Fatalf("rotation error = %v, want a stale scan", err)
+			}
+		})
+	}
+}
+
+func TestGetRotatableSwarmServices(t *testing.T) {
+	t.Parallel()
+
+	rotatable := DocoCDLabels.Deployment.CertRotatable
+	older := deployedStackLabels("app", "", recordTestOlder, "old", rotatable, "true")
+	newer := deployedStackLabels("app", "", recordTestNewer, "new", rotatable, "true")
+	newerPlain := deployedStackLabels("app", "", recordTestNewer, "new")
+	newerJobRun := deployedStackLabels("app", "", recordTestNewer, "new", rotatable, "true", DocoCDJobLabels.JobEphemeral, "true")
+	otherStack := deployedStackLabels("other", "", recordTestNewer, "new", rotatable, "true")
+	noTimestamp := deployedStackLabels("app", "", "", "old", rotatable, "true")
+
+	for name, tc := range map[string]struct {
+		services          map[string]map[string]string
+		current, outdated []Service
+	}{
+		"same deployment":                 {services: map[string]map[string]string{"web": newer, "api": newer}, current: []Service{"api", "web"}},
+		"older service":                   {services: map[string]map[string]string{"web": older, "api": newer}, current: []Service{"api"}, outdated: []Service{"web"}},
+		"newer service has no cert":       {services: map[string]map[string]string{"web": older, "api": newerPlain}, outdated: []Service{"web"}},
+		"newer service in another stack":  {services: map[string]map[string]string{"web": older, "api": otherStack}, current: []Service{"api", "web"}},
+		"job runs are ignored":            {services: map[string]map[string]string{"web": older, "run": newerJobRun}, current: []Service{"web"}},
+		"no service has a timestamp":      {services: map[string]map[string]string{"web": noTimestamp}, current: []Service{"web"}},
+		"only one service lacks the time": {services: map[string]map[string]string{"web": noTimestamp, "api": older}, current: []Service{"api"}, outdated: []Service{"web"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			services := make([]swarmTypes.Service, 0, len(tc.services))
+			for service, labels := range tc.services {
+				services = append(services, rotationService(service, labels))
+			}
+
+			current, outdated, err := GetRotatableSwarmServices(t.Context(), newDeployedStacksTestCli(t, nil, services).Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := slices.Sorted(maps.Keys(current)); !slices.Equal(got, tc.current) {
+				t.Errorf("current services = %v, want %v", got, tc.current)
+			}
+
+			if got := slices.Sorted(maps.Keys(outdated)); !slices.Equal(got, tc.outdated) {
+				t.Errorf("outdated services = %v, want %v", got, tc.outdated)
 			}
 		})
 	}

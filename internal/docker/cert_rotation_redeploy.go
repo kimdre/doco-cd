@@ -13,10 +13,12 @@ import (
 	"github.com/docker/cli/cli/command"
 	composetypes "github.com/docker/cli/cli/compose/types"
 	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
+	swarmInternal "github.com/kimdre/doco-cd/internal/docker/swarm"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
@@ -35,6 +37,53 @@ var ErrCertificateRotationStale = errors.New("certificate rotation target change
 
 // certificateRotationLockHolder names certificate rotation as stack lock holder.
 const certificateRotationLockHolder = "certificate rotation"
+
+// GetRotatableSwarmServices returns the labels of all Swarm services with a rotatable certificate.
+//
+// Services with an older deployment timestamp than another service of their stack are returned as
+// outdated. Swarm restores the old labels of a service when it rolls back an update, and stacks
+// deployed with remove_orphans: false keep removed services. RotateProjectCertificates rejects such
+// services as stale, because their labels would redeploy the whole stack from an older revision.
+func GetRotatableSwarmServices(ctx context.Context, cli client.APIClient) (current, outdated map[Service]map[string]string, err error) {
+	// The newest service of a stack does not need to have a certificate, so list all of them.
+	services, err := swarmInternal.GetServicesByLabelKey(ctx, cli, DocoCDLabels.Deployment.Name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get services with label %s: %w", DocoCDLabels.Deployment.Name, err)
+	}
+
+	newest := make(map[string]string)
+
+	for _, service := range services {
+		labels := SwarmServiceLabels(service)
+		if labels[DocoCDJobLabels.JobEphemeral] == "true" {
+			continue
+		}
+
+		stack, timestamp := labels[DocoCDLabels.Deployment.Name], labels[DocoCDLabels.Deployment.Timestamp]
+		if deploymentTimestampAtLeast(timestamp, newest[stack]) {
+			newest[stack] = timestamp
+		}
+	}
+
+	current = make(map[Service]map[string]string)
+	outdated = make(map[Service]map[string]string)
+
+	for _, service := range services {
+		labels := SwarmServiceLabels(service)
+		if labels[DocoCDJobLabels.JobEphemeral] == "true" || labels[DocoCDLabels.Deployment.CertRotatable] != "true" {
+			continue
+		}
+
+		target := outdated
+		if deploymentTimestampAtLeast(labels[DocoCDLabels.Deployment.Timestamp], newest[labels[DocoCDLabels.Deployment.Name]]) {
+			target = current
+		}
+
+		target[Service(service.Spec.Name)] = labels
+	}
+
+	return current, outdated, nil
+}
 
 // RotateProjectCertificates reloads the deploy config for a rotatable deployment (identified by
 // its doco-cd labels, see DocoCDLabels.Deployment.CertRotatable), re-resolves its external secrets

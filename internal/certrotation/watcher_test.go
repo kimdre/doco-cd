@@ -773,3 +773,83 @@ func TestCheckAndRotate_RotatesEachContextIndependently(t *testing.T) {
 		t.Fatalf("expected both contexts to be attempted independently, got contexts: %v (logs:\n%s)", seenContexts, buf.String())
 	}
 }
+
+// TestCheckAndRotate_OutdatedSwarmService verifies that a service from an older deployment of a
+// Swarm stack does not keep the current services from getting a new certificate.
+func TestCheckAndRotate_OutdatedSwarmService(t *testing.T) {
+	t.Parallel()
+
+	const warning = "certificate of outdated service needs rotation"
+
+	now := time.Date(2030, 1, 10, 0, 0, 0, 0, time.UTC)
+	farExpiry := 30 * 24 * time.Hour
+
+	service := func(name string, deployed, expiry time.Duration) swarm.Service {
+		return swarm.Service{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{Name: "app_" + name, Labels: map[string]string{
+			docker.DocoCDLabels.Deployment.Name:          "app",
+			docker.DocoCDLabels.Deployment.Timestamp:     now.Add(deployed).Format(time.RFC3339Nano),
+			docker.DocoCDLabels.Deployment.CommitSHA:     name,
+			docker.DocoCDLabels.Deployment.CertRotatable: "true",
+			docker.DocoCDLabels.Deployment.CertExpiry:    now.Add(expiry).Format(time.RFC3339),
+			docker.DocoCDLabels.Deployment.CertState:     name,
+		}}}}
+	}
+
+	withoutCert := service("plain", -time.Hour, farExpiry)
+	delete(withoutCert.Spec.Labels, docker.DocoCDLabels.Deployment.CertRotatable)
+
+	for name, tc := range map[string]struct {
+		services []swarm.Service
+		revoked  map[string]bool
+		rotated  []string
+		warn     bool
+	}{
+		"both expire":                {services: []swarm.Service{service("old", -48*time.Hour, -time.Hour), service("new", -time.Hour, time.Hour)}, rotated: []string{"new"}, warn: true},
+		"both revoked":               {services: []swarm.Service{service("old", -48*time.Hour, farExpiry), service("new", -time.Hour, farExpiry)}, revoked: map[string]bool{"old": true, "new": true}, rotated: []string{"new"}, warn: true},
+		"only old one expires":       {services: []swarm.Service{service("old", -48*time.Hour, -time.Hour), service("new", -time.Hour, farExpiry)}, warn: true},
+		"new one has no certificate": {services: []swarm.Service{service("old", -48*time.Hour, -time.Hour), withoutCert}, warn: true},
+		"old one is not due":         {services: []swarm.Service{service("old", -48*time.Hour, farExpiry), service("new", -time.Hour, time.Hour)}, rotated: []string{"new"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				buf     bytes.Buffer
+				rotated []string
+			)
+
+			apiClient := &fakeAPIClient{serviceList: func(context.Context, client.ServiceListOptions) (client.ServiceListResult, error) {
+				return client.ServiceListResult{Items: tc.services}, nil
+			}}
+
+			watcher := &Watcher{
+				log:            slog.New(slog.NewTextHandler(&buf, nil)),
+				threshold:      72 * time.Hour,
+				now:            func() time.Time { return now },
+				secretProvider: &revocationCheckingProvider{revoked: tc.revoked},
+				certOptions: docker.CertificateRotationOptions{Admission: func(_ string, labels map[string]string) bool {
+					rotated = append(rotated, labels[docker.DocoCDLabels.Deployment.CommitSHA])
+
+					return false
+				}},
+				listContexts: func(context.Context) ([]docker.ContextClientResult, error) {
+					return []docker.ContextClientResult{{Name: t.Name(), Cli: fakeCli{apiClient: apiClient}, SwarmMode: true}}, nil
+				},
+			}
+
+			watcher.checkAndRotate(t.Context())
+
+			if !slices.Equal(rotated, tc.rotated) {
+				t.Errorf("rotated services = %v, want %v\n%s", rotated, tc.rotated, buf.String())
+			}
+
+			if got := strings.Contains(buf.String(), warning); got != tc.warn {
+				t.Errorf("warning logged = %t, want %t\n%s", got, tc.warn, buf.String())
+			}
+
+			if tc.warn && !strings.Contains(buf.String(), "service=app_old") {
+				t.Errorf("expected the warning to name the outdated service, got\n%s", buf.String())
+			}
+		})
+	}
+}
