@@ -25,6 +25,14 @@ type recordingRunReporter struct {
 	starts   []RunExecution
 	finishes []string
 	errors   []error
+	// history contains the start times of stored runs.
+	history map[string]time.Time
+}
+
+func (r *recordingRunReporter) ScheduledRunStartTime(runID string) (time.Time, bool) {
+	startedAt, ok := r.history[runID]
+
+	return startedAt, ok
 }
 
 func (r *recordingRunReporter) ScheduledRunStarted(run RunExecution) {

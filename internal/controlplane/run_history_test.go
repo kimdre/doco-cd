@@ -308,6 +308,33 @@ func TestCanceledScheduledRunStaysActiveDuringRecovery(t *testing.T) {
 	}
 }
 
+// The scheduler needs the start time from the history if Docker cannot report it.
+func TestRunHistoryReturnsScheduledRunStartTime(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	startedAt := time.Now().Add(-time.Minute)
+
+	before, stop := startTestTracker(t, dir, nil)
+	before.TrackScheduledRunStarted("run", "backup", "", "app", startedAt, false)
+	before.TrackAccepted("poll", RunTriggerPoll)
+	stop()
+
+	after, _ := startTestTracker(t, dir, nil)
+	runs := &Runs{tracker: after}
+
+	got, ok := runs.ScheduledRunStartTime("run")
+	if !ok || !got.Equal(startedAt) {
+		t.Fatalf("ScheduledRunStartTime() = %s, %t, want %s", got, ok, startedAt)
+	}
+
+	for _, jobID := range []string{"poll", "unknown"} {
+		if got, ok = runs.ScheduledRunStartTime(jobID); ok {
+			t.Fatalf("ScheduledRunStartTime(%s) = %s", jobID, got)
+		}
+	}
+}
+
 // A recovered run that the cleanup at startup removed must return to its old position in the list.
 func TestRunHistoryOrdersRecoveredRun(t *testing.T) {
 	t.Parallel()

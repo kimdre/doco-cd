@@ -81,6 +81,16 @@ func (c *Runs) ScheduledRunFinished(runID string, err error) {
 	c.tracker.MarkScheduledRunFinished(runID, err)
 }
 
+// ScheduledRunStartTime returns the start time of a scheduled run, which can be from a previous process.
+func (c *Runs) ScheduledRunStartTime(runID string) (time.Time, bool) {
+	run, ok := c.tracker.Get(runID)
+	if !ok || run.Trigger != deploymentRunTriggerScheduledJob || run.StartedAt == nil {
+		return time.Time{}, false
+	}
+
+	return *run.StartedAt, true
+}
+
 // TriggerScheduledJob accepts and executes one scheduled job under the shared run lifecycle.
 func (c *Runs) TriggerScheduledJob(
 	ctx context.Context,

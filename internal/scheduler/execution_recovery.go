@@ -156,12 +156,16 @@ func (s *scheduler) recoverExecution(ctx context.Context, record *executionRecor
 		artifact, err = s.inspectRecoveredArtifact(ctx, record)
 		if err != nil {
 			// Recovery must still restore stopped services and finalize the record.
-			// Only the run history entry or the timeout enforcement is lost.
+			// Only the timeout enforcement or, without a stored run, the run history entry is lost.
 			s.log.Warn("failed to inspect recovered execution artifact", slog.String("run_id", record.RunID), logger.ErrAttr(err))
 		}
 
-		if artifact.startedAt != nil {
-			runStart = artifact.startedAt
+		runStart = artifact.startedAt
+		if runStart == nil {
+			runStart = s.trackedRunStartTime(record.RunID)
+		}
+
+		if runStart != nil {
 			s.startTrackedRun(job, record.RunID, *runStart, true)
 
 			defer func() {
