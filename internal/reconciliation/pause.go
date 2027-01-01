@@ -24,13 +24,15 @@ type pauseObservation struct {
 	generation uint64
 	scopes     map[string]bool
 	targets    map[string]*deployConfig.Config
-	completed  map[string]uint64
 }
 
 type pauseRegistry struct {
 	mu         sync.Mutex
 	generation uint64
 	repos      map[string]*pauseObservation
+	// completed holds the generation of the last result of each stack, by request key and stack lock key. It outlives
+	// the observation of that result, because the job of an older revision can still run when the next one is observed.
+	completed map[string]map[string]uint64
 }
 
 func (m *Manager) observePause(req DeployRequest) uint64 {
@@ -203,7 +205,7 @@ func (m *Manager) admitPause(req DeployRequest, dc *deployConfig.Config, rev *st
 			pin := req.recoveryRevisions[key]
 
 			current := m.pauses.repos[req.key()]
-			if current.completed[key] > req.pauseGeneration || (pin == "" && current.requiresPinnedRecovery(dc)) {
+			if m.pauses.completed[req.key()][key] > req.pauseGeneration || (pin == "" && current.requiresPinnedRecovery(dc)) {
 				return fmt.Errorf("reconciliation would change a superseded revision: %w", stages.ErrSkipDeployment)
 			}
 		}
@@ -331,13 +333,19 @@ func (m *Manager) recordStackCompletion(req DeployRequest, dc *deployConfig.Conf
 	m.pauses.mu.Lock()
 	defer m.pauses.mu.Unlock()
 
-	if current := m.pauses.repos[req.key()]; current != nil {
-		if current.completed == nil {
-			current.completed = make(map[string]uint64)
-		}
-
-		current.completed[lock.StackKey(dc.Context, dc.Name)] = req.pauseGeneration
+	if m.pauses.repos[req.key()] == nil {
+		return
 	}
+
+	if m.pauses.completed == nil {
+		m.pauses.completed = make(map[string]map[string]uint64)
+	}
+
+	if m.pauses.completed[req.key()] == nil {
+		m.pauses.completed[req.key()] = make(map[string]uint64)
+	}
+
+	m.pauses.completed[req.key()][lock.StackKey(dc.Context, dc.Name)] = req.pauseGeneration
 }
 
 // removalRecorder records the removal of an obsolete stack as the result of req. The job of an older revision

@@ -309,6 +309,15 @@ func TestCleanupRemovalBlocksRecoveryByOlderJob(t *testing.T) {
 				t.Fatalf("recovery after the cleanup = %v, want blocked=%v", err, tt.wantBlocked)
 			}
 
+			// Another run can start before the job of newReq replaces the older job.
+			nextReq := cleanupTestRequest()
+			nextReq.pauseGeneration = manager.observePause(nextReq)
+
+			err = manager.admitPause(oldReq, dc, rev)
+			if errors.Is(err, stages.ErrSkipDeployment) != tt.wantBlocked {
+				t.Fatalf("recovery after the next run started = %v, want blocked=%v", err, tt.wantBlocked)
+			}
+
 			// A later commit can add the stack again.
 			addedReq := cleanupTestRequest()
 			addedReq.DeployConfigs = []*deployConfig.Config{dc}
