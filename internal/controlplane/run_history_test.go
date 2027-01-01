@@ -525,9 +525,13 @@ func TestRunHistoryIgnoresUnusableFiles(t *testing.T) {
 	}
 
 	for name, content := range map[string][]byte{
-		"empty.json":     nil,
-		"partial.json":   data[:len(data)/2],
-		"other-id.json":  data,
+		"empty.json":    nil,
+		"partial.json":  data[:len(data)/2],
+		"other-id.json": data,
+		"bad-status.json": bytes.Replace(bytes.Replace(data, []byte("valid"), []byte("bad-status"), 1),
+			[]byte(`"succeeded"`), []byte(`"SUCCEEDED"`), 1),
+		"bad-trigger.json": bytes.Replace(bytes.Replace(data, []byte("valid"), []byte("bad-trigger"), 1),
+			[]byte(`"poll"`), []byte(`" "`), 1),
 		"newer.json":     bytes.Replace(bytes.Replace(data, []byte(`"version":1`), []byte(`"version":2`), 1), []byte("valid"), []byte("newer"), 1),
 		".run-123":       data[:10],
 		"old-temporary":  nil,
