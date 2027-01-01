@@ -89,7 +89,7 @@ jobs:
           go-version-file: 'go.mod'
           cache: true
       - name: Install packages
-        uses: awalsh128/cache-apt-pkgs-action@e2386ded6683564b40299d8b8e2ecd74275cd899 # v2.1.0
+        uses: awalsh128/cache-apt-pkgs-action@c94039ec936d18cf227a4c6ed35305ea979dd87d # v2.1.1
         with:
           packages: musl-tools
           version: 1.0
