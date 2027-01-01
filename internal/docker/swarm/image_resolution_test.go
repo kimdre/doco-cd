@@ -52,6 +52,8 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 		newPlatforms  = []swarmTypes.Platform{{OS: "linux", Architecture: "amd64"}, {OS: "linux"}}
 		pinned        = "example:1@" + oldDigest.String()
 		errLookup     = errors.New("toomanyrequests")
+
+		malformedDigest = digest.Digest("sha256:invalid")
 	)
 
 	for _, tc := range []struct {
@@ -60,6 +62,7 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 		liveLabel     string
 		liveImage     string
 		lookupErr     error
+		badDigest     *digest.Digest // replaces newDigest in the lookup result
 		want          string
 		wantPlatforms []swarmTypes.Platform
 		wantLookup    string // empty if the Docker client resolves the image
@@ -71,6 +74,14 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 		{
 			name: "failed lookup keeps the platforms of a pinned image", image: pinned, liveLabel: pinned, liveImage: pinned,
 			lookupErr: errLookup, want: pinned, wantPlatforms: livePlatforms, wantLookup: pinned,
+		},
+		{
+			name: "empty digest keeps the deployed digest", image: "example:1", liveLabel: "example:1", liveImage: pinned,
+			badDigest: new(digest.Digest), want: pinned, wantPlatforms: livePlatforms, wantLookup: "example:1",
+		},
+		{
+			name: "malformed digest keeps the deployed digest", image: "example:1", liveLabel: "example:1", liveImage: pinned,
+			badDigest: &malformedDigest, want: pinned, wantPlatforms: livePlatforms, wantLookup: "example:1",
 		},
 		{
 			name: "failed lookup replaces another repository", image: "example:1", liveLabel: "example:1", liveImage: "other:1@" + oldDigest.String(),
@@ -133,6 +144,10 @@ func TestDeployServicesResolvesImages(t *testing.T) {
 
 			apiClient := &imageResolutionClient{digest: newDigest, lookupErr: tc.lookupErr}
 			apiClient.services = []swarmTypes.Service{{ID: "api-id", Spec: live}}
+
+			if tc.badDigest != nil {
+				apiClient.digest = *tc.badDigest
+			}
 
 			_, err := deployServices(t.Context(), testServiceIdentityCLI(apiClient, io.Discard, io.Discard),
 				map[string]swarmTypes.ServiceSpec{"api": spec}, convert.NewNamespace("stack"),

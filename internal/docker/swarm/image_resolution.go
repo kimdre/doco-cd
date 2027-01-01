@@ -15,7 +15,7 @@ import (
 )
 
 // resolveUnchangedImage pins the image in spec to its current registry digest.
-// If the registry lookup fails, it keeps the digest and the platforms of the
+// If the registry lookup fails or returns no valid digest, it keeps the digest and the platforms of the
 // live service. Otherwise, Swarm would replace running tasks with tasks for a
 // bare tag, which nodes reject while they cannot reach the registry.
 //
@@ -67,6 +67,11 @@ func resolveUnchangedImage(ctx context.Context, apiClient client.DistributionAPI
 
 	result, err := apiClient.DistributionInspect(ctx, reference.FamiliarString(ref),
 		client.DistributionInspectOptions{EncodedRegistryAuth: encodedAuth})
+	if err == nil && !pinned {
+		// An unusable digest counts as a failed lookup.
+		ref, err = reference.WithDigest(ref, result.Descriptor.Digest)
+	}
+
 	if err != nil {
 		if log != nil {
 			log.Warn("failed to resolve image digest, keeping the deployed image",
@@ -84,15 +89,6 @@ func resolveUnchangedImage(ctx context.Context, apiClient client.DistributionAPI
 		}
 
 		return true
-	}
-
-	if !pinned {
-		pinnedRef, err := reference.WithDigest(ref, result.Descriptor.Digest)
-		if err != nil {
-			return false
-		}
-
-		ref = pinnedRef
 	}
 
 	spec.TaskTemplate.ContainerSpec.Image = reference.FamiliarString(ref)
