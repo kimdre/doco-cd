@@ -144,15 +144,13 @@ func (f *fakeSharedStore) store() sharedObjectStore {
 
 // createFunc returns a create callback that adds the desired object, or a
 // conflict error when the name exists already.
-func (f *fakeSharedStore) createFunc(desired sharedObjectSpec) func(context.Context) error {
-	return func(context.Context) error {
+func (f *fakeSharedStore) createFunc(desired sharedObjectSpec) func(context.Context) (string, error) {
+	return func(context.Context) (string, error) {
 		if _, ok := f.get(desired.Name); ok {
-			return fmt.Errorf("secret %s already exists: %w", desired.Name, errdefs.ErrConflict)
+			return "", fmt.Errorf("secret %s already exists: %w", desired.Name, errdefs.ErrConflict)
 		}
 
-		f.add(desired.Name, desired.Labels)
-
-		return nil
+		return f.add(desired.Name, desired.Labels).ID, nil
 	}
 }
 
@@ -354,10 +352,12 @@ func TestEnsureSharedObject(t *testing.T) {
 		f := newFakeSharedStore()
 		desired := testSharedSpec("a")
 
-		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
 
 		obj, ok := f.get(desired.Name)
 		assert.Assert(t, ok)
+		assert.Check(t, is.Equal(id, obj.ID))
 		assert.Check(t, is.DeepEqual(sharedOwners(obj.Annotations.Labels), []string{"a"}))
 	})
 
@@ -369,7 +369,9 @@ func TestEnsureSharedObject(t *testing.T) {
 		desired := testSharedSpec("a")
 		desired.Labels["team"] = "dev"
 
-		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(id, existing.ID))
 
 		obj := f.objects[existing.ID]
 		assert.Check(t, is.DeepEqual(sharedOwners(obj.Annotations.Labels), []string{"a", "b"}))
@@ -385,12 +387,44 @@ func TestEnsureSharedObject(t *testing.T) {
 
 		desired := testSharedSpec("a")
 
-		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(id, ""))
 		assert.Check(t, is.Equal(f.updates, 1))
 
 		desired.Data = []byte("different value")
-		assert.ErrorContains(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)), "with matching data")
+
+		_, err = ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.ErrorContains(t, err, "with matching data")
 		assert.Check(t, is.Equal(f.updates, 1))
+	})
+
+	t.Run("does not report converted object of the same stack", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFakeSharedStore()
+		existing := f.add("shared_password_00000000", map[string]string{memoryObjectLabel: "true", convert.LabelNamespace: "a"})
+		desired := testSharedSpec("a")
+
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(id, ""))
+		assert.Check(t, is.DeepEqual(sharedOwners(f.objects[existing.ID].Annotations.Labels), []string{"a"}))
+	})
+
+	t.Run("reports claim whose update returned an error", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFakeSharedStore()
+		existing := f.add("shared_password_00000000", sharedLabels("b"))
+		f.beforeUpdate = func(f *fakeSharedStore) {
+			f.setLabels(existing.ID, sharedLabels("a", "b"))
+		}
+		desired := testSharedSpec("a")
+
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(id, existing.ID))
 	})
 
 	t.Run("rejects mismatched template drivers before updating", func(t *testing.T) {
@@ -401,7 +435,8 @@ func TestEnsureSharedObject(t *testing.T) {
 		desired := testSharedSpec("a")
 		desired.Templating = &swarmTypes.Driver{Name: "golang"}
 
-		assert.ErrorContains(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)), "template drivers differ")
+		_, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.ErrorContains(t, err, "template drivers differ")
 		assert.Check(t, is.DeepEqual(sharedOwners(f.objects[existing.ID].Annotations.Labels), []string{"b"}))
 	})
 
@@ -414,7 +449,8 @@ func TestEnsureSharedObject(t *testing.T) {
 		desired := testSharedSpec("a")
 		desired.Data = nil
 
-		assert.ErrorContains(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)), "must have non-empty data")
+		_, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.ErrorContains(t, err, "must have non-empty data")
 		assert.Check(t, is.Equal(f.updates, 0))
 	})
 
@@ -423,16 +459,18 @@ func TestEnsureSharedObject(t *testing.T) {
 
 		f := newFakeSharedStore()
 		desired := testSharedSpec("a")
-		create := func(context.Context) error {
+		create := func(context.Context) (string, error) {
 			f.add(desired.Name, sharedLabels("b"))
 
-			return fmt.Errorf("secret %s already exists: %w", desired.Name, errdefs.ErrConflict)
+			return "", fmt.Errorf("secret %s already exists: %w", desired.Name, errdefs.ErrConflict)
 		}
 
-		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", create))
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", create)
+		assert.NilError(t, err)
 
 		obj, ok := f.get(desired.Name)
 		assert.Assert(t, ok)
+		assert.Check(t, is.Equal(id, obj.ID))
 		assert.Check(t, is.DeepEqual(sharedOwners(obj.Annotations.Labels), []string{"a", "b"}))
 	})
 
@@ -446,7 +484,9 @@ func TestEnsureSharedObject(t *testing.T) {
 		}
 		desired := testSharedSpec("a")
 
-		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(id, existing.ID))
 		assert.Check(t, is.DeepEqual(sharedOwners(f.objects[existing.ID].Annotations.Labels), []string{"a", "b", "c"}))
 	})
 
@@ -460,10 +500,12 @@ func TestEnsureSharedObject(t *testing.T) {
 		}
 		desired := testSharedSpec("a")
 
-		assert.NilError(t, ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired)))
+		id, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		assert.NilError(t, err)
 
 		obj, ok := f.get(desired.Name)
 		assert.Assert(t, ok)
+		assert.Check(t, is.Equal(id, obj.ID))
 		assert.Check(t, obj.ID != existing.ID)
 		assert.Check(t, is.DeepEqual(sharedOwners(obj.Annotations.Labels), []string{"a"}))
 	})
@@ -476,7 +518,7 @@ func TestEnsureSharedObject(t *testing.T) {
 
 		desired := testSharedSpec("a")
 
-		err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
+		_, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", f.createFunc(desired))
 		assert.ErrorContains(t, err, "is not shared")
 	})
 
@@ -485,9 +527,9 @@ func TestEnsureSharedObject(t *testing.T) {
 
 		f := newFakeSharedStore()
 		desired := testSharedSpec("a")
-		create := func(context.Context) error { return errors.New("boom") }
+		create := func(context.Context) (string, error) { return "", errors.New("boom") }
 
-		err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", create)
+		_, err := ensureSharedObject(ctx, f.store(), io.Discard, desired, "a", create)
 		assert.ErrorContains(t, err, "failed to create shared secret")
 	})
 }
@@ -614,7 +656,10 @@ func TestSharedObjectClaimWaitsForLastOwnerRemoval(t *testing.T) {
 
 		claimed := make(chan error, 1)
 
-		go func() { claimed <- ensureSharedObject(ctx, store, io.Discard, desired, "b", f.createFunc(desired)) }()
+		go func() {
+			_, err := ensureSharedObject(ctx, store, io.Discard, desired, "b", f.createFunc(desired))
+			claimed <- err
+		}()
 
 		synctest.Wait()
 		assert.Check(t, len(claimed) == 0, "claim completed before delete")

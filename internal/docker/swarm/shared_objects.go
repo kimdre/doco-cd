@@ -276,28 +276,34 @@ func claimSharedLabels(kind string, desired, current swarmTypes.Annotations, sta
 // ensureSharedObject creates a shared object or adds stack as a user of the existing object.
 // Several stacks can deploy at the same time. A version-checked label update
 // and a retry after a conflict make sure that no owner label gets lost.
-func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Writer, desired sharedObjectSpec, stack string, create func(context.Context) error) error {
+//
+// It returns the ID of the object if stack did not use the object before, and an empty ID otherwise.
+func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Writer, desired sharedObjectSpec, stack string, create func(context.Context) (string, error)) (string, error) {
 	// Swarm rejects empty objects on create but treats empty data as absent on update.
 	if len(desired.Data) == 0 {
-		return fmt.Errorf("shared %s %q must have non-empty data", store.kind, desired.Name)
+		return "", fmt.Errorf("shared %s %q must have non-empty data", store.kind, desired.Name)
 	}
 
 	lock := sharedObjectLock(store.kind, desired.Name)
 	if err := lock.Acquire(ctx, 1); err != nil {
-		return err
+		return "", err
 	}
 	defer lock.Release(1)
 
-	for range sharedObjectAttempts {
+	var acquired bool
+
+	for attempt := range sharedObjectAttempts {
 		current, err := store.inspect(ctx, desired.Name)
 
 		switch {
 		case errdefs.IsNotFound(err):
 			_, _ = fmt.Fprintln(out, "Creating shared", store.kind, desired.Name)
 
-			err = create(ctx)
+			acquired = true
+
+			id, err := create(ctx)
 			if err == nil {
-				return nil
+				return id, nil
 			}
 
 			// Another stack created the object first. Claim it in the next attempt.
@@ -305,18 +311,23 @@ func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Wri
 				continue
 			}
 
-			return fmt.Errorf("failed to create shared %s %s: %w", store.kind, desired.Name, err)
+			return "", fmt.Errorf("failed to create shared %s %s: %w", store.kind, desired.Name, err)
 		case err != nil:
-			return fmt.Errorf("failed to inspect shared %s %s: %w", store.kind, desired.Name, err)
+			return "", fmt.Errorf("failed to inspect shared %s %s: %w", store.kind, desired.Name, err)
 		}
 
 		labels, err := claimSharedLabels(store.kind, desired.Annotations, current.Annotations, stack)
 		if err != nil {
-			return err
+			return "", err
 		}
 
 		if !sameTemplateDriver(desired.Templating, current.Templating) {
-			return fmt.Errorf("cannot reuse shared %s %q: template drivers differ; use the same template driver or choose a different name", store.kind, desired.Name)
+			return "", fmt.Errorf("cannot reuse shared %s %q: template drivers differ; use the same template driver or choose a different name", store.kind, desired.Name)
+		}
+
+		// Only the first attempt shows the state before this call. A failed update can still add the owner label.
+		if attempt == 0 {
+			acquired = isSharedObject(current.Annotations.Labels) && labels != nil
 		}
 
 		// Check the full value even if the stack already owns this short hash.
@@ -326,20 +337,24 @@ func ensureSharedObject(ctx context.Context, store sharedObjectStore, out io.Wri
 
 		err = store.updateLabels(ctx, current, labels, desired.Data)
 		if err == nil {
-			return nil
+			if !acquired {
+				return "", nil
+			}
+
+			return current.ID, nil
 		}
 
 		changed, inspectErr := sharedObjectChanged(ctx, store, current)
 		if inspectErr != nil {
-			return fmt.Errorf("failed to update shared %s %s: %w", store.kind, desired.Name, errors.Join(err, inspectErr))
+			return "", fmt.Errorf("failed to update shared %s %s: %w", store.kind, desired.Name, errors.Join(err, inspectErr))
 		}
 
 		if !changed {
-			return fmt.Errorf("failed to claim shared %s %q with matching data: %w", store.kind, desired.Name, err)
+			return "", fmt.Errorf("failed to claim shared %s %q with matching data: %w", store.kind, desired.Name, err)
 		}
 	}
 
-	return fmt.Errorf("failed to claim shared %s %s: the object changed in each of %d attempts", store.kind, desired.Name, sharedObjectAttempts)
+	return "", fmt.Errorf("failed to claim shared %s %s: the object changed in each of %d attempts", store.kind, desired.Name, sharedObjectAttempts)
 }
 
 // sharedObjectChanged reports whether the object was removed or got a new version after obj was read.

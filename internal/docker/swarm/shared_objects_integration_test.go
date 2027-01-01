@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/containerd/errdefs"
@@ -120,9 +122,11 @@ func TestSharedSwarmObjectLifecycle(t *testing.T) {
 	checkOwners(oldName)
 }
 
-// TestSwarmRemoveCreatedObjectsIntegration verifies that a stopped deployment only removes the
-// objects that it created and that no other stack uses.
-func TestSwarmRemoveCreatedObjectsIntegration(t *testing.T) {
+// TestStoppedDeploymentObjects verifies that a deployment stopped by CheckServices
+// gives back the secrets and configs that it created or claimed, and keeps those that the stack had before.
+func TestStoppedDeploymentObjects(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("requires a Swarm manager")
 	}
@@ -135,71 +139,88 @@ func TestSwarmRemoveCreatedObjectsIntegration(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	stackA := test.ConvertTestName(t.Name())
-	stackB := stackA + "-b"
+	base := test.ConvertTestName(t.Name())
+	stackA, stackB := base+"-a", base+"-b"
 
-	annotations := func(stack, name string, shared bool) swarmTypes.Annotations {
-		obj := composetypes.FileObjectConfig{Name: stackA + "_" + name}
-		if shared {
-			obj.Labels = map[string]string{SharedObjectLabel: "true"}
+	// deploy deploys secrets and configs with these names. Names with the prefix "shared" are shared objects.
+	deploy := func(stack string, checkServices func([]swarmTypes.Service) error, names ...string) error {
+		cfg := &composetypes.Config{
+			Secrets: make(map[string]composetypes.SecretConfig, len(names)),
+			Configs: make(map[string]composetypes.ConfigObjConfig, len(names)),
+		}
+		values := make(map[string][]byte, len(names))
+
+		for _, name := range names {
+			obj := composetypes.FileObjectConfig{Name: base + "_" + name}
+			if strings.HasPrefix(name, "shared") {
+				obj.Labels = map[string]string{SharedObjectLabel: "true"}
+			}
+
+			cfg.Secrets[name] = composetypes.SecretConfig(obj)
+			cfg.Configs[name] = composetypes.ConfigObjConfig(obj)
+			values[name] = []byte("value")
 		}
 
-		return memoryObjectAnnotations(convert.NewNamespace(stack), name, obj)
+		return deployCompose(ctx, dockerCLI, &options.Deploy{
+			Namespace: stack, ResolveImage: ResolveImageNever, SecretValues: values, ConfigValues: values, CheckServices: checkServices,
+		}, cfg)
 	}
 
-	deploy := func(stack string, objects ...swarmTypes.Annotations) (secrets, configs []sharedObject) {
-		t.Helper()
-
-		secretSpecs := make([]swarmTypes.SecretSpec, 0, len(objects))
-		configSpecs := make([]swarmTypes.ConfigSpec, 0, len(objects))
-
-		for _, object := range objects {
-			secretSpecs = append(secretSpecs, swarmTypes.SecretSpec{Annotations: object, Data: []byte("value")})
-			configSpecs = append(configSpecs, swarmTypes.ConfigSpec{Annotations: object, Data: []byte("value")})
-		}
-
-		secrets, err := createSecrets(ctx, dockerCLI, convert.NewNamespace(stack), secretSpecs)
-		assert.NilError(t, err)
-		configs, err = createConfigs(ctx, dockerCLI, convert.NewNamespace(stack), configSpecs)
-		assert.NilError(t, err)
-
-		return secrets, configs
+	remove := func(ctx context.Context, stack string) error {
+		return RunRemove(ctx, dockerCLI, options.Remove{Namespaces: []string{stack}, Detach: true})
 	}
 
 	t.Cleanup(func() {
-		for _, stack := range []string{stackA, stackB} {
-			_ = RunRemove(context.Background(), dockerCLI, options.Remove{Namespaces: []string{stack}, Detach: true})
-		}
+		_ = remove(context.Background(), stackA)
+		_ = remove(context.Background(), stackB)
 	})
 
-	deploy(stackA, annotations(stackA, "existing", false), annotations(stackA, "existing-shared", true))
+	checkObjects := func(want map[string][]string) {
+		t.Helper()
 
-	secrets, configs := deploy(stackA,
-		annotations(stackA, "existing", false), annotations(stackA, "existing-shared", true),
-		annotations(stackA, "new", false), annotations(stackA, "new-shared", true), annotations(stackA, "claimed", true))
+		for _, store := range []sharedObjectStore{secretStore(apiClient), configStore(apiClient)} {
+			for name, owners := range want {
+				obj, err := store.inspect(ctx, base+"_"+name)
+				if owners == nil {
+					assert.Check(t, errdefs.IsNotFound(err), "%s %s still exists: %v", store.kind, name, err)
+					continue
+				}
 
-	// Another stack starts to use a new shared object before the deployment stops.
-	deploy(stackB, annotations(stackB, "claimed", true))
+				assert.NilError(t, err, "%s %s", store.kind, name)
 
-	for store, created := range map[*sharedObjectStore][]sharedObject{
-		new(secretStore(apiClient)): secrets,
-		new(configStore(apiClient)): configs,
-	} {
-		assert.Equal(t, len(created), 3, store.kind)
-		removeCreatedObjects(ctx, *store, nil, stackA, created)
+				got := sharedOwners(obj.Annotations.Labels)
+				if !isSharedObject(obj.Annotations.Labels) {
+					got = []string{obj.Annotations.Labels[convert.LabelNamespace]}
+				}
 
-		for name, exists := range map[string]bool{"existing": true, "existing-shared": true, "new": false, "new-shared": false, "claimed": true} {
-			obj, err := store.inspect(ctx, stackA+"_"+name)
-			if !exists {
-				assert.Check(t, errdefs.IsNotFound(err), "%s %s still exists: %v", store.kind, name, err)
-				continue
-			}
-
-			assert.NilError(t, err)
-
-			if name == "claimed" {
-				assert.DeepEqual(t, sharedOwners(obj.Annotations.Labels), []string{stackB})
+				assert.Check(t, slices.Equal(got, owners), "owners of %s %s = %v, want %v", store.kind, name, got, owners)
 			}
 		}
 	}
+
+	assert.NilError(t, deploy(stackA, nil, "existing", "shared-existing", "shared-both"))
+	assert.NilError(t, deploy(stackB, nil, "shared-both", "shared-other"))
+
+	errStopped := errors.New("stopped")
+	err := deploy(stackA, func([]swarmTypes.Service) error {
+		checkObjects(map[string][]string{"shared-other": {stackA, stackB}, "new": {stackA}, "shared-new": {stackA}})
+		// Another stack starts to use a new shared object before the deployment stops.
+		assert.NilError(t, deploy(stackB, nil, "shared-claimed"))
+
+		return errStopped
+	}, "existing", "shared-existing", "shared-both", "shared-other", "new", "shared-new", "shared-claimed")
+	assert.ErrorIs(t, err, errStopped)
+
+	checkObjects(map[string][]string{
+		"existing":        {stackA},
+		"shared-existing": {stackA},
+		"shared-both":     {stackA, stackB},
+		"shared-other":    {stackB},
+		"new":             nil,
+		"shared-new":      nil,
+		"shared-claimed":  {stackB},
+	})
+
+	assert.NilError(t, remove(ctx, stackB))
+	checkObjects(map[string][]string{"shared-both": {stackA}, "shared-other": nil, "shared-claimed": nil})
 }
