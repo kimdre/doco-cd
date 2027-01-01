@@ -2,6 +2,7 @@ package swarm
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"testing"
@@ -68,5 +69,38 @@ func TestDeployServicesKeepServices(t *testing.T) {
 
 	if !slices.Equal(apiClient.removed, []string{"orphan"}) {
 		t.Errorf("removed services = %v, want only orphan", apiClient.removed)
+	}
+}
+
+func TestDeployServicesCheckServices(t *testing.T) {
+	t.Parallel()
+
+	spec := swarmTypes.ServiceSpec{
+		Name:         "stack_api",
+		TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{Image: "example:latest"}},
+	}
+	apiClient := &keepServicesClient{services: []swarmTypes.Service{{ID: "api", Spec: spec}, {ID: "orphan", Spec: swarmTypes.ServiceSpec{Name: "stack_orphan"}}}}
+	errChanged := errors.New("stack changed")
+
+	var checked []swarmTypes.Service
+
+	opts := &options.Deploy{ResolveImage: ResolveImageNever, Prune: true, CheckServices: func(services []swarmTypes.Service) error {
+		checked = services
+
+		return errChanged
+	}}
+
+	_, err := deployServices(t.Context(), testServiceIdentityCLI(apiClient, io.Discard, io.Discard),
+		map[string]swarmTypes.ServiceSpec{"api": spec}, convert.NewNamespace("stack"), opts)
+	if !errors.Is(err, errChanged) {
+		t.Errorf("deployServices() error = %v, want %v", err, errChanged)
+	}
+
+	if len(checked) != 2 {
+		t.Errorf("checked services = %v, want all services of the stack", checked)
+	}
+
+	if len(apiClient.updated) != 0 || len(apiClient.removed) != 0 {
+		t.Errorf("expected no changes after a failed check, got updated = %v, removed = %v", apiClient.updated, apiClient.removed)
 	}
 }

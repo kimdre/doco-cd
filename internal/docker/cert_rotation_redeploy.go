@@ -14,6 +14,7 @@ import (
 	"github.com/docker/cli/cli/command"
 	composetypes "github.com/docker/cli/cli/compose/types"
 	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/config"
@@ -345,16 +346,36 @@ func rotateSwarmProjectCertificates(
 			slog.String("project", ref.Project), logger.ErrAttr(err))
 	}
 
-	// Recreating a volume stops the containers that use it, which can belong to a service that must be kept.
-	// The latest deployment already prepared the volumes for the services that are updated.
-	if len(opts.KeepServices) == 0 {
-		opts.PrepareVolumes = func(ctx context.Context) error {
-			if err := removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
-				return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
-			}
+	// Swarm can roll back a service at any time, also while this rotation holds the stack lock.
+	opts.CheckServices = func(current []swarm.Service) error {
+		if !sameSwarmDeployment(services, current) {
+			return ErrCertificateRotationStale
+		}
 
+		return nil
+	}
+
+	opts.PrepareVolumes = func(ctx context.Context) error {
+		current, err := swarmInternal.GetStackServices(ctx, dockerCli.Client(), ref.Project)
+		if err != nil {
+			return fmt.Errorf("list services of stack %s for cert rotation: %w", ref.Project, err)
+		}
+
+		if err := opts.CheckServices(current); err != nil {
+			return err
+		}
+
+		// Recreating a volume stops the containers that use it, which can belong to a service that must be kept.
+		// The latest deployment already prepared the volumes for the services that are updated.
+		if len(opts.KeepServices) > 0 {
 			return nil
 		}
+
+		if err := removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
+			return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
+		}
+
+		return nil
 	}
 
 	if err = DeploySwarmStack(ctx, dockerCli, cfg, opts); err != nil {
@@ -364,6 +385,28 @@ func rotateSwarmProjectCertificates(
 	pruneSwarmStackRevisions(ctx, dockerCli, ref.Project, deployConfig, certOpts, cfg)
 
 	return nil
+}
+
+// sameSwarmDeployment reports whether the services of a stack still are from the same deployments as
+// in the scanned list. It only compares the timestamps, because the scheduler changes other labels.
+func sameSwarmDeployment(scanned map[Service]map[string]string, current []swarm.Service) bool {
+	count := 0
+
+	for _, service := range current {
+		labels := SwarmServiceLabels(service)
+		if labels[DocoCDLabels.Deployment.Name] == "" || labels[DocoCDJobLabels.JobEphemeral] == "true" {
+			continue
+		}
+
+		previous, ok := scanned[Service(service.Spec.Name)]
+		if !ok || previous[DocoCDLabels.Deployment.Timestamp] != labels[DocoCDLabels.Deployment.Timestamp] {
+			return false
+		}
+
+		count++
+	}
+
+	return count == len(scanned)
 }
 
 // outdatedSwarmServices returns the names, without the stack namespace, of the services that are older

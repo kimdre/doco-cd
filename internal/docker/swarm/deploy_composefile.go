@@ -565,6 +565,13 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 		return nil, fmt.Errorf("list services for stack %s: %w", namespace.Name(), err)
 	}
 
+	// Updates use the versions from this list, so Docker rejects them if a service changes after this check.
+	if opts.CheckServices != nil {
+		if err := opts.CheckServices(existingServices); err != nil {
+			return nil, err
+		}
+	}
+
 	existingServiceMap := make(map[string]swarmTypes.Service)
 	for _, service := range existingServices {
 		existingServiceMap[service.Spec.Name] = service
