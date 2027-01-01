@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/docker/cli/cli/streams"
 	"github.com/moby/moby/api/types/container"
@@ -326,6 +327,68 @@ func TestCleanupRemovalBlocksRecoveryByOlderJob(t *testing.T) {
 
 			if err := manager.admitPause(addedReq, dc, rev); err != nil {
 				t.Fatalf("recovery of the stack added again: %v", err)
+			}
+		})
+	}
+}
+
+// Cleanups outside of a run must release the results of their removals themselves.
+func TestCleanupOutsideOfRunReleasesCompletions(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"retry", "event"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			manager := newTestManager(t)
+			stackName := test.ConvertTestName(t.Name())
+			stack := cleanupTestStack(stackName, "services/"+stackName, map[string]string{
+				docker.DocoCDLabels.Deployment.AutoDiscoveryConfig: docker.MarshalAutoDiscoveryConfig(
+					deployConfig.AutoDiscoveryConfig{Enabled: true, Delete: true}),
+			})
+			apiClient := &removalTestClient{services: []swarm.Service{{Spec: swarm.ServiceSpec{
+				Annotations: swarm.Annotations{Name: stackName + "_app", Labels: stack.Labels},
+			}}}}
+			cli := removalTestCLI{cleanupTestCLI{apiClient: apiClient}}
+
+			req := cleanupTestRequest()
+			req.Logger = slog.New(slog.DiscardHandler)
+			req.Repository.Name = "repo"
+
+			recorded := 0
+
+			switch name {
+			case "retry":
+				req.RefreshCleanup = func(context.Context) (DeployRequest, func(), error) { return req, nil, nil }
+				req = seedCleanupRetry(t, manager, req)
+				cleanup := func(ctx context.Context, fresh DeployRequest, _ *syncWindowGate) (bool, error) {
+					pending, err := cleanupObsoleteAutoDiscoveredContainersResult(ctx, fresh.Logger, cli, true, "", fresh,
+						nil, nil, nil, manager.removalRecorder(fresh, ""))
+					recorded = len(manager.pauses.completed["repo"])
+
+					return pending, err
+				}
+
+				if !manager.runDueCleanupRetry(t.Context(), time.Now(), cleanup) {
+					t.Fatal("due cleanup was not attempted")
+				}
+
+				if recorded != 1 {
+					t.Fatalf("the cleanup recorded %d results, want 1", recorded)
+				}
+			case "event":
+				req.pauseGeneration = manager.observePause(req)
+				j := newJob(manager, req, nil)
+				j.contextCLIs = map[string]contextCLIEntry{"": {cli: cli, swarmMode: true}}
+				j.cleanupObsoleteStacks(t.Context(), req.Logger, "", true)
+			}
+
+			if len(apiClient.services) != 0 {
+				t.Fatal("the obsolete stack was not removed")
+			}
+
+			if len(manager.pauses.completed) != 0 {
+				t.Fatalf("recorded results remain: %v", manager.pauses.completed)
 			}
 		})
 	}

@@ -577,6 +577,9 @@ func (j *job) cleanupObsoleteStacks(ctx context.Context, jobLog *slog.Logger, co
 	// for cleanup, so we inspect the correct remote daemon for obsolete containers.
 	contextCLI := j.cliForContext(contextName)
 	cleanupReq := j.cleanupRequest()
+
+	defer j.manager.releaseStackCompletions(cleanupReq.key())
+
 	contextDCs := filterConfigsByMode(filterConfigsByContext(cleanupReq.DeployConfigs, contextName), j.swarmModeForContext(contextName), swarmMode)
 
 	// Removing an obsolete stack is a change, not the recovery of a deployed

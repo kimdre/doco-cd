@@ -383,32 +383,33 @@ func (m *Manager) beginRun(req DeployRequest) func() {
 // releaseStackCompletions removes the recorded results of the request key that no job needs anymore. A result is only
 // needed while a job can restore the stack from an older request. An active run can still register such a job.
 func (m *Manager) releaseStackCompletions(key string) {
+	m.pauses.mu.Lock()
+	releasable := m.pauses.completionsReleasableLocked(key)
+	m.pauses.mu.Unlock()
+
+	if !releasable {
+		return
+	}
+
 	m.jobs.mu.Lock()
 	defer m.jobs.mu.Unlock()
+
+	oldest := m.jobs.oldestGenerationsLocked(key)
 
 	m.pauses.mu.Lock()
 	defer m.pauses.mu.Unlock()
 
-	if m.pauses.runs[key] > 0 {
+	// A run can have started in the meantime.
+	if !m.pauses.completionsReleasableLocked(key) {
 		return
 	}
 
 	completed := m.pauses.completed[key]
-	if len(completed) == 0 {
-		return
-	}
-
-	// A replaced job can still finish its last reconciliation. A paused or recovered job is registered but not running.
-	jobs := []*job{m.jobs.jobs[key]}
-
-	for j := range m.jobs.running {
-		if j.info.key() == key {
-			jobs = append(jobs, j)
-		}
-	}
 
 	maps.DeleteFunc(completed, func(stackKey string, generation uint64) bool {
-		return !slices.ContainsFunc(jobs, func(j *job) bool { return j.restoresOlderThan(stackKey, generation) })
+		restorable, ok := oldest[stackKey]
+
+		return !ok || restorable >= generation
 	})
 
 	if len(completed) == 0 {
@@ -416,19 +417,47 @@ func (m *Manager) releaseStackCompletions(key string) {
 	}
 }
 
-// restoresOlderThan reports whether the job can restore the stack from a request older than generation.
-func (j *job) restoresOlderThan(stackKey string, generation uint64) bool {
-	if j == nil {
-		return false
+func (r *pauseRegistry) completionsReleasableLocked(key string) bool {
+	return len(r.completed[key]) > 0 && r.runs[key] == 0
+}
+
+// oldestGenerationsLocked returns the oldest generation from which a job of the request key can restore each stack.
+func (r *jobRegistry) oldestGenerationsLocked(key string) map[string]uint64 {
+	oldest := make(map[string]uint64)
+	add := func(stackKey string, generation uint64) {
+		if current, ok := oldest[stackKey]; !ok || generation < current {
+			oldest[stackKey] = generation
+		}
+	}
+	addJob := func(j *job) {
+		for stackKey, deployed := range j.deployed {
+			add(stackKey, deployed.request.pauseGeneration)
+		}
+
+		for _, dc := range j.info.DeployConfigs {
+			generation := j.info.pauseGeneration
+			if source, carried := j.carried[dc]; carried {
+				generation = source.pauseGeneration
+			}
+
+			add(lock.StackKey(dc.Context, dc.Name), generation)
+		}
 	}
 
-	if deployed, ok := j.deployed[stackKey]; ok && deployed.request.pauseGeneration < generation {
-		return true
+	// A paused or recovered job is registered but not running.
+	current := r.jobs[key]
+	if current != nil {
+		addJob(current)
 	}
 
-	return slices.ContainsFunc(j.info.DeployConfigs, func(dc *deployConfig.Config) bool {
-		return lock.StackKey(dc.Context, dc.Name) == stackKey && j.requestFor(dc).pauseGeneration < generation
-	})
+	// A replaced job can still finish its last reconciliation.
+	for j := range r.running {
+		if j != current && j.info.key() == key {
+			addJob(j)
+		}
+	}
+
+	return oldest
 }
 
 // removalRecorder records the removal of an obsolete stack as the result of req. The job of an older revision
