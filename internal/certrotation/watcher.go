@@ -162,16 +162,29 @@ func (w *Watcher) checkAndRotateContext(ctx context.Context, result docker.Conte
 }
 
 func (w *Watcher) checkAndRotateContextMode(ctx context.Context, result docker.ContextClientResult, contextLog *slog.Logger, swarmMode bool) {
-	services, err := docker.GetLabeledServices(
-		ctx, result.Cli.Client(), swarmMode,
-		docker.DocoCDLabels.Deployment.CertRotatable, "true",
+	var (
+		services map[docker.Service]map[string]string
+		outdated map[docker.Service]map[string]string
+		err      error
 	)
+
+	if swarmMode {
+		services, outdated, err = docker.GetRotatableSwarmServices(ctx, result.Cli.Client())
+	} else {
+		services, err = docker.GetLabeledServices(
+			ctx, result.Cli.Client(), false,
+			docker.DocoCDLabels.Deployment.CertRotatable, "true",
+		)
+	}
+
 	if err != nil {
 		contextLog.Error("failed to list certificate-rotatable deployments",
 			slog.Bool("swarm_mode", swarmMode), logger.ErrAttr(err))
 
 		return
 	}
+
+	w.warnOutdatedServices(ctx, outdated, contextLog)
 
 	due := dueProjects(services, w.now(), w.threshold, contextLog)
 	revoked := revokedProjects(ctx, services, w.secretProvider, contextLog)
@@ -222,6 +235,24 @@ func (w *Watcher) checkAndRotateContextMode(ctx context.Context, result docker.C
 			slog.String("project", project),
 			slog.Bool("swarm_mode", swarmMode),
 		)
+	}
+}
+
+// warnOutdatedServices logs the Swarm services that need a new certificate but do not get one,
+// because they were not updated with the rest of their stack.
+func (w *Watcher) warnOutdatedServices(ctx context.Context, outdated map[docker.Service]map[string]string, log *slog.Logger) {
+	for name, labels := range outdated {
+		service := map[docker.Service]map[string]string{name: labels}
+		due := dueProjects(service, w.now(), w.threshold, log)
+		revoked := revokedProjects(ctx, service, w.secretProvider, log)
+
+		for project, reasons := range rotationReasons(due, revoked) {
+			log.Warn("certificate of outdated service needs rotation, redeploy the stack or remove the service",
+				slog.String("project", project),
+				slog.String("service", string(name)),
+				slog.String("reason", strings.Join(reasons, ",")),
+			)
+		}
 	}
 }
 

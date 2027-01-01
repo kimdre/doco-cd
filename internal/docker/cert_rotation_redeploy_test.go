@@ -7,14 +7,18 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -23,6 +27,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/git"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
+	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
 	"github.com/kimdre/doco-cd/internal/source/oci"
 	"github.com/kimdre/doco-cd/internal/test"
 	"github.com/kimdre/doco-cd/internal/webhook"
@@ -201,6 +206,90 @@ func TestRotateProjectCertificates_StaleSwarmScan(t *testing.T) {
 			err := RotateProjectCertificates(t.Context(), "", cli, original, nil, true, opts)
 			if !errors.Is(err, ErrCertificateRotationStale) {
 				t.Fatalf("rotation error = %v, want a stale scan", err)
+			}
+		})
+	}
+}
+
+func TestGetRotatableSwarmServices(t *testing.T) {
+	t.Parallel()
+
+	rotatable := DocoCDLabels.Deployment.CertRotatable
+	older := deployedStackLabels("app", "", recordTestOlder, "old", rotatable, "true")
+	newer := deployedStackLabels("app", "", recordTestNewer, "new", rotatable, "true")
+	newerPlain := deployedStackLabels("app", "", recordTestNewer, "new")
+	newerJobRun := deployedStackLabels("app", "", recordTestNewer, "new", rotatable, "true", DocoCDJobLabels.JobEphemeral, "true")
+	otherStack := deployedStackLabels("other", "", recordTestNewer, "new", rotatable, "true")
+	noTimestamp := deployedStackLabels("app", "", "", "old", rotatable, "true")
+
+	for name, tc := range map[string]struct {
+		services          map[string]map[string]string
+		current, outdated []Service
+	}{
+		"same deployment":                 {services: map[string]map[string]string{"web": newer, "api": newer}, current: []Service{"api", "web"}},
+		"older service":                   {services: map[string]map[string]string{"web": older, "api": newer}, current: []Service{"api"}, outdated: []Service{"web"}},
+		"newer service has no cert":       {services: map[string]map[string]string{"web": older, "api": newerPlain}, outdated: []Service{"web"}},
+		"newer service in another stack":  {services: map[string]map[string]string{"web": older, "api": otherStack}, current: []Service{"api", "web"}},
+		"job runs are ignored":            {services: map[string]map[string]string{"web": older, "run": newerJobRun}, current: []Service{"web"}},
+		"no service has a timestamp":      {services: map[string]map[string]string{"web": noTimestamp}, current: []Service{"web"}},
+		"only one service lacks the time": {services: map[string]map[string]string{"web": noTimestamp, "api": older}, current: []Service{"api"}, outdated: []Service{"web"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			services := make([]swarmTypes.Service, 0, len(tc.services))
+			for service, labels := range tc.services {
+				services = append(services, rotationService(service, labels))
+			}
+
+			current, outdated, err := GetRotatableSwarmServices(t.Context(), newDeployedStacksTestCli(t, nil, services).Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := slices.Sorted(maps.Keys(current)); !slices.Equal(got, tc.current) {
+				t.Errorf("current services = %v, want %v", got, tc.current)
+			}
+
+			if got := slices.Sorted(maps.Keys(outdated)); !slices.Equal(got, tc.outdated) {
+				t.Errorf("outdated services = %v, want %v", got, tc.outdated)
+			}
+		})
+	}
+}
+
+func TestSameSwarmDeployment(t *testing.T) {
+	t.Parallel()
+
+	older := deployedStackLabels("app", "", recordTestOlder, "old")
+	newer := deployedStackLabels("app", "", recordTestNewer, "new")
+	scheduled := deployedStackLabels("app", "", recordTestNewer, "new", DocoCDJobLabels.JobLastRun, recordTestNewer)
+	jobRun := deployedStackLabels("app", "", recordTestNewer, "new", DocoCDJobLabels.JobEphemeral, "true")
+	scanned := map[Service]map[string]string{"web": newer, "api": newer}
+
+	for name, tc := range map[string]struct {
+		current map[string]map[string]string
+		want    bool
+	}{
+		"unchanged":               {current: map[string]map[string]string{"web": newer, "api": newer}, want: true},
+		"scheduler changed label": {current: map[string]map[string]string{"web": newer, "api": scheduled}, want: true},
+		"job run started":         {current: map[string]map[string]string{"web": newer, "api": newer, "run": jobRun}, want: true},
+		"unmanaged service":       {current: map[string]map[string]string{"web": newer, "api": newer, "other": nil}, want: true},
+		"rolled back":             {current: map[string]map[string]string{"web": newer, "api": older}},
+		"removed service":         {current: map[string]map[string]string{"web": newer}},
+		"replaced service":        {current: map[string]map[string]string{"web": newer, "db": newer}},
+		"added service":           {current: map[string]map[string]string{"web": newer, "api": newer, "db": newer}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			services := make([]swarmTypes.Service, 0, len(tc.current))
+			for service, labels := range tc.current {
+				services = append(services, rotationService(service, labels))
+			}
+
+			if got := sameSwarmDeployment(scanned, services); got != tc.want {
+				t.Errorf("sameSwarmDeployment() = %t, want %t", got, tc.want)
 			}
 		})
 	}
@@ -778,6 +867,332 @@ external_secrets:
 
 	if gotCert != certPEM {
 		t.Errorf("expected service environment to carry the freshly issued certificate, got %q", gotCert)
+	}
+}
+
+// swarmRotationStack is a real Swarm stack with an app and a worker that use the same certificate.
+type swarmRotationStack struct {
+	name       string
+	workingDir string
+	cli        command.Cli
+	opts       CertificateRotationOptions
+	expiry     time.Time
+}
+
+func newSwarmRotationStack(t *testing.T) *swarmRotationStack {
+	t.Helper()
+
+	if testing.Short() {
+		t.Skip("skipping swarm cert rotation integration test in short mode")
+	}
+
+	dockerCli, err := CreateDockerCli(false)
+	if err != nil {
+		t.Fatalf("failed to create Docker CLI: %v", err)
+	}
+
+	if !resolveTestSwarmMode(t.Context(), t, dockerCli.Client()) {
+		t.Skip("swarm mode is not enabled, skipping cert rotation integration test")
+	}
+
+	name := test.ConvertTestName(t.Name())
+	dataMountPath := t.TempDir()
+	repoRoot := filepath.Join(dataMountPath, "example.com", "owner", "repo")
+	stack := &swarmRotationStack{
+		name:       name,
+		workingDir: filepath.Join(repoRoot, "stacks", name),
+		cli:        dockerCli,
+		opts: CertificateRotationOptions{
+			Scheduled: ScheduledComposeOptions{
+				ComposeLoad:         ComposeLoadOptions{DataMountPath: dataMountPath},
+				DeployConfigBaseDir: "/",
+			},
+		},
+		expiry: time.Now().Add(48 * time.Hour).Truncate(time.Second),
+	}
+
+	for _, dir := range []string{filepath.Join(repoRoot, ".git"), stack.workingDir} {
+		if err := os.MkdirAll(dir, filesystem.PermDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	createComposeFile(t, filepath.Join(repoRoot, ".doco-cd.yml"), fmt.Sprintf(`name: %s
+reference: refs/heads/main
+working_dir: stacks/%s
+compose_files:
+  - compose.yml
+external_secrets:
+  CERT: "pki-role:pki:my-role:app.example.com"
+`, name, name))
+
+	t.Cleanup(func() {
+		if err := RemoveSwarmStack(context.Background(), dockerCli, name); err != nil {
+			t.Logf("failed to remove swarm stack %s during cleanup: %v", name, err)
+		}
+	})
+
+	return stack
+}
+
+func (s *swarmRotationStack) deploy(t *testing.T, timestamp, commit, workerCommand string) error {
+	t.Helper()
+
+	createComposeFile(t, filepath.Join(s.workingDir, "compose.yml"), fmt.Sprintf(`services:
+  app:
+    image: busybox:latest
+    command: ["sleep", "600"]
+    stop_grace_period: 1s
+    environment:
+      CERT: ${CERT}
+    secrets: &secrets [cert, shared-cert]
+    configs: &configs [cert, shared-cert]
+  worker:
+    image: busybox:latest
+    command: %s
+    stop_grace_period: 1s
+    environment:
+      CERT: ${CERT}
+    secrets: *secrets
+    configs: *configs
+    deploy:
+      restart_policy:
+        condition: none
+      update_config:
+        failure_action: rollback
+        monitor: 2s
+secrets: &objects
+  cert:
+    environment: CERT
+  shared-cert:
+    name: %s_shared
+    environment: CERT
+    labels:
+      cd.doco.swarm.shared: "true"
+configs: *objects
+`, workerCommand, s.name))
+
+	ref, err := composeScheduledServiceRefFromSwarmLabels(map[string]string{
+		DocoCDLabels.Deployment.Name:       s.name,
+		DocoCDLabels.Deployment.WorkingDir: s.workingDir,
+		DocoCDLabels.Source.URL:            "https://example.com/owner/repo",
+		DocoCDLabels.Deployment.TargetRef:  "refs/heads/main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	provider := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, s.expiry.Add(-time.Hour))}, nil)
+
+	project, dc, err := loadScheduledProjectAll(t.Context(), s.cli, ref, provider, s.opts.Scheduled)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, opts, err := LoadSwarmStack(s.cli, project, dc, s.workingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addSwarmServiceLabels(cfg, project, dc, &webhook.ParsedPayload{FullName: "owner/repo"}, ref.RepositoryURL,
+		s.workingDir, "dev", timestamp, commit, "hash")
+
+	return DeploySwarmStack(t.Context(), s.cli, cfg, opts)
+}
+
+func (s *swarmRotationStack) services(t *testing.T) map[string]swarmTypes.Service {
+	t.Helper()
+
+	services, err := swarm.GetStackServices(t.Context(), s.cli.Client(), s.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := make(map[string]swarmTypes.Service, len(services))
+	for _, service := range services {
+		result[strings.TrimPrefix(service.Spec.Name, s.name+"_")] = service
+	}
+
+	return result
+}
+
+// objects returns the sorted names of the secrets and configs of the stack.
+func (s *swarmRotationStack) objects(t *testing.T) []string {
+	t.Helper()
+
+	secrets, err := s.cli.Client().SecretList(t.Context(), client.SecretListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	configs, err := s.cli.Client().ConfigList(t.Context(), client.ConfigListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var names []string
+
+	for _, secret := range secrets.Items {
+		if strings.HasPrefix(secret.Spec.Name, s.name+"_") {
+			names = append(names, "secret "+secret.Spec.Name)
+		}
+	}
+
+	for _, config := range configs.Items {
+		if strings.HasPrefix(config.Spec.Name, s.name+"_") {
+			names = append(names, "config "+config.Spec.Name)
+		}
+	}
+
+	slices.Sort(names)
+
+	return names
+}
+
+func assertSwarmServiceUnchanged(t *testing.T, got, want swarmTypes.Service) {
+	t.Helper()
+
+	if got.ID != want.ID || got.Version.Index != want.Version.Index || !reflect.DeepEqual(got.Spec, want.Spec) {
+		t.Errorf("expected service %s not to be updated, got version %d and spec %+v, want version %d and spec %+v",
+			want.Spec.Name, got.Version.Index, got.Spec, want.Version.Index, want.Spec)
+	}
+}
+
+// TestSwarmRotationKeepsRollback verifies that a rotation does not deploy
+// the configuration again that made Swarm roll back a service.
+func TestSwarmRotationKeepsRollback(t *testing.T) {
+	stack := newSwarmRotationStack(t)
+
+	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := stack.deploy(t, recordTestNewer, "new", `["false"]`); err == nil {
+		t.Fatal("expected the update of the worker to fail")
+	}
+
+	before := stack.services(t)
+
+	commit := DocoCDLabels.Deployment.CommitSHA
+	if app, worker := before["app"].Spec.Labels[commit], before["worker"].Spec.Labels[commit]; app != "new" || worker != "old" {
+		t.Fatalf("expected only the worker to be rolled back, got app = %q, worker = %q", app, worker)
+	}
+
+	certPEM := generateTestCertPEM(t, stack.expiry)
+	provider := newStubProvider(map[string]string{"CERT": certPEM}, nil)
+
+	if err := RotateProjectCertificates(t.Context(), "", stack.cli, SwarmServiceLabels(before["app"]), provider, true, stack.opts); err != nil {
+		t.Errorf("unexpected error rotating swarm project certificates: %v", err)
+	}
+
+	after := stack.services(t)
+
+	if env := after["app"].Spec.TaskTemplate.ContainerSpec.Env; !slices.Contains(env, "CERT="+certPEM) {
+		t.Errorf("expected app to get the new certificate, got %v", env)
+	}
+
+	assertSwarmServiceUnchanged(t, after["worker"], before["worker"])
+}
+
+// hookedProvider calls onResolve while a rotation resolves its external secrets.
+type hookedProvider struct {
+	secretprovider.SecretProvider
+	onResolve func()
+}
+
+func (p hookedProvider) ResolveSecretReferences(ctx context.Context, refs map[string]string) (secrettypes.ResolvedSecrets, error) {
+	p.onResolve()
+
+	return p.SecretProvider.ResolveSecretReferences(ctx, refs)
+}
+
+// hookedCli calls onNetworkList while a deployment creates the resources of its services.
+type hookedCli struct {
+	command.Cli
+	client hookedClient
+}
+
+func (c hookedCli) Client() client.APIClient { return c.client }
+
+type hookedClient struct {
+	client.APIClient
+	onNetworkList func()
+}
+
+func (c hookedClient) NetworkList(ctx context.Context, opts client.NetworkListOptions) (client.NetworkListResult, error) {
+	c.onNetworkList()
+
+	return c.APIClient.NetworkList(ctx, opts)
+}
+
+// TestSwarmRotationStopsOnRollback verifies that a rotation stops if Swarm
+// rolls back a service after the rotation has checked the stack. The stack lock does not prevent this.
+func TestSwarmRotationStopsOnRollback(t *testing.T) {
+	stack := newSwarmRotationStack(t)
+
+	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, step := range []string{"resolve secrets", "create resources"} {
+		t.Run(step, func(t *testing.T) {
+			if err := stack.deploy(t, recordTestNewer, "new", `["sleep", "601"]`); err != nil {
+				t.Fatal(err)
+			}
+
+			before := stack.services(t)
+
+			objectsBefore := stack.objects(t)
+			if len(objectsBefore) < 4 {
+				t.Fatalf("expected the stack to have secrets and configs, got %v", objectsBefore)
+			}
+
+			var rolledBack swarmTypes.Service
+
+			rollback := func(current string) func() {
+				return func() {
+					if current != step || rolledBack.ID != "" {
+						return
+					}
+
+					worker := before["worker"]
+					if _, err := stack.cli.Client().ServiceUpdate(t.Context(), worker.ID, client.ServiceUpdateOptions{
+						Version: worker.Version, Spec: worker.Spec, Rollback: "previous",
+					}); err != nil {
+						t.Errorf("failed to roll back the worker: %v", err)
+					}
+
+					rolledBack = stack.services(t)["worker"]
+				}
+			}
+
+			cli := hookedCli{Cli: stack.cli, client: hookedClient{APIClient: stack.cli.Client(), onNetworkList: rollback("create resources")}}
+			provider := hookedProvider{
+				SecretProvider: newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, stack.expiry)}, nil),
+				onResolve:      rollback("resolve secrets"),
+			}
+
+			err := RotateProjectCertificates(t.Context(), "", cli, SwarmServiceLabels(before["app"]), provider, true, stack.opts)
+			if !errors.Is(err, ErrCertificateRotationStale) {
+				t.Errorf("rotation error = %v, want a stale scan", err)
+			}
+
+			if got := rolledBack.Spec.Labels[DocoCDLabels.Deployment.CommitSHA]; got != "old" {
+				t.Fatalf("expected the worker to be rolled back during the rotation, got commit %q", got)
+			}
+
+			after := stack.services(t)
+			assertSwarmServiceUnchanged(t, after["app"], before["app"])
+
+			// Swarm still updates the status of the rollback, which changes the version.
+			if got := after["worker"].Spec; !reflect.DeepEqual(got, rolledBack.Spec) {
+				t.Errorf("expected the rotation not to update the worker, got spec %+v, want %+v", got, rolledBack.Spec)
+			}
+
+			if got := stack.objects(t); !slices.Equal(got, objectsBefore) {
+				t.Errorf("secrets and configs after the rotation = %v, want %v", got, objectsBefore)
+			}
+		})
 	}
 }
 

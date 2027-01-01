@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,10 +14,13 @@ import (
 	"github.com/docker/cli/cli/command"
 	composetypes "github.com/docker/cli/cli/compose/types"
 	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
+	swarmInternal "github.com/kimdre/doco-cd/internal/docker/swarm"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
@@ -35,6 +39,53 @@ var ErrCertificateRotationStale = errors.New("certificate rotation target change
 
 // certificateRotationLockHolder names certificate rotation as stack lock holder.
 const certificateRotationLockHolder = "certificate rotation"
+
+// GetRotatableSwarmServices returns the labels of all Swarm services with a rotatable certificate.
+//
+// Services with an older deployment timestamp than another service of their stack are returned as
+// outdated. Swarm restores the old labels of a service when it rolls back an update, and stacks
+// deployed with remove_orphans: false keep removed services. RotateProjectCertificates rejects such
+// services as stale, because their labels would redeploy the whole stack from an older revision.
+func GetRotatableSwarmServices(ctx context.Context, cli client.APIClient) (current, outdated map[Service]map[string]string, err error) {
+	// The newest service of a stack does not need to have a certificate, so list all of them.
+	services, err := swarmInternal.GetServicesByLabelKey(ctx, cli, DocoCDLabels.Deployment.Name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get services with label %s: %w", DocoCDLabels.Deployment.Name, err)
+	}
+
+	newest := make(map[string]string)
+
+	for _, service := range services {
+		labels := SwarmServiceLabels(service)
+		if labels[DocoCDJobLabels.JobEphemeral] == "true" {
+			continue
+		}
+
+		stack, timestamp := labels[DocoCDLabels.Deployment.Name], labels[DocoCDLabels.Deployment.Timestamp]
+		if deploymentTimestampAtLeast(timestamp, newest[stack]) {
+			newest[stack] = timestamp
+		}
+	}
+
+	current = make(map[Service]map[string]string)
+	outdated = make(map[Service]map[string]string)
+
+	for _, service := range services {
+		labels := SwarmServiceLabels(service)
+		if labels[DocoCDJobLabels.JobEphemeral] == "true" || labels[DocoCDLabels.Deployment.CertRotatable] != "true" {
+			continue
+		}
+
+		target := outdated
+		if deploymentTimestampAtLeast(labels[DocoCDLabels.Deployment.Timestamp], newest[labels[DocoCDLabels.Deployment.Name]]) {
+			target = current
+		}
+
+		target[Service(service.Spec.Name)] = labels
+	}
+
+	return current, outdated, nil
+}
 
 // RotateProjectCertificates reloads the deploy config for a rotatable deployment (identified by
 // its doco-cd labels, see DocoCDLabels.Deployment.CertRotatable), re-resolves its external secrets
@@ -189,9 +240,10 @@ func certRotationLabels(ctx context.Context, contextName string, dockerCli comma
 }
 
 // rotateSwarmProjectCertificates reissues certificates for a Docker Swarm deployment and
-// redeploys the whole stack. Unlike the standalone Compose path, no per-service selection is
-// needed: Swarm only recreates the tasks of services whose spec actually changed, so only the
-// services consuming the rotated certificate values end up being redeployed.
+// redeploys the stack. Unlike the standalone Compose path, no selection of the certificate
+// consumers is needed: Swarm only recreates the tasks of services whose spec actually changed, so
+// only the services consuming the rotated certificate values end up being redeployed. Services that
+// are older than the latest deployment, for example after a rollback, are left unchanged.
 //
 // contextName namespaces the per-stack lock and identifies the target to certOpts.Admission,
 // as in RotateProjectCertificates.
@@ -280,6 +332,9 @@ func rotateSwarmProjectCertificates(
 		return fmt.Errorf("check swarm artifacts for cert rotation of %s: %w", ref.Project, err)
 	}
 
+	// Do not repeat an update that Swarm rolled back.
+	opts.KeepServices = outdatedSwarmServices(services, ref.Project, labels[DocoCDLabels.Deployment.Timestamp])
+
 	addSwarmServiceLabels(cfg, project, deployConfig, payload, sourceURL, ref.WorkingDir, app.Version, timestamp, latestCommit, projectHash)
 	addSwarmVolumeLabels(cfg, deployConfig, payload)
 	addSwarmConfigLabels(cfg, deployConfig, payload, sourceURL, ref.WorkingDir, app.Version, timestamp, latestCommit)
@@ -291,7 +346,31 @@ func rotateSwarmProjectCertificates(
 			slog.String("project", ref.Project), logger.ErrAttr(err))
 	}
 
+	// Swarm can roll back a service at any time, also while this rotation holds the stack lock.
+	opts.CheckServices = func(current []swarm.Service) error {
+		if !sameSwarmDeployment(services, current) {
+			return ErrCertificateRotationStale
+		}
+
+		return nil
+	}
+
 	opts.PrepareVolumes = func(ctx context.Context) error {
+		current, err := swarmInternal.GetStackServices(ctx, dockerCli.Client(), ref.Project)
+		if err != nil {
+			return fmt.Errorf("list services of stack %s for cert rotation: %w", ref.Project, err)
+		}
+
+		if err := opts.CheckServices(current); err != nil {
+			return err
+		}
+
+		// Recreating a volume stops the containers that use it, which can belong to a service that must be kept.
+		// The latest deployment already prepared the volumes for the services that are updated.
+		if len(opts.KeepServices) > 0 {
+			return nil
+		}
+
 		if err := removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
 			return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
 		}
@@ -306,6 +385,44 @@ func rotateSwarmProjectCertificates(
 	pruneSwarmStackRevisions(ctx, dockerCli, ref.Project, deployConfig, certOpts, cfg)
 
 	return nil
+}
+
+// sameSwarmDeployment reports whether the services of a stack still are from the same deployments as
+// in the scanned list. It only compares the timestamps, because the scheduler changes other labels.
+func sameSwarmDeployment(scanned map[Service]map[string]string, current []swarm.Service) bool {
+	count := 0
+
+	for _, service := range current {
+		labels := SwarmServiceLabels(service)
+		if labels[DocoCDLabels.Deployment.Name] == "" || labels[DocoCDJobLabels.JobEphemeral] == "true" {
+			continue
+		}
+
+		previous, ok := scanned[Service(service.Spec.Name)]
+		if !ok || previous[DocoCDLabels.Deployment.Timestamp] != labels[DocoCDLabels.Deployment.Timestamp] {
+			return false
+		}
+
+		count++
+	}
+
+	return count == len(scanned)
+}
+
+// outdatedSwarmServices returns the names, without the stack namespace, of the services that are older
+// than the deployment with the given timestamp.
+func outdatedSwarmServices(services map[Service]map[string]string, stack, timestamp string) []string {
+	var outdated []string
+
+	for name, labels := range services {
+		if !deploymentTimestampAtLeast(labels[DocoCDLabels.Deployment.Timestamp], timestamp) {
+			outdated = append(outdated, strings.TrimPrefix(string(name), stack+"_"))
+		}
+	}
+
+	slices.Sort(outdated)
+
+	return outdated
 }
 
 // pruneSwarmStackRevisions removes superseded config/secret revisions left behind by the
