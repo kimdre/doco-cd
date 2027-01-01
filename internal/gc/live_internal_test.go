@@ -2,7 +2,6 @@ package gc
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/source/store"
 )
 
@@ -269,11 +269,9 @@ func TestAddLiveRevisions_IncludesDeploymentRecords(t *testing.T) {
 		}
 	}
 
-	writeDeploymentRecords(t, dataMount, map[string]docker.DeploymentRecord{
-		"deployed.json": {Version: 1, Stack: "app", Labels: labels("app", "recorded")},
-		"removed.json":  {Version: 1, Stack: "removed", Labels: labels("removed", "unused")},
-		"remote.json":   {Version: 1, Context: "remote", Stack: "app", Labels: labels("app", "remote")},
-	})
+	writeDeploymentRecord(t, dataMount, "", labels("app", "recorded"))
+	writeDeploymentRecord(t, dataMount, "", labels("removed", "unused"))
+	writeDeploymentRecord(t, dataMount, "remote", labels("app", "remote"))
 
 	result := docker.ContextClientResult{Name: "", Cli: liveTestCli{apiClient: &liveTestClient{
 		containers: []container.Summary{{Names: []string{"/app-web-1"}, Labels: labels("app", "labels")}},
@@ -295,23 +293,17 @@ func TestAddLiveRevisions_IncludesDeploymentRecords(t *testing.T) {
 	}
 }
 
-func writeDeploymentRecords(t *testing.T, dataMount string, records map[string]docker.DeploymentRecord) {
+func writeDeploymentRecord(t *testing.T, dataMount, contextName string, labels map[string]string) {
 	t.Helper()
 
-	recordDir := filepath.Join(dataMount, "deployment-records")
-	if err := os.MkdirAll(recordDir, 0o750); err != nil {
+	err := docker.NewDeploymentRecords(dataMount).SaveSelfUpdate(selfupdate.Record{
+		Context: contextName,
+		Stack:   labels[docker.DocoCDLabels.Deployment.Name],
+		Source:  selfupdate.SourceInfo{CommitSHA: labels[docker.DocoCDLabels.Deployment.CommitSHA]},
+		Labels:  labels,
+	})
+	if err != nil {
 		t.Fatal(err)
-	}
-
-	for file, record := range records {
-		data, err := json.Marshal(record)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if err = os.WriteFile(filepath.Join(recordDir, file), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 

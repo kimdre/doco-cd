@@ -204,7 +204,7 @@ func (r DeploymentRecords) removeUnchanged(record DeploymentRecord) error {
 	}
 	defer unlock()
 
-	latest, err := readDeploymentRecord(r.path(record.Context, record.Stack))
+	latest, err := r.read(r.path(record.Context, record.Stack))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -233,7 +233,7 @@ func (r DeploymentRecords) load(contextName, stack string) (DeploymentRecord, bo
 		return DeploymentRecord{}, false
 	}
 
-	record, err := readDeploymentRecord(r.path(contextName, stack))
+	record, err := r.read(r.path(contextName, stack))
 
 	return record, err == nil
 }
@@ -247,7 +247,7 @@ func (r DeploymentRecords) latestLabels(contextName string, labels map[string]st
 		return labels, nil
 	}
 
-	record, err := readDeploymentRecord(r.path(contextName, stack))
+	record, err := r.read(r.path(contextName, stack))
 	if errors.Is(err, os.ErrNotExist) {
 		return labels, nil
 	}
@@ -270,7 +270,7 @@ func (r DeploymentRecords) latestLabels(contextName string, labels map[string]st
 	return latest, nil
 }
 
-func readDeploymentRecord(path string) (DeploymentRecord, error) {
+func (r DeploymentRecords) read(path string) (DeploymentRecord, error) {
 	data, err := os.ReadFile(path) // #nosec G304: the path is a hashed file name in the data mount.
 	if err != nil {
 		return DeploymentRecord{}, err
@@ -283,6 +283,10 @@ func readDeploymentRecord(path string) (DeploymentRecord, error) {
 
 	if !record.valid() {
 		return DeploymentRecord{}, errors.New("deployment record is incomplete or has an unknown version")
+	}
+
+	if r.path(record.Context, record.Stack) != path {
+		return DeploymentRecord{}, errors.New("deployment record file name does not match its context and stack")
 	}
 
 	return record, nil
@@ -314,7 +318,7 @@ func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) 
 			continue
 		}
 
-		record, err := readDeploymentRecord(filepath.Join(r.root, entry.Name()))
+		record, err := r.read(filepath.Join(r.root, entry.Name()))
 		if errors.Is(err, os.ErrNotExist) {
 			continue // removed in the meantime
 		}
