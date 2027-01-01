@@ -600,24 +600,26 @@ func stackDeploymentKey(repository, context, stack string) string {
 	return repository + "/" + context + "/" + stack
 }
 
-func (r *deploymentTracker) start(repository, context, stack string) {
-	if repository == "" || stack == "" {
+// start, finish and isInProgress identify a deployment by its Docker context and stack.
+// The repository is not part of the key: a webhook run reports it as owner/repo,
+// while the source of the same deployment is named host/owner/repo.
+func (r *deploymentTracker) start(context, stack string) {
+	if stack == "" {
 		return
 	}
-
-	key := stackDeploymentKey(repository, context, stack)
 
 	r.mu.Lock()
-	r.stacks[key]++
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+
+	r.stacks[lock.StackKey(context, stack)]++
 }
 
-func (r *deploymentTracker) finish(repository, context, stack string) {
-	if repository == "" || stack == "" {
+func (r *deploymentTracker) finish(context, stack string) {
+	if stack == "" {
 		return
 	}
 
-	key := stackDeploymentKey(repository, context, stack)
+	key := lock.StackKey(context, stack)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -631,17 +633,11 @@ func (r *deploymentTracker) finish(repository, context, stack string) {
 	r.stacks[key] = count - 1
 }
 
-func (r *deploymentTracker) isInProgress(repository, context, stack string) bool {
-	if repository == "" || stack == "" {
-		return false
-	}
-
-	key := stackDeploymentKey(repository, context, stack)
-
+func (r *deploymentTracker) isInProgress(context, stack string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return r.stacks[key] > 0
+	return r.stacks[lock.StackKey(context, stack)] > 0
 }
 
 // addJob replaces the reconciliation job of the request's repository with one

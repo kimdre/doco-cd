@@ -387,7 +387,7 @@ func (j *job) checkDrift(ctx context.Context, jobLog *slog.Logger, scope driftCh
 
 // claimStackForDriftCheck keeps other reconciliations away from the stack. It returns false if the stack is busy.
 func (j *job) claimStackForDriftCheck(contextName, stack string) (func(), bool) {
-	if j.manager.deployments.isInProgress(j.info.Metadata.Repository, contextName, stack) {
+	if j.manager.deployments.isInProgress(contextName, stack) {
 		return nil, false
 	}
 

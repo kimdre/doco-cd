@@ -27,8 +27,8 @@ import (
 type driftCheckLog struct {
 	slog.Handler
 
-	mu     sync.Mutex
-	checks int
+	mu       sync.Mutex
+	messages []string
 }
 
 func newDriftCheckLog() *driftCheckLog {
@@ -42,25 +42,36 @@ func (l *driftCheckLog) WithAttrs([]slog.Attr) slog.Handler { return l }
 func (l *driftCheckLog) WithGroup(string) slog.Handler { return l }
 
 func (l *driftCheckLog) Handle(_ context.Context, record slog.Record) error {
-	if strings.HasPrefix(record.Message, "checking stacks for drift") {
-		l.mu.Lock()
-		defer l.mu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
-		l.checks++
-	}
+	l.messages = append(l.messages, record.Message)
 
 	return nil
+}
+
+// count returns the number of log messages with the given prefix.
+func (l *driftCheckLog) count(prefix string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	count := 0
+
+	for _, message := range l.messages {
+		if strings.HasPrefix(message, prefix) {
+			count++
+		}
+	}
+
+	return count
 }
 
 func (l *driftCheckLog) require(t *testing.T, want int) {
 	t.Helper()
 	synctest.Wait()
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.checks != want {
-		t.Fatalf("drift checks = %d, want %d", l.checks, want)
+	if got := l.count("checking stacks for drift"); got != want {
+		t.Fatalf("drift checks = %d, want %d", got, want)
 	}
 }
 
@@ -214,9 +225,9 @@ func TestDriftCheckAfterDroppedEvent(t *testing.T) {
 		busy func(m *Manager, stack string) func()
 	}{
 		{name: "deployment in progress", busy: func(m *Manager, stack string) func() {
-			m.deployments.start("repo", "", stack)
+			m.deployments.start("", stack)
 
-			return func() { m.deployments.finish("repo", "", stack) }
+			return func() { m.deployments.finish("", stack) }
 		}},
 		{name: "reconciliation in progress", busy: func(m *Manager, stack string) func() {
 			stackLock := m.jobs.jobs["repo"].reconciliationLock("", stack)
@@ -248,6 +259,47 @@ func TestDriftCheckAfterDroppedEvent(t *testing.T) {
 				time.Sleep(driftCheckDelay)
 				log.require(t, 1)
 				time.Sleep(time.Hour)
+				log.require(t, 1)
+			})
+		})
+	}
+}
+
+// Webhook runs report the repository as owner/repo, but the source is host/owner/repo.
+func TestDeploymentInProgressForWebhookJob(t *testing.T) {
+	t.Parallel()
+
+	for _, action := range []events.Action{events.ActionDestroy, events.ActionHealthStatusUnhealthy} {
+		t.Run(string(action), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				fixture, log, stack := newEventStreamFixture(t, "tcp://proxy:2375"), newDriftCheckLog(), "app-"+uuid.NewString()
+				defer fixture.manager.Close()
+
+				req := driftCheckRequest(log, stack)
+				req.DeployConfigs[0].Reconciliation.Events = []string{"destroy", "unhealthy"}
+				req.Repository.Name = "git.example.com/owner/repo"
+				req.Metadata.Repository = "owner/repo"
+				fixture.poll(t, req)
+
+				fixture.manager.deployments.start("default", stack)
+
+				fixture.client.last().messages <- events.Message{
+					Type: events.ContainerEventType, Action: action,
+					Actor: events.Actor{ID: "container", Attributes: map[string]string{docker.DocoCDLabels.Deployment.Name: stack}},
+				}
+
+				time.Sleep(time.Minute)
+				synctest.Wait()
+
+				if got := log.count("suppressing reconciliation event while stack deployment is in progress"); got != 1 {
+					t.Errorf("suppressed events = %d, want 1", got)
+				}
+
+				log.require(t, 0)
+				fixture.manager.deployments.finish("default", stack)
+				time.Sleep(driftCheckDelay)
 				log.require(t, 1)
 			})
 		})

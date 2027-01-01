@@ -304,7 +304,7 @@ func TestDeploy(t *testing.T) {
 
 	t.Cleanup(func() {
 		for _, dc := range dcs {
-			waitForStackDeploymentToFinish(t, manager, repoName, dc.Context, dc.Name, 20*time.Second)
+			waitForStackDeploymentToFinish(t, manager, dc.Context, dc.Name, 20*time.Second)
 		}
 
 		manager.Close()
@@ -530,18 +530,18 @@ func removeTestSwarmStack(ctx context.Context, dockerCli command.Cli, stackName 
 	return err
 }
 
-func waitForStackDeploymentToFinish(t *testing.T, manager *Manager, repository, context, stack string, timeout time.Duration) {
+func waitForStackDeploymentToFinish(t *testing.T, manager *Manager, context, stack string, timeout time.Duration) {
 	t.Helper()
 
 	deadline := time.Now().Add(timeout)
 
 	for {
-		if !manager.deployments.isInProgress(repository, context, stack) {
+		if !manager.deployments.isInProgress(context, stack) {
 			return
 		}
 
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for reconciliation deployment to finish for stack %q in repository %q", stack, repository)
+			t.Fatalf("timed out waiting for reconciliation deployment to finish for stack %q", stack)
 		}
 
 		time.Sleep(100 * time.Millisecond)
