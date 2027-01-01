@@ -52,6 +52,9 @@ func (m *Manager) Deploy(ctx context.Context, req DeployRequest) error {
 		return fmt.Errorf("%w: refusing to use its deployment configuration before trust-policy verification", ErrOCIArtifactNotVerified)
 	}
 
+	finishRun := m.beginRun(req)
+	defer finishRun()
+
 	req.pauseGeneration = m.observePause(req)
 	m.cancelCleanupRetry(req)
 

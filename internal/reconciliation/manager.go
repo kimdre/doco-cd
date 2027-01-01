@@ -324,8 +324,10 @@ type schedulerHoldEntry struct {
 const schedulerStopHoldGracePeriod = 10 * time.Second
 
 type jobRegistry struct {
-	mu         sync.Mutex
-	jobs       map[string]*job
+	mu   sync.Mutex
+	jobs map[string]*job
+	// running includes replaced jobs until they have finished their last reconciliation.
+	running    map[*job]struct{}
 	closed     bool
 	recovering bool
 }

@@ -3,6 +3,8 @@ package reconciliation
 import (
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 
@@ -478,5 +480,130 @@ func TestPauseCertificateRotationHonorsEmptyRoot(t *testing.T) {
 		if manager.AdmitCertificateRotation(tc.context, stack.Labels) != tc.allow {
 			t.Errorf("unexpected rotation admission for %+v", tc)
 		}
+	}
+}
+
+func TestStackCompletionsAreReleased(t *testing.T) {
+	t.Parallel()
+
+	config := func(name string) *deployConfig.Config {
+		return &deployConfig.Config{Name: name, Reconciliation: deployConfig.ReconciliationConfig{Enabled: true}}
+	}
+	request := func(configs ...*deployConfig.Config) DeployRequest {
+		req := pauseTestRequest(nil)
+		req.DeployConfigs = configs
+
+		return req
+	}
+	rev := &stackRevision{revision: "deployed", own: true}
+	web, gone := config("web"), config("gone")
+
+	manager := &Manager{jobs: jobRegistry{jobs: make(map[string]*job), running: make(map[*job]struct{})}}
+
+	oldReq := request(web, gone)
+	oldReq.pauseGeneration = manager.observePause(oldReq)
+	old := newJob(manager, oldReq, nil)
+	manager.jobs.jobs["repo"] = old
+	manager.jobs.running[old] = struct{}{}
+
+	checkBlocked := func(step string) {
+		t.Helper()
+
+		recovery := oldReq
+		recovery.Origin = syncwindow.OriginReconciliation
+
+		if err := manager.admitPause(recovery, gone, rev); !errors.Is(err, stages.ErrSkipDeployment) {
+			t.Fatalf("%s: recovery of the removed stack = %v, want blocked", step, err)
+		}
+	}
+	checkMarkers := func(step string, want ...string) {
+		t.Helper()
+
+		if got := slices.Sorted(maps.Keys(manager.pauses.completed["repo"])); !slices.Equal(got, want) {
+			t.Fatalf("%s: recorded results = %v, want %v", step, got, want)
+		}
+	}
+
+	// The first run removes a stack. Another run overlaps with it.
+	firstReq := request(web)
+	finishFirst := manager.beginRun(firstReq)
+	firstReq.pauseGeneration = manager.observePause(firstReq)
+	manager.removalRecorder(firstReq, "")("gone")
+	manager.recordStackCompletion(firstReq, web)
+	// No job knows this stack, like a short-lived stack that is removed again.
+	manager.removalRecorder(firstReq, "")("unknown")
+
+	secondReq := request(web)
+	finishSecond := manager.beginRun(secondReq)
+	secondReq.pauseGeneration = manager.observePause(secondReq)
+
+	finishFirst()
+	checkMarkers("second run is active", "gone", "unknown", "web")
+	checkBlocked("second run is active")
+
+	// The second run defers the remaining stack, so its job still restores the stack from the oldest request.
+	current := newJob(manager, secondReq, nil)
+	current.carried = map[*deployConfig.Config]*DeployRequest{web: &oldReq}
+	manager.jobs.jobs["repo"] = current
+	manager.jobs.running[current] = struct{}{}
+
+	finishSecond()
+	checkMarkers("replaced job is running", "gone", "web")
+	checkBlocked("replaced job is running")
+
+	manager.finishJob(old)
+	checkMarkers("stack is carried", "web")
+
+	manager.jobs.jobs["repo"] = newJob(manager, secondReq, nil)
+	manager.finishJob(current)
+	checkMarkers("no older request is left")
+
+	if len(manager.pauses.completed) != 0 || len(manager.pauses.runs) != 0 {
+		t.Fatalf("unused state remains: completed=%v, runs=%v", manager.pauses.completed, manager.pauses.runs)
+	}
+}
+
+func TestDeployAndJobEndReleaseStackCompletions(t *testing.T) {
+	t.Parallel()
+
+	manager := newTestManager(t)
+	req := cleanupTestRequest()
+	req.Logger = slog.New(slog.DiscardHandler)
+	req.Repository.Name = "repo"
+	record := func() {
+		observed := req
+		observed.pauseGeneration = manager.observePause(observed)
+		manager.removalRecorder(observed, "")("gone")
+	}
+	remaining := func() int {
+		manager.pauses.mu.Lock()
+		defer manager.pauses.mu.Unlock()
+
+		return len(manager.pauses.completed)
+	}
+
+	record()
+
+	if err := manager.Deploy(t.Context(), req); err != nil {
+		t.Fatalf("Deploy() error = %v", err)
+	}
+
+	if got := remaining(); got != 0 {
+		t.Fatalf("%d recorded results remain after the run", got)
+	}
+
+	record()
+
+	j := newJob(manager, req, nil)
+
+	manager.jobs.mu.Lock()
+	manager.startJobLocked(t.Context(), j)
+	manager.jobs.mu.Unlock()
+
+	j.close()
+	manager.jobWG.Wait()
+
+	if got := remaining(); got != 0 {
+		t.Fatalf("%d recorded results remain after the job", got)
 	}
 }

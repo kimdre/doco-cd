@@ -133,6 +133,12 @@ func (m *Manager) startJobLocked(ctx context.Context, j *job) {
 	jobCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	j.cancel = cancel
 
+	if m.jobs.running == nil {
+		m.jobs.running = make(map[*job]struct{})
+	}
+
+	m.jobs.running[j] = struct{}{}
+
 	m.jobWG.Add(1)
 
 	go func() {
@@ -143,9 +149,19 @@ func (m *Manager) startJobLocked(ctx context.Context, j *job) {
 		}()
 
 		defer m.jobWG.Done()
+		defer m.finishJob(j)
 
 		j.run(jobCtx)
 	}()
+}
+
+// finishJob releases the state that only the finished job needed.
+func (m *Manager) finishJob(j *job) {
+	m.jobs.mu.Lock()
+	delete(m.jobs.running, j)
+	m.jobs.mu.Unlock()
+
+	m.releaseStackCompletions(j.info.key())
 }
 
 // repositoryNames includes the original source labels of stacks deferred by a later deployment.
