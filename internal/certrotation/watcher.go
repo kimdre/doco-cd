@@ -190,6 +190,12 @@ func (w *Watcher) checkAndRotateContextMode(ctx context.Context, result docker.C
 		)
 
 		if err := docker.RotateProjectCertificates(ctx, result.Name, result.Cli, labels, w.secretProvider, swarmMode, w.certOptions); err != nil {
+			if errors.Is(err, docker.ErrCertificateRotationStale) {
+				contextLog.Debug("certificate rotation skipped because the container was removed or replaced", slog.String("project", project))
+
+				continue
+			}
+
 			if errors.Is(err, docker.ErrCertificateRotationPaused) {
 				// The certificate can expire while the deployment is paused, so this is not a debug detail.
 				contextLog.Info("certificate rotation skipped because deployment is paused",

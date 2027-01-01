@@ -249,6 +249,7 @@ Automatic certificate rotation is currently only supported for OpenBao PKI roles
    redeploys to pick up the fresh values:
 
     Only services that actually consume a rotated certificate or private key (via direct environment variables or `configs`/`secrets` entries) get recreated; unrelated services in the same project are left untouched.
+    In Docker Standalone, if the scanned container was removed or replaced while rotation waited for the stack lock, the watcher skips that rotation and checks again on the next scan.
 
 ### Private key access
 

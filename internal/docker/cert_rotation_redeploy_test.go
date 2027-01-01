@@ -70,7 +70,7 @@ func TestRotateProjectCertificates_PauseAdmission(t *testing.T) {
 				// A Compose rotation reads the containers of the project to find the last deployment.
 				var dockerCli command.Cli
 				if !swarmMode {
-					dockerCli = newDeployedStacksTestCli(t, nil, nil)
+					dockerCli = newDeployedStacksTestCli(t, []container.Summary{{Labels: labels}}, nil)
 				}
 
 				// Missing source metadata distinguishes admitted rotations from paused ones.
@@ -151,6 +151,31 @@ func TestRotateProjectCertificates_PauseAdmissionUsesLastDeployment(t *testing.T
 			err := RotateProjectCertificates(t.Context(), "", newDeployedStacksTestCli(t, containers, nil), previous, provider, false, opts)
 			if !errors.Is(err, ErrCertificateRotationPaused) {
 				t.Errorf("rotation error = %v, want %v", err, ErrCertificateRotationPaused)
+			}
+		})
+	}
+}
+
+func TestRotateProjectCertificates_StaleScan(t *testing.T) {
+	t.Parallel()
+
+	stack := test.ConvertTestName(t.Name())
+	original := deployedStackLabels(stack, "web", recordTestOlder, "old")
+	opts := CertificateRotationOptions{Scheduled: ScheduledComposeOptions{ComposeLoad: ComposeLoadOptions{DataMountPath: t.TempDir()}}}
+	saveTestRecord(t, NewDeploymentRecords(opts.Scheduled.ComposeLoad.DataMountPath), "", stack, recordTestOlder, "old")
+
+	for name, containers := range map[string][]container.Summary{
+		"removed project":     nil,
+		"removed service":     {{Labels: deployedStackLabels(stack, "api", recordTestNewer, "new")}},
+		"replaced service":    {{Labels: deployedStackLabels(stack, "web", recordTestNewer, "new")}},
+		"only a one-off left": {{Labels: deployedStackLabels(stack, "web", recordTestOlder, "old", api.OneoffLabel, "True")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cli := newDeployedStacksTestCli(t, containers, nil)
+
+			err := RotateProjectCertificates(t.Context(), "", cli, original, nil, false, opts)
+			if !errors.Is(err, ErrCertificateRotationStale) {
+				t.Fatalf("rotation error = %v, want a stale scan", err)
 			}
 		})
 	}
