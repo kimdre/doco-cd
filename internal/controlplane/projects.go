@@ -79,9 +79,11 @@ type ProjectActionOptions struct {
 }
 
 // DestroyProject removes a Compose project and optionally its volumes and images.
+// It waits for a running deployment or scheduled job of the project.
 func DestroyProject(
 	ctx context.Context,
 	dockerCLI command.Cli,
+	contextName string,
 	projectName string,
 	timeoutSeconds int,
 	removeVolumes bool,
@@ -96,6 +98,12 @@ func DestroyProject(
 	if dockerCLI == nil {
 		return DestroyProjectResult{}, errors.New("docker cli is required")
 	}
+
+	stackLock, err := lockStackForAction(ctx, log, contextName, projectName, "project action remove")
+	if err != nil {
+		return DestroyProjectResult{}, err
+	}
+	defer stackLock.Release()
 
 	log.Info("removing project", slog.String("project", projectName), slog.Bool("remove_volumes", removeVolumes), slog.Bool("remove_images", removeImages))
 

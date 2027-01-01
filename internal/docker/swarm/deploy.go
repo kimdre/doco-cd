@@ -145,9 +145,16 @@ func ScaleService(ctx context.Context, dockerCLI command.Cli, serviceName string
 	}
 
 	if wait {
-		if err := waitOnService(ctx, dockerCLI, serviceID); err != nil {
-			return fmt.Errorf("service %s: %w", ServiceIdentity(fullName, serviceID), err)
-		}
+		return WaitOnService(ctx, dockerCLI, fullName, serviceID)
+	}
+
+	return nil
+}
+
+// WaitOnService waits for a Swarm service to converge.
+func WaitOnService(ctx context.Context, dockerCLI command.Cli, name, serviceID string) error {
+	if err := waitOnService(ctx, dockerCLI, serviceID); err != nil {
+		return fmt.Errorf("service %s: %w", ServiceIdentity(name, serviceID), err)
 	}
 
 	return nil

@@ -488,6 +488,10 @@ config, it exports the deployed commit from the cached mirror if necessary and
 moves the recreated services to the [artifact layout](../Reference/Artifact-Storage.md#upgrading-from-v0119x-or-earlier).
 There is no need to stop the project before recreating it.
 
+Requests that change or remove a project wait until a running deployment or
+[scheduled job](../Advanced/Job-Scheduling.md) of that project is finished. If the client
+disconnects while the request waits, the project is not changed.
+
 Managed recreation returns `409 Conflict` when the cached Git/OCI source cannot
 be verified or the deployed Git commit cannot be exported from the mirror. Run a
 normal deployment with `#!yaml force_recreate: true` to refresh the source cache and
@@ -511,6 +515,14 @@ reporting success.
 
 The `wait` parameter has no effect on `restart` or `run`, but is still
 validated as a boolean. Invalid values return `400 Bad Request`.
+
+`scale`, `restart`, `run`, and `DELETE` requests wait until a running deployment or
+[scheduled job](../Advanced/Job-Scheduling.md) of the stack is finished. If the client
+disconnects while the request waits, doco-cd makes no further changes to the stack.
+
+!!! warning
+    A scheduled job must not call these endpoints for its own stack or project. The request waits for the
+    job to finish, so a job that waits for the response never ends.
 
 ## Example Request
 

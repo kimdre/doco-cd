@@ -144,6 +144,9 @@ Docker Swarm features are unavailable or disabled.
 !!! note
     Reconciliation may modify or restore managed workloads after MCP operations, including scale, run, stop, restart, destroy, or remove, depending on the configured reconciliation events.
 
+`control_project`, `destroy_project`, `control_stack`, and `remove_stack` wait until a running deployment or
+[scheduled job](../Advanced/Job-Scheduling.md) of the project or stack is finished.
+
 ## Long-Running Tools
 
 `trigger_scheduled_job` and `trigger_poll` accept a `wait` argument that defaults to `true`. `compact_mirrors` accepts a `wait` argument that defaults to `false`.

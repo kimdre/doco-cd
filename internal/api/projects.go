@@ -89,7 +89,7 @@ func (h *Handler) ProjectApiHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		result, err := controlplane.DestroyProject(ctx, dockerCli, projectName, timeoutSec, removeVolumes, removeImages, jobLog)
+		result, err := controlplane.DestroyProject(ctx, dockerCli, contextName, projectName, timeoutSec, removeVolumes, removeImages, jobLog)
 		if err != nil {
 			if errors.Is(err, controlplane.ErrInvalidProjectTimeout) {
 				restapi.JSONError(w, err.Error(), "", jobID, http.StatusBadRequest)

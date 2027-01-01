@@ -60,7 +60,7 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 
 	jobLog = jobLog.With(slog.String("context", contextName))
 
-	services, err := controlplane.GetStackServices(ctx, dockerCli, stackName)
+	_, err = controlplane.GetStackServices(ctx, dockerCli, stackName)
 	if err != nil {
 		if errors.Is(err, controlplane.ErrStackNotFound) {
 			restapi.JSONError(w, "stack not found: "+stackName, "", jobID, http.StatusNotFound)
@@ -105,8 +105,15 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	results, err := controlplane.RunStackActionOnServices(ctx, dockerCli, services, stackName, action, serviceName, replicas, waitForServices, jobLog)
+	results, err := controlplane.RunStackAction(ctx, dockerCli, contextName, stackName, action, serviceName, replicas, waitForServices, jobLog)
 	if err != nil {
+		// A deployment that the action waited for can remove the stack.
+		if errors.Is(err, controlplane.ErrStackNotFound) {
+			restapi.JSONError(w, "stack not found: "+stackName, "", jobID, http.StatusNotFound)
+
+			return
+		}
+
 		if _, ok := errors.AsType[*controlplane.StackServiceNotFoundError](err); ok {
 			restapi.JSONError(w, err.Error(), "", jobID, http.StatusNotFound)
 
@@ -135,7 +142,7 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// runStackActionOnServices returns errNoApplicableStackServices when nothing
+	// RunStackAction returns ErrNoApplicableStackServices when nothing
 	// succeeded, so at least one service succeeded on this path.
 	switch action {
 	case "scale":
@@ -234,7 +241,7 @@ func (h *Handler) StackApiHandler(w http.ResponseWriter, r *http.Request) {
 
 		restapi.JSONResponse(w, services, jobID, http.StatusOK)
 	case http.MethodDelete:
-		err := controlplane.RemoveStack(ctx, dockerCli, stackName, jobLog)
+		err := controlplane.RemoveStack(ctx, dockerCli, contextName, stackName, jobLog)
 		if err != nil {
 			errMsg := "failed to remove stack: " + stackName
 			jobLog.With(logger.ErrAttr(err), slog.String("stack", stackName)).Error("failed to remove stack")

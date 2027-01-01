@@ -74,7 +74,7 @@ func TestRunStackActionReturnsSkippedServices(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			h := newStackActionTestHandler(t, services)
 
-			results, err := controlplane.RunStackAction(t.Context(), h.dockerCli, "stack", testCase.action, testCase.service, 0, true, slog.Default())
+			results, err := controlplane.RunStackAction(t.Context(), h.dockerCli, "", "stack", testCase.action, testCase.service, 0, true, slog.Default())
 			if !errors.Is(err, controlplane.ErrNoApplicableStackServices) {
 				t.Fatalf("error = %v, want no applicable services", err)
 			}
@@ -92,7 +92,7 @@ func TestRunStackActionRejectsMissingService(t *testing.T) {
 	for _, action := range []string{"scale", "restart", "run"} {
 		t.Run(action, func(t *testing.T) {
 			h := newStackActionTestHandler(t, services)
-			results, err := controlplane.RunStackAction(t.Context(), h.dockerCli, "stack", action, "missing", 1, true, slog.Default())
+			results, err := controlplane.RunStackAction(t.Context(), h.dockerCli, "", "stack", action, "missing", 1, true, slog.Default())
 
 			var notFound *controlplane.StackServiceNotFoundError
 			if !errors.As(err, &notFound) || notFound.Service != "stack_missing" || len(results) != 0 {
@@ -113,7 +113,7 @@ func TestRunStackActionReturnsPartialResultsOnHardError(t *testing.T) {
 
 	h := newStackActionTestHandlerWithFailure(t, services, "stack_second", &inspectedThird)
 
-	results, err := controlplane.RunStackAction(t.Context(), h.dockerCli, "stack", "restart", "", 0, true, slog.Default())
+	results, err := controlplane.RunStackAction(t.Context(), h.dockerCli, "", "stack", "restart", "", 0, true, slog.Default())
 
 	var actionErr *controlplane.StackServiceActionError
 	if !errors.As(err, &actionErr) || actionErr.Service != "stack_second" || !strings.Contains(err.Error(), "forced inspect failure") {
