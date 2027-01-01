@@ -222,6 +222,7 @@ a `one_off` scheduled job, the run continues and gets the result of the job. Thi
 is `failed` with a message such as `context canceled`.
 
 A run that starts a self-update is `skipped` with the message `self-update handover in progress`.
+With `wait=true`, the poll endpoint returns `202 Accepted` with this message. If another poll in the batch fails, the run fails, but the handover does not count as a failure.
 
 #### Example Requests
 

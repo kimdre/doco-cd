@@ -16,6 +16,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/controlplane"
 	"github.com/kimdre/doco-cd/internal/logger"
 	prometheusmetrics "github.com/kimdre/doco-cd/internal/prometheus"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 )
 
@@ -108,7 +109,8 @@ func destructiveAnnotations(idempotent bool) *sdkmcp.ToolAnnotations {
 // triggerRunToolResult maps run completion into MCP content and a lifecycle status.
 func triggerRunToolResult(wait bool, err error) (*sdkmcp.CallToolResult, string) {
 	// Intentional skips preserve their reason without reporting an operational failure.
-	if errors.Is(err, stages.ErrSyncWindowBlocked) || errors.Is(err, stages.ErrRetrySuppressed) || errors.Is(err, stages.ErrDeploymentPaused) {
+	if errors.Is(err, stages.ErrSyncWindowBlocked) || errors.Is(err, stages.ErrRetrySuppressed) ||
+		errors.Is(err, stages.ErrDeploymentPaused) || errors.Is(err, selfupdate.ErrHandover) {
 		return &sdkmcp.CallToolResult{
 			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: err.Error()}},
 		}, string(controlplane.RunStatusSkipped)

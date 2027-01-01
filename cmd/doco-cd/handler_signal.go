@@ -12,6 +12,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/config/poll"
 	"github.com/kimdre/doco-cd/internal/controlplane"
 	log "github.com/kimdre/doco-cd/internal/logger"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 )
 
@@ -109,6 +110,12 @@ func triggerPollsFromSignal(
 func logPollSignalResult(logger *slog.Logger, err error) {
 	if err == nil {
 		logger.Info("poll run triggered by signal complete")
+
+		return
+	}
+
+	if errors.Is(err, selfupdate.ErrHandover) {
+		logger.Info("self-update handover in progress")
 
 		return
 	}

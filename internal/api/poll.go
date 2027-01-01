@@ -14,6 +14,7 @@ import (
 
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/restapi"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 )
 
@@ -64,6 +65,13 @@ func (h *Handler) TriggerPollHandler(w http.ResponseWriter, r *http.Request) {
 
 	jobID, err := h.controlPlaneRuns.TriggerPoll(r.Context(), pollConfigs, wait, jobLog)
 	if err != nil {
+		if errors.Is(err, selfupdate.ErrHandover) {
+			jobLog.Info("self-update handover in progress")
+			restapi.JSONResponse(w, err.Error(), jobID, http.StatusAccepted)
+
+			return
+		}
+
 		if errors.Is(err, stages.ErrDeploymentPaused) {
 			jobLog.Debug("poll jobs skipped by deployment pause", slog.String("reason", err.Error()))
 			restapi.JSONResponse(w, err.Error(), jobID, http.StatusAccepted)

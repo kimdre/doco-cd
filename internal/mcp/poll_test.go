@@ -25,6 +25,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/notification"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/syncwindow"
 )
@@ -142,6 +143,7 @@ func TestMCPTriggerPollReportsRunOutcomes(t *testing.T) {
 		{"retry suppressed", &stages.RetrySuppressedError{Stacks: []stages.RetrySuppressedStack{{Name: "web", Reason: "budget_exhausted"}}}, true, controlplane.RunStatusSkipped},
 		{"paused", pauseErr, true, controlplane.RunStatusSkipped},
 		{"paused async", pauseErr, false, controlplane.RunStatusSkipped},
+		{"self-update", selfupdate.ErrHandover, true, controlplane.RunStatusSkipped},
 		{"failed", errors.New("deployment failed"), true, controlplane.RunStatusFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
