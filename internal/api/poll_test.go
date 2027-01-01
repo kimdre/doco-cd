@@ -32,6 +32,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/notification"
 	restAPI "github.com/kimdre/doco-cd/internal/restapi"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 	"github.com/kimdre/doco-cd/internal/syncwindow"
 )
@@ -508,6 +509,7 @@ func TestHandler_TriggerPollHandlerReportsSkippedRuns(t *testing.T) {
 		wait    bool
 	}{
 		{"sync window", &stages.SyncWindowBlockedError{Stacks: []string{"web"}, Windows: []string{"freeze"}}, true},
+		{"self-update", selfupdate.ErrHandover, true},
 		{"paused", pauseErr, true},
 		{"paused async", pauseErr, false},
 	} {

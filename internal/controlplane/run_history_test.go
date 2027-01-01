@@ -642,8 +642,12 @@ func TestSelfUpdatePollRunIsNotFailed(t *testing.T) {
 			}
 
 			jobID, err := runs.TriggerPoll(t.Context(), configs, true, log.Logger)
-			if err == nil {
-				t.Fatal("TriggerPoll() hides the handover from the caller")
+			if tc.wantStatus == RunStatusSkipped {
+				if !errors.Is(err, selfupdate.ErrHandover) {
+					t.Fatalf("TriggerPoll() error = %v, want handover", err)
+				}
+			} else if failed, ok := errors.AsType[*PollRunsFailedError](err); !ok || failed.Failed != 1 {
+				t.Fatalf("TriggerPoll() error = %v, want one failed poll", err)
 			}
 
 			requireRun(t, tracker, jobID, tc.wantStatus)

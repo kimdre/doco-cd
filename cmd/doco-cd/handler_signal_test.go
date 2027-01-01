@@ -17,6 +17,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/config/poll"
 	"github.com/kimdre/doco-cd/internal/controlplane"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 	"github.com/kimdre/doco-cd/internal/stages"
 )
 
@@ -381,6 +382,7 @@ func TestLogPollSignalResult(t *testing.T) {
 		wantLevel string
 	}{
 		{name: "success", err: nil, wantLevel: "level=INFO"},
+		{name: "self-update", err: selfupdate.ErrHandover, wantLevel: "level=INFO"},
 		{name: "paused", err: fmt.Errorf("skip: %w", stages.ErrDeploymentPaused), wantLevel: "level=INFO"},
 		{name: "retry suppressed", err: fmt.Errorf("skip: %w", stages.ErrRetrySuppressed), wantLevel: "level=DEBUG"},
 		{name: "sync window", err: &stages.SyncWindowBlockedError{Stacks: []string{"web"}, Windows: []string{"freeze"}}, wantLevel: "level=INFO"},

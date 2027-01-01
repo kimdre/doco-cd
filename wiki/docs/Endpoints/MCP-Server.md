@@ -210,6 +210,7 @@ All configs in one request run with bounded concurrency controlled by `MAX_CONCU
 
 Manual `trigger_poll` calls do **not** bypass [`pause`](../Deploy-Settings.md#pause-settings). Inline deployments accept `"pause": true`.
 With `wait=true`, a run whose deployments are all paused returns `status: "skipped"` with the pause reason and no MCP error flag.
+The same applies when a poll starts a self-update and no other poll fails. The reason is `self-update handover in progress`.
 
 ## Logging
 

@@ -261,7 +261,7 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 		close(errs)
 
 		failedRuns := 0
-		handovers := 0
+		handover := false
 
 		var (
 			lifecycleErr error
@@ -314,11 +314,13 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 				continue
 			}
 
-			failedRuns++
-
 			if errors.Is(runErr, selfupdate.ErrHandover) {
-				handovers++
+				handover = true
+
+				continue
 			}
+
+			failedRuns++
 
 			if lifecycleErr == nil && IsLifecycleCancellation(runErr) {
 				lifecycleErr = runErr
@@ -328,12 +330,12 @@ func (c *Runs) triggerPolls(ctx context.Context, configs []poll.Config, opts tri
 		if failedRuns > 0 {
 			err := &PollRunsFailedError{Failed: failedRuns, Total: len(configs), Cause: lifecycleErr}
 
-			// The new doco-cd process reports the result of a self-update.
-			if handovers == failedRuns {
-				return SkippedRun(selfupdate.ErrHandover.Error()), err
-			}
-
 			return FailedRun(err.Error()), err
+		}
+
+		// The successor reports the result. Synchronous callers need the same reason as the run history.
+		if handover {
+			return SkippedRun(selfupdate.ErrHandover.Error()), selfupdate.ErrHandover
 		}
 
 		if len(suppressed) > 0 {
