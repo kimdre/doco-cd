@@ -499,13 +499,15 @@ func TestScheduledRunLifecycleIsTerminalIdempotent(t *testing.T) {
 	t.Parallel()
 
 	for _, testCase := range []struct {
-		name   string
-		err    error
-		status RunStatus
+		name      string
+		err       error
+		status    RunStatus
+		continued bool
 	}{
 		{name: "success", status: RunStatusSucceeded},
 		{name: "failure", err: errors.New("launch failed"), status: RunStatusFailed},
-		{name: "cancelled", err: context.Canceled, status: RunStatusFailed},
+		// The scheduler keeps the job of a canceled run, so only the result after that is final.
+		{name: "cancelled", err: context.Canceled, status: RunStatusFailed, continued: true},
 		{name: "panicked", err: scheduler.ErrScheduledRunPanicked, status: RunStatusFailed},
 		{name: "skipped", status: RunStatusSkipped},
 	} {
@@ -539,6 +541,15 @@ func TestScheduledRunLifecycleIsTerminalIdempotent(t *testing.T) {
 			runs.ScheduledRunFinished("run", nil)
 
 			repeated, _ := runs.Get("run")
+			if testCase.continued {
+				if repeated.Status != RunStatusFailed || repeated.Message != "cleanup failed" ||
+					!repeated.CreatedAt.Equal(terminal.CreatedAt) || !repeated.StartedAt.Equal(*terminal.StartedAt) {
+					t.Fatalf("continued run: before %#v, after %#v", terminal, repeated)
+				}
+
+				return
+			}
+
 			if !reflect.DeepEqual(repeated, terminal) {
 				t.Fatalf("terminal run changed: before %#v, after %#v", terminal, repeated)
 			}

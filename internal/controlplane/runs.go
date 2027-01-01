@@ -282,7 +282,7 @@ func (c *Runs) executeRegistered(
 func (c *Runs) finish(jobID string, result RunResult, err error) {
 	if result.Status == "" {
 		if err != nil {
-			c.MarkFailed(jobID, err.Error())
+			c.tracker.markFailed(jobID, err.Error(), IsLifecycleCancellation(err))
 
 			return
 		}
@@ -299,7 +299,7 @@ func (c *Runs) finish(jobID string, result RunResult, err error) {
 			message = err.Error()
 		}
 
-		c.MarkFailed(jobID, message)
+		c.tracker.markFailed(jobID, message, IsLifecycleCancellation(err))
 	case deploymentRunStatusSkipped:
 		c.MarkSkipped(jobID, result.Message)
 	default:

@@ -213,6 +213,130 @@ func TestRunHistoryContinuesRecoveredScheduledRun(t *testing.T) {
 	}
 }
 
+// The scheduler keeps the record of a job that a shutdown canceled, so the next process gets the real result.
+func TestRunHistoryContinuesCanceledScheduledRun(t *testing.T) {
+	t.Parallel()
+
+	const jobID = "recovered"
+
+	canceled := errors.Join(errors.New("wait for container"), context.Canceled)
+	start := func(tracker *deploymentRunTracker) {
+		tracker.TrackScheduledRunStarted(jobID, "backup", "", "app", time.Now().Add(-time.Minute))
+	}
+
+	for _, tc := range []struct {
+		name string
+		// cancel ends the run in the first process.
+		cancel func(t *testing.T, tracker *deploymentRunTracker)
+	}{
+		{"scheduled", func(_ *testing.T, tracker *deploymentRunTracker) {
+			start(tracker)
+			tracker.MarkScheduledRunFinished(jobID, canceled)
+		}},
+		{"triggered", func(t *testing.T, tracker *deploymentRunTracker) {
+			t.Helper()
+
+			runs := newTestControlPlaneRuns(t, testControlPlaneRunsOptions{
+				tracker: tracker,
+				scheduledJobs: testScheduledJobOperations{
+					triggerNow: func(context.Context, string, string, string, secretprovider.SecretProvider) (string, error) {
+						start(tracker)
+
+						return jobID, canceled
+					},
+				},
+			})
+			if _, err := runs.TriggerScheduledJob(t.Context(), jobID, "", "backup", "app", true); !errors.Is(err, context.Canceled) {
+				t.Fatalf("TriggerScheduledJob() error = %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			first, stop := startTestTracker(t, dir, nil)
+			tc.cancel(t, first)
+			requireRun(t, first, jobID, RunStatusFailed)
+			stop()
+
+			// The second process recovers the job and is stopped as well.
+			second, stop := startTestTracker(t, dir, nil)
+			start(second)
+			requireRun(t, second, jobID, RunStatusRunning)
+			second.MarkScheduledRunFinished(jobID, canceled)
+			requireRun(t, second, jobID, RunStatusFailed)
+			stop()
+
+			third, stop := startTestTracker(t, dir, nil)
+			start(third)
+			third.MarkScheduledRunFinished(jobID, nil)
+			requireRun(t, third, jobID, RunStatusSucceeded)
+			stop()
+
+			// A real result is final.
+			fourth, _ := startTestTracker(t, dir, nil)
+			start(fourth)
+			fourth.MarkScheduledRunFinished(jobID, errors.New("exit code 1"))
+			requireRun(t, fourth, jobID, RunStatusSucceeded)
+		})
+	}
+}
+
+// After a canceled request, recovery in the same process can start before the request marks the run as failed.
+func TestCanceledScheduledRunGetsRecoveredResult(t *testing.T) {
+	t.Parallel()
+
+	tracker := newDeploymentRunTracker(nil)
+	runs := &Runs{tracker: tracker}
+
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+	tracker.TrackScheduledRunStarted("run", "backup", "", "app", time.Now())
+	runs.finish("run", FailedRun("canceled"), context.Canceled)
+	tracker.MarkScheduledRunFinished("run", nil)
+
+	if run := requireRun(t, tracker, "run", RunStatusSucceeded); run.Message != "scheduled job run completed" {
+		t.Fatalf("message = %q", run.Message)
+	}
+}
+
+// One lock that cannot be checked must not hide the history. Its owner may still run, so its runs stay active.
+func TestRunHistoryUnusableLock(t *testing.T) {
+	t.Parallel()
+
+	storageDir := t.TempDir()
+	before, stop := startTestTracker(t, storageDir, nil)
+	before.TrackAccepted("finished", RunTriggerPoll)
+	before.MarkSucceeded("finished", "done")
+	before.TrackAccepted("interrupted", RunTriggerPoll)
+	stop()
+
+	unknown, stop := startTestTracker(t, storageDir, nil)
+	unknown.TrackAccepted("unknown", RunTriggerPoll)
+	stop()
+
+	dir := filepath.Join(storageDir, runHistoryDir)
+
+	lock := filepath.Join(dir, unknown.history.owner+runHistoryOwnerSuffix)
+	if err := errors.Join(os.Remove(lock), os.Mkdir(lock, filesystem.PermDir)); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+
+	after := newDeploymentRunTracker(nil)
+	after.restoreHistory(storageDir, slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { _ = after.history.close() })
+
+	requireRun(t, after, "finished", RunStatusSucceeded)
+	requireRun(t, after, "interrupted", RunStatusFailed)
+	requireRun(t, after, "unknown", RunStatusAccepted)
+
+	if got := strings.Count(logs.String(), "level=WARN"); got != 1 {
+		t.Fatalf("logged %d warnings, want 1:\n%s", got, logs.String())
+	}
+}
+
 func TestRunHistoryRemovesOldRuns(t *testing.T) {
 	t.Parallel()
 

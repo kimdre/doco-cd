@@ -218,7 +218,8 @@ The history is stored in the `run-history` directory of the [data mount](../App-
 available after a restart or [self-update](../Advanced/Self-Updating.md) of doco-cd. A run that was accepted or running when doco-cd
 stopped is then `failed` with the message `doco-cd stopped before the run finished, its result is unknown`, and its `finished_at`
 is the time of its last recorded change. doco-cd does not repeat such a run. If it [recovers](../Advanced/Job-Scheduling.md#one_off)
-a `one_off` scheduled job, the run continues and gets the result of the job.
+a `one_off` scheduled job, the run continues and gets the result of the job. This also applies if a shutdown canceled the run and it
+is `failed` with a message such as `context canceled`.
 
 A run that starts a self-update is `skipped` with the message `self-update handover in progress`.
 

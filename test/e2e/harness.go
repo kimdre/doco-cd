@@ -450,6 +450,17 @@ func (h *Harness) SignalDaemon(signal string) {
 // The whileDown functions run when no daemon is running.
 func (h *Harness) KillAndRestartDaemon(whileDown ...func()) {
 	h.t.Helper()
+	h.restartDaemon("SIGKILL", 10*time.Second, whileDown...)
+}
+
+// StopAndRestartDaemon is like KillAndRestartDaemon, but the daemon can shut down gracefully.
+func (h *Harness) StopAndRestartDaemon(whileDown ...func()) {
+	h.t.Helper()
+	h.restartDaemon("SIGTERM", 30*time.Second, whileDown...)
+}
+
+func (h *Harness) restartDaemon(signal string, stopTimeout time.Duration, whileDown ...func()) {
+	h.t.Helper()
 
 	if h.daemon == nil {
 		h.t.Fatal("doco-cd daemon is not running")
@@ -460,19 +471,15 @@ func (h *Harness) KillAndRestartDaemon(whileDown ...func()) {
 	}
 
 	daemonID := h.daemon.GetContainerID()
-	h.logf("force-killing doco-cd container %s", shortContainerID(daemonID))
+	h.SignalDaemon(signal)
 
-	if _, err := h.docker.ContainerKill(h.ctx, daemonID, client.ContainerKillOptions{Signal: "SIGKILL"}); err != nil {
-		h.t.Fatalf("force-kill doco-cd container: %v", err)
-	}
-
-	h.WaitFor(10*time.Second, "doco-cd container stopped", func() bool {
+	h.WaitFor(stopTimeout, "doco-cd container stopped", func() bool {
 		inspect, err := h.docker.ContainerInspect(h.ctx, daemonID, client.ContainerInspectOptions{})
 		return err == nil && inspect.Container.State != nil && !inspect.Container.State.Running
 	})
 
 	if _, err := h.docker.ContainerRemove(h.ctx, daemonID, client.ContainerRemoveOptions{Force: true}); err != nil {
-		h.t.Fatalf("remove force-killed doco-cd container: %v", err)
+		h.t.Fatalf("remove stopped doco-cd container: %v", err)
 	}
 
 	h.daemon = nil

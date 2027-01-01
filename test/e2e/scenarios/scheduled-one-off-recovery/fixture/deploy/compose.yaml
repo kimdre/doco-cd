@@ -7,7 +7,7 @@ services:
   backup:
     image: alpine:3.22
     pull_policy: missing
-    command: ["sleep", "30"]
+    command: ["sleep", "45"]
     restart: "no"
     labels:
       cd.doco.job.enabled: "true"

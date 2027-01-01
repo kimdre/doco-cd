@@ -31,7 +31,7 @@ type storedRun struct {
 	Version int `json:"version"`
 	// Owner identifies the process that wrote the file.
 	Owner string `json:"owner"`
-	// Interrupted is set if the run is failed only because its process stopped.
+	// Interrupted is set if the run is failed only because it was cut off, see deploymentRunTracker.
 	Interrupted bool `json:"interrupted,omitempty"`
 	Run         Run  `json:"run"`
 }
@@ -57,11 +57,18 @@ type runHistory struct {
 	log       *slog.Logger
 	// failing prevents a warning for each write while the data mount has a problem.
 	failing bool
+	// unusableLocks prevents a warning for each read while a lock has a problem.
+	unusableLocks set.Set[string]
 }
 
 // openRunHistory registers this process as the owner of the runs that it stores.
 func openRunHistory(storageDir string, log *slog.Logger) (_ *runHistory, err error) {
-	h := &runHistory{dir: filepath.Join(storageDir, runHistoryDir), owner: id.New(), log: log}
+	h := &runHistory{
+		dir:           filepath.Join(storageDir, runHistoryDir),
+		owner:         id.New(),
+		log:           log,
+		unusableLocks: set.New[string](),
+	}
 
 	if err = os.MkdirAll(h.dir, filesystem.PermDir); err != nil {
 		return nil, fmt.Errorf("create run history directory: %w", err)
@@ -97,6 +104,7 @@ func (h *runHistory) close() error {
 }
 
 // runningOwners returns the other processes that still run. It removes the locks of processes that ended.
+// A process counts as running if its lock cannot be checked, so its runs are not marked as failed by mistake.
 func (h *runHistory) runningOwners() (set.Set[string], error) {
 	entries, err := os.ReadDir(h.dir)
 	if err != nil {
@@ -112,8 +120,10 @@ func (h *runHistory) runningOwners() (set.Set[string], error) {
 		}
 
 		ended, err := removeEndedOwner(filepath.Join(h.dir, entry.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("check run history lock: %w", err)
+		if err != nil && !h.unusableLocks.Contains(owner) {
+			h.unusableLocks.Add(owner)
+			h.log.Warn("cannot check or remove a run history lock, unfinished runs of its process can stay active",
+				slog.String("file", entry.Name()), logger.ErrAttr(err))
 		}
 
 		if !ended {
@@ -124,6 +134,7 @@ func (h *runHistory) runningOwners() (set.Set[string], error) {
 	return running, nil
 }
 
+// removeEndedOwner reports whether the process that holds the lock has ended, even if the file cannot be removed.
 func removeEndedOwner(path string) (bool, error) {
 	file, err := os.OpenFile(path, os.O_RDWR, 0) // #nosec G304: the path is a directory entry of the run history.
 	if errors.Is(err, os.ErrNotExist) {
@@ -145,11 +156,11 @@ func removeEndedOwner(path string) (bool, error) {
 		return false, err
 	}
 
-	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	if err = os.Remove(path); errors.Is(err, os.ErrNotExist) {
+		err = nil
 	}
 
-	return true, nil
+	return true, err
 }
 
 // load returns the stored runs. It ignores files that it cannot use, for example from a newer version, and removes them
@@ -242,9 +253,11 @@ func (h *runHistory) write(run storedRun) error {
 
 	defer func() { _ = os.Remove(file.Name()) }()
 
+	// Only the result must survive a crash of the host. Syncing each step would slow down deployments.
+	durable := isTerminalDeploymentRunStatus(run.Run.Status)
+
 	_, err = file.Write(data)
-	if err == nil && isTerminalDeploymentRunStatus(run.Run.Status) {
-		// Only the result must survive a crash of the host. Syncing each step would slow down deployments.
+	if err == nil && durable {
 		err = file.Sync()
 	}
 
@@ -252,7 +265,17 @@ func (h *runHistory) write(run storedRun) error {
 		return err
 	}
 
-	return os.Rename(file.Name(), filepath.Join(h.dir, run.Run.JobID+runHistoryRecordSuffix))
+	if err = os.Rename(file.Name(), filepath.Join(h.dir, run.Run.JobID+runHistoryRecordSuffix)); err != nil || !durable {
+		return err
+	}
+
+	// Without this, a crash can undo the rename and bring back the previous state of the run.
+	dir, err := os.Open(h.dir)
+	if err != nil {
+		return err
+	}
+
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func (h *runHistory) remove(jobID string) {
