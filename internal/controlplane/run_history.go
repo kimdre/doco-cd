@@ -41,10 +41,10 @@ func (r storedRun) valid(jobID string) bool {
 		return false
 	}
 
-	_, statusErr := NormalizeRunStatus(string(r.Run.Status))
-	_, triggerErr := NormalizeRunTrigger(string(r.Run.Trigger))
+	status, statusErr := NormalizeRunStatus(string(r.Run.Status))
+	trigger, triggerErr := NormalizeRunTrigger(string(r.Run.Trigger))
 
-	return statusErr == nil && triggerErr == nil
+	return statusErr == nil && triggerErr == nil && status == string(r.Run.Status) && trigger == string(r.Run.Trigger)
 }
 
 // runHistory stores one file per run in the data mount. It does not limit the number of files, see
