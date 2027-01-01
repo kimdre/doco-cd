@@ -244,12 +244,13 @@ Automatic certificate rotation is currently only supported for OpenBao PKI roles
    `cert.rotatable=true` and rotates a deployment when either is true:
     - its recorded expiry is within `CERT_ROTATION_THRESHOLD` (or already past),
     - or any certificate in its `cert.state` label has since been revoked in OpenBao.
-3. When a deployment is due, doco-cd reloads its deploy config and re-resolves all external
+3. After acquiring the stack lock, the watcher checks the labels of the Compose containers or Swarm services again.
+   If none match the scanned labels, or a Swarm service has a newer deployment timestamp, the watcher skips rotation until the next scan.
+4. If the deployment is still due, doco-cd reloads its deploy config and re-resolves all external
    secrets. It issues brand-new certificates and keys for every `pki-role` reference, then
    redeploys to pick up the fresh values:
 
     Only services that actually consume a rotated certificate or private key (via direct environment variables or `configs`/`secrets` entries) get recreated; unrelated services in the same project are left untouched.
-    In Docker Standalone, if the scanned container was removed or replaced while rotation waited for the stack lock, the watcher skips that rotation and checks again on the next scan.
 
 ### Private key access
 

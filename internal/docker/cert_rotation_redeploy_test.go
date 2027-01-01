@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
+	swarmTypes "github.com/moby/moby/api/types/swarm"
 
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -27,6 +27,10 @@ import (
 	"github.com/kimdre/doco-cd/internal/test"
 	"github.com/kimdre/doco-cd/internal/webhook"
 )
+
+func rotationService(name string, labels map[string]string) swarmTypes.Service {
+	return swarmTypes.Service{Spec: swarmTypes.ServiceSpec{Annotations: swarmTypes.Annotations{Name: name, Labels: labels}}}
+}
 
 func TestRotateProjectCertificates_PauseAdmission(t *testing.T) {
 	for _, swarmMode := range []bool{false, true} {
@@ -66,12 +70,8 @@ func TestRotateProjectCertificates_PauseAdmission(t *testing.T) {
 				releaseStack := func() { releaseOnce.Do(func() { lock.UnlockStack(key) }) }
 				defer releaseStack()
 
-				// Any secret access or Docker mutation panics through the nil interfaces.
-				// A Compose rotation reads the containers of the project to find the last deployment.
-				var dockerCli command.Cli
-				if !swarmMode {
-					dockerCli = newDeployedStacksTestCli(t, []container.Summary{{Labels: labels}}, nil)
-				}
+				dockerCli := newDeployedStacksTestCli(t, []container.Summary{{Labels: labels}},
+					[]swarmTypes.Service{rotationService(stackName+"_web", labels)})
 
 				// Missing source metadata distinguishes admitted rotations from paused ones.
 				provider := struct{ secretprovider.SecretProvider }{}
@@ -181,6 +181,31 @@ func TestRotateProjectCertificates_StaleScan(t *testing.T) {
 	}
 }
 
+func TestRotateProjectCertificates_StaleSwarmScan(t *testing.T) {
+	t.Parallel()
+
+	stack := test.ConvertTestName(t.Name())
+	original := deployedStackLabels(stack, "", recordTestOlder, "old", DocoCDLabels.Deployment.CertRotatable, "true")
+	updated := deployedStackLabels(stack, "", recordTestNewer, "new", DocoCDLabels.Deployment.CertRotatable, "true")
+	opts := CertificateRotationOptions{Admission: func(string, map[string]string) bool { return false }}
+
+	for name, services := range map[string][]swarmTypes.Service{
+		"removed stack":    nil,
+		"new deployment":   {rotationService(stack+"_web", updated)},
+		"newer sibling":    {rotationService(stack+"_web", original), rotationService(stack+"_api", updated)},
+		"removed consumer": {rotationService(stack+"_api", deployedStackLabels(stack, "", recordTestOlder, "old"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cli := newDeployedStacksTestCli(t, nil, services)
+
+			err := RotateProjectCertificates(t.Context(), "", cli, original, nil, true, opts)
+			if !errors.Is(err, ErrCertificateRotationStale) {
+				t.Fatalf("rotation error = %v, want a stale scan", err)
+			}
+		})
+	}
+}
+
 func TestRotateProjectCertificates_MissingLabels(t *testing.T) {
 	err := RotateProjectCertificates(context.Background(), "", nil, map[string]string{}, nil, false, CertificateRotationOptions{})
 	if err == nil {
@@ -248,15 +273,16 @@ func TestRotateProjectCertificates_ContextNamespacesLock(t *testing.T) {
 	// will fail quickly afterwards because the deployment labels carry no working directory, but
 	// that failure must happen right after acquiring the lock, not be blocked by it.
 	done := make(chan error, 1)
+	cli := newDeployedStacksTestCli(t, nil, []swarmTypes.Service{rotationService(stackName+"_web", labels)})
 
 	go func() {
-		done <- RotateProjectCertificates(context.Background(), "docker01", nil, labels, nil, true, CertificateRotationOptions{})
+		done <- RotateProjectCertificates(t.Context(), "docker01", cli, labels, nil, true, CertificateRotationOptions{})
 	}()
 
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("expected an error since the deployment labels carry no working directory")
+		if !errors.Is(err, ErrComposeSourceRevisionConflict) {
+			t.Fatalf("rotation error = %v, want a missing source", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out: rotation for a different context blocked on the default context's lock")
@@ -612,11 +638,7 @@ external_secrets:
 	}
 }
 
-// TestRotateSwarmProjectCertificatesIntegration exercises the full Swarm rotation path --
-// composeScheduledServiceRefFromSwarmLabels, loadComposeScheduledProjectAll,
-// LoadSwarmStack/addSwarm*Labels, DeploySwarmStack and the config/secret prune -- against a real
-// Docker daemon in Swarm mode. docker stack deploy is idempotent, so RotateProjectCertificates can
-// be called directly to both create and "rotate" the stack, without a separate initial deploy.
+// Rotation must update an existing Swarm stack but never create a missing one.
 func TestRotateSwarmProjectCertificatesIntegration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping swarm cert rotation integration test in short mode")
@@ -686,11 +708,49 @@ external_secrets:
 		}
 	})
 
-	if err := RotateProjectCertificates(t.Context(), "", dockerCli, labels, provider, true, certOpts); err != nil {
+	if err := RotateProjectCertificates(t.Context(), "", dockerCli, labels, provider, true, certOpts); !errors.Is(err, ErrCertificateRotationStale) {
+		t.Fatalf("rotation of missing stack = %v, want a stale scan", err)
+	}
+
+	services, err := swarm.GetStackServices(t.Context(), dockerCli.Client(), stackName)
+	if err != nil || len(services) != 0 {
+		t.Fatalf("expected no services after stale rotation, got %d, err = %v", len(services), err)
+	}
+
+	ref, err := composeScheduledServiceRefFromSwarmLabels(labels)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initial := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, expiry.Add(-time.Hour))}, nil)
+
+	project, dc, err := loadScheduledProjectAll(t.Context(), dockerCli, ref, initial, certOpts.Scheduled)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, opts, err := LoadSwarmStack(dockerCli, project, dc, workingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	addSwarmServiceLabels(cfg, project, dc, &webhook.ParsedPayload{FullName: "owner/repo"}, ref.RepositoryURL,
+		workingDir, "dev", recordTestOlder, "old", "hash")
+
+	if err := DeploySwarmStack(t.Context(), dockerCli, cfg, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	services, err = swarm.GetStackServices(t.Context(), dockerCli.Client(), stackName)
+	if err != nil || len(services) != 1 {
+		t.Fatalf("expected one service before rotation, got %d, err = %v", len(services), err)
+	}
+
+	if err := RotateProjectCertificates(t.Context(), "", dockerCli, SwarmServiceLabels(services[0]), provider, true, certOpts); err != nil {
 		t.Fatalf("unexpected error rotating swarm project certificates: %v", err)
 	}
 
-	services, err := swarm.GetServicesByLabel(t.Context(), dockerCli.Client(), DocoCDLabels.Deployment.Name, stackName)
+	services, err = swarm.GetServicesByLabel(t.Context(), dockerCli.Client(), DocoCDLabels.Deployment.Name, stackName)
 	if err != nil {
 		t.Fatalf("failed to list swarm services for stack %s: %v", stackName, err)
 	}
