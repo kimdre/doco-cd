@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -826,6 +827,162 @@ external_secrets:
 
 	if gotCert != certPEM {
 		t.Errorf("expected service environment to carry the freshly issued certificate, got %q", gotCert)
+	}
+}
+
+// TestRotateSwarmProjectCertificatesKeepsRolledBackService verifies that a rotation does not deploy
+// the configuration again that made Swarm roll back a service.
+func TestRotateSwarmProjectCertificatesKeepsRolledBackService(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping swarm cert rotation integration test in short mode")
+	}
+
+	dockerCli, err := CreateDockerCli(false)
+	if err != nil {
+		t.Fatalf("failed to create Docker CLI: %v", err)
+	}
+
+	if !resolveTestSwarmMode(t.Context(), t, dockerCli.Client()) {
+		t.Skip("swarm mode is not enabled, skipping cert rotation integration test")
+	}
+
+	stackName := test.ConvertTestName(t.Name())
+	dataMountPath := t.TempDir()
+	repoRoot := filepath.Join(dataMountPath, "example.com", "owner", "repo")
+	workingDir := filepath.Join(repoRoot, "stacks", stackName)
+	certOpts := CertificateRotationOptions{
+		Scheduled: ScheduledComposeOptions{
+			ComposeLoad:         ComposeLoadOptions{DataMountPath: dataMountPath},
+			DeployConfigBaseDir: "/",
+		},
+	}
+
+	for _, dir := range []string{filepath.Join(repoRoot, ".git"), workingDir} {
+		if err := os.MkdirAll(dir, filesystem.PermDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	createComposeFile(t, filepath.Join(repoRoot, ".doco-cd.yml"), fmt.Sprintf(`name: %s
+reference: refs/heads/main
+working_dir: stacks/%s
+compose_files:
+  - compose.yml
+external_secrets:
+  CERT: "pki-role:pki:my-role:app.example.com"
+`, stackName, stackName))
+
+	t.Cleanup(func() {
+		if err := RemoveSwarmStack(context.Background(), dockerCli, stackName); err != nil {
+			t.Logf("failed to remove swarm stack %s during cleanup: %v", stackName, err)
+		}
+	})
+
+	ref, err := composeScheduledServiceRefFromSwarmLabels(map[string]string{
+		DocoCDLabels.Deployment.Name:       stackName,
+		DocoCDLabels.Deployment.WorkingDir: workingDir,
+		DocoCDLabels.Source.URL:            "https://example.com/owner/repo",
+		DocoCDLabels.Deployment.TargetRef:  "refs/heads/main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expiry := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+
+	deployRevision := func(timestamp, commit, workerCommand string) error {
+		t.Helper()
+
+		createComposeFile(t, filepath.Join(workingDir, "compose.yml"), fmt.Sprintf(`services:
+  app:
+    image: busybox:latest
+    command: ["sleep", "600"]
+    stop_grace_period: 1s
+    environment:
+      CERT: ${CERT}
+  worker:
+    image: busybox:latest
+    command: %s
+    stop_grace_period: 1s
+    environment:
+      CERT: ${CERT}
+    deploy:
+      restart_policy:
+        condition: none
+      update_config:
+        failure_action: rollback
+        monitor: 2s
+`, workerCommand))
+
+		provider := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, expiry.Add(-time.Hour))}, nil)
+
+		project, dc, err := loadScheduledProjectAll(t.Context(), dockerCli, ref, provider, certOpts.Scheduled)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, opts, err := LoadSwarmStack(dockerCli, project, dc, workingDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		addSwarmServiceLabels(cfg, project, dc, &webhook.ParsedPayload{FullName: "owner/repo"}, ref.RepositoryURL,
+			workingDir, "dev", timestamp, commit, "hash")
+
+		return DeploySwarmStack(t.Context(), dockerCli, cfg, opts)
+	}
+
+	getServices := func() map[string]swarmTypes.Service {
+		t.Helper()
+
+		services, err := swarm.GetStackServices(t.Context(), dockerCli.Client(), stackName)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		result := make(map[string]swarmTypes.Service, len(services))
+		for _, service := range services {
+			result[strings.TrimPrefix(service.Spec.Name, stackName+"_")] = service
+		}
+
+		return result
+	}
+
+	if err := deployRevision(recordTestOlder, "old", `["sleep", "600"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := deployRevision(recordTestNewer, "new", `["false"]`); err == nil {
+		t.Fatal("expected the update of the worker to fail")
+	}
+
+	before := getServices()
+
+	commit := DocoCDLabels.Deployment.CommitSHA
+	if app, worker := before["app"].Spec.Labels[commit], before["worker"].Spec.Labels[commit]; app != "new" || worker != "old" {
+		t.Fatalf("expected only the worker to be rolled back, got app = %q, worker = %q", app, worker)
+	}
+
+	certPEM := generateTestCertPEM(t, expiry)
+	provider := newStubProvider(map[string]string{"CERT": certPEM}, nil)
+
+	if err := RotateProjectCertificates(t.Context(), "", dockerCli, SwarmServiceLabels(before["app"]), provider, true, certOpts); err != nil {
+		t.Errorf("unexpected error rotating swarm project certificates: %v", err)
+	}
+
+	after := getServices()
+
+	if env := after["app"].Spec.TaskTemplate.ContainerSpec.Env; !slices.Contains(env, "CERT="+certPEM) {
+		t.Errorf("expected app to get the new certificate, got %v", env)
+	}
+
+	worker, ok := after["worker"]
+	if !ok {
+		t.Fatal("expected the rotation to keep the rolled back worker")
+	}
+
+	if worker.Version.Index != before["worker"].Version.Index || !reflect.DeepEqual(worker.Spec, before["worker"].Spec) {
+		t.Errorf("expected the rotation not to update the worker, got spec %+v, want %+v", worker.Spec, before["worker"].Spec)
 	}
 }
 

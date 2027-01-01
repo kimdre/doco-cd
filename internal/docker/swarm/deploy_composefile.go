@@ -572,7 +572,8 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 
 	var deployed []deployedService
 
-	serviceNames := slices.Sorted(maps.Keys(services))
+	keepServices := set.New(opts.KeepServices...)
+	serviceNames := slices.DeleteFunc(slices.Sorted(maps.Keys(services)), keepServices.Contains)
 	selfName := namespace.Descope(opts.SelfService)
 
 	// Validate all eligible services before submitting any service changes.
@@ -615,7 +616,8 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 		var orphans []swarmTypes.Service
 
 		for _, service := range existingServices {
-			if _, ok := services[namespace.Descope(service.Spec.Name)]; !ok {
+			internalName := namespace.Descope(service.Spec.Name)
+			if _, ok := services[internalName]; !ok && !keepServices.Contains(internalName) {
 				orphans = append(orphans, service)
 			}
 		}

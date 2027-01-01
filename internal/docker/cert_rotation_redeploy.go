@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -238,9 +239,10 @@ func certRotationLabels(ctx context.Context, contextName string, dockerCli comma
 }
 
 // rotateSwarmProjectCertificates reissues certificates for a Docker Swarm deployment and
-// redeploys the whole stack. Unlike the standalone Compose path, no per-service selection is
-// needed: Swarm only recreates the tasks of services whose spec actually changed, so only the
-// services consuming the rotated certificate values end up being redeployed.
+// redeploys the stack. Unlike the standalone Compose path, no selection of the certificate
+// consumers is needed: Swarm only recreates the tasks of services whose spec actually changed, so
+// only the services consuming the rotated certificate values end up being redeployed. Services that
+// are older than the latest deployment, for example after a rollback, are left unchanged.
 //
 // contextName namespaces the per-stack lock and identifies the target to certOpts.Admission,
 // as in RotateProjectCertificates.
@@ -329,6 +331,9 @@ func rotateSwarmProjectCertificates(
 		return fmt.Errorf("check swarm artifacts for cert rotation of %s: %w", ref.Project, err)
 	}
 
+	// Do not repeat an update that Swarm rolled back.
+	opts.KeepServices = outdatedSwarmServices(services, ref.Project, labels[DocoCDLabels.Deployment.Timestamp])
+
 	addSwarmServiceLabels(cfg, project, deployConfig, payload, sourceURL, ref.WorkingDir, app.Version, timestamp, latestCommit, projectHash)
 	addSwarmVolumeLabels(cfg, deployConfig, payload)
 	addSwarmConfigLabels(cfg, deployConfig, payload, sourceURL, ref.WorkingDir, app.Version, timestamp, latestCommit)
@@ -340,12 +345,16 @@ func rotateSwarmProjectCertificates(
 			slog.String("project", ref.Project), logger.ErrAttr(err))
 	}
 
-	opts.PrepareVolumes = func(ctx context.Context) error {
-		if err := removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
-			return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
-		}
+	// Recreating a volume stops the containers that use it, which can belong to a service that must be kept.
+	// The latest deployment already prepared the volumes for the services that are updated.
+	if len(opts.KeepServices) == 0 {
+		opts.PrepareVolumes = func(ctx context.Context) error {
+			if err := removeMismatchedRecreatableVolumes(ctx, dockerCli.Client(), ref.Project, project); err != nil {
+				return fmt.Errorf("remove mismatched recreatable volumes for cert rotation of %s: %w", ref.Project, err)
+			}
 
-		return nil
+			return nil
+		}
 	}
 
 	if err = DeploySwarmStack(ctx, dockerCli, cfg, opts); err != nil {
@@ -355,6 +364,22 @@ func rotateSwarmProjectCertificates(
 	pruneSwarmStackRevisions(ctx, dockerCli, ref.Project, deployConfig, certOpts, cfg)
 
 	return nil
+}
+
+// outdatedSwarmServices returns the names, without the stack namespace, of the services that are older
+// than the deployment with the given timestamp.
+func outdatedSwarmServices(services map[Service]map[string]string, stack, timestamp string) []string {
+	var outdated []string
+
+	for name, labels := range services {
+		if !deploymentTimestampAtLeast(labels[DocoCDLabels.Deployment.Timestamp], timestamp) {
+			outdated = append(outdated, strings.TrimPrefix(string(name), stack+"_"))
+		}
+	}
+
+	slices.Sort(outdated)
+
+	return outdated
 }
 
 // pruneSwarmStackRevisions removes superseded config/secret revisions left behind by the
