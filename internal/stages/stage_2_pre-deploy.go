@@ -466,12 +466,37 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			return err
 		}
 
+		var mismatchServices []docker.ServiceMismatch
+
+		if strings.TrimSpace(deployedDigest) != "" {
+			// A self-update that failed for this exact artifact must not be retried on every poll.
+			if skip, poisonErr := selfUpdatePoisoned(s.DeployConfig, resolvedDigest, resolvedProjectHash, stageLog); poisonErr != nil {
+				stageLog.Warn("failed to read the self-update poison state", slog.Any("error", poisonErr))
+			} else if skip {
+				return skipDeployment(SkipReasonSelfUpdate, "it is not retried automatically")
+			}
+
+			imageChangedServices, err = s.changedImageServices(ctx, stageLog, &decision)
+			if err != nil {
+				return err
+			}
+
+			s.DeployState.imageChangedServices = imageChangedServices
+
+			mismatchServices, err = s.mismatchedServices(stageLog, deployedState.DeployedStatus)
+			if err != nil {
+				return err
+			}
+		}
+
 		comparison := compareOCI(deployedDigest, resolvedDigest, deployedProjectHash, resolvedProjectHash)
 		if !s.DeployState.modeMigrationNeeded &&
 			comparison.canSkip(s.DeployConfig.ForceRecreate) &&
 			!autoDiscoveryConfigChanged &&
 			!retryAfterFailure &&
-			len(staleArtifacts) == 0 {
+			len(staleArtifacts) == 0 &&
+			len(imageChangedServices) == 0 &&
+			len(mismatchServices) == 0 {
 			s.DeployState.DeployedCommit = strings.TrimSpace(deployedDigest)
 
 			stageLog.Debug("OCI artifact digest and compose project unchanged, skipping deployment",
@@ -491,6 +516,8 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			slog.String("resolved_project_hash", strings.TrimSpace(resolvedProjectHash)),
 			slog.Bool("digest_changed", comparison.digestChanged),
 			slog.Bool("project_changed", comparison.projectChanged),
+			slog.Any("image_changed_services", imageChangedServices),
+			slog.Any("mismatch_services", mismatchServices),
 		)
 
 		if strings.TrimSpace(deployedDigest) != "" {
@@ -523,7 +550,7 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			s.DeployState.changedServices = append(s.DeployState.changedServices, staleArtifactChange(staleArtifacts))
 		}
 
-		decision.recordChanges(s.DeployState.changedServices, docker.IgnoredInfo{}, s.Docker.SwarmMode, nil)
+		decision.recordChanges(s.DeployState.changedServices, docker.IgnoredInfo{}, s.Docker.SwarmMode, mismatchServices)
 
 		return s.prepareDeploymentRetry(ctx, stageLog)
 	}
@@ -563,35 +590,12 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			return skipDeployment(SkipReasonSelfUpdate, "it is not retried automatically")
 		}
 
-		if s.DeployConfig.ForceRecreate {
-			stageLog.Debug("force recreate enabled, skipping pre-deploy image pull check")
-		} else if s.DeployConfig.ForceImagePull {
-			stageLog.Debug("force image pull enabled, checking deployed image digests against registry")
-
-			imageChangedServices, err = measurePreDeployOperation(stageLog, "image_digest_lookup", func() ([]string, error) {
-				if s.DeployConfig.Retry.Configured() {
-					desired := docker.DesiredProjectImageDigests(ctx, s.Docker.Cmd, s.Docker.Project, stageLog)
-					s.retryDesired = &docker.DeploymentDesiredState{ImageDigests: desired}
-
-					return docker.DeployedServicesWithChangedDesiredImageDigests(ctx, s.Docker.Cmd, s.Docker.SwarmMode, s.Docker.Project, desired, stageLog)
-				}
-
-				return docker.DeployedServicesWithChangedImageDigests(ctx, s.Docker.Cmd, s.Docker.SwarmMode, s.Docker.Project, stageLog)
-			})
-			if err != nil {
-				return fmt.Errorf("failed to compare deployed service image digests: %w", err)
-			}
-
-			imagesChanged = len(imageChangedServices) > 0
-
-			if imagesChanged {
-				decision.add(ReasonImageDigestChanged, imageChangedServices...)
-				stageLog.Debug("deployed image digests differ from registry, proceeding with deployment",
-					slog.Any("services", imageChangedServices))
-			} else {
-				stageLog.Debug("deployed image digests match registry")
-			}
+		imageChangedServices, err = s.changedImageServices(ctx, stageLog, &decision)
+		if err != nil {
+			return err
 		}
+
+		imagesChanged = len(imageChangedServices) > 0
 
 		curProjectHash := deployedState.GetDeploymentComposeHash()
 
@@ -716,25 +720,9 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 			changedServices = append(changedServices, staleArtifactChange(staleArtifacts))
 		}
 
-		mismatchServices, err := docker.CheckServiceMismatch(s.Docker.SwarmMode, deployedState.DeployedStatus,
-			s.Docker.Project.Services, docker.SwarmSelfService(s.DeployConfig))
+		mismatchServices, err := s.mismatchedServices(stageLog, deployedState.DeployedStatus)
 		if err != nil {
-			return fmt.Errorf("failed to check service mismatch: %w", err)
-		}
-
-		mismatchServices = s.dropSchedulerHeldMismatches(mismatchServices, stageLog)
-
-		if s.Docker.SwarmMode {
-			for _, mismatch := range mismatchServices {
-				status := deployedState.DeployedStatus[docker.Service(mismatch.ServiceName)]
-				name, serviceID := swarmServiceLogIdentity(status, s.DeployConfig.Name+"_"+mismatch.ServiceName)
-
-				stageLog.Debug("swarm service status mismatch",
-					slog.String("service", name),
-					slog.String("service_id", serviceID),
-					slog.Any("reasons", mismatch.Reasons),
-				)
-			}
+			return err
 		}
 
 		if s.DeployConfig.ForceRecreate {
@@ -791,6 +779,75 @@ func (s *StageManager) RunPreDeployStage(ctx context.Context, stageLog *slog.Log
 	}
 
 	return s.prepareDeploymentRetry(ctx, stageLog)
+}
+
+// changedImageServices returns the services whose deployed image digest differs from the registry.
+// It only checks them under force_image_pull, and not under force_recreate, which deploys anyway.
+func (s *StageManager) changedImageServices(ctx context.Context, stageLog *slog.Logger, decision *DeploymentDecision) ([]string, error) {
+	if s.DeployConfig.ForceRecreate {
+		stageLog.Debug("force recreate enabled, skipping pre-deploy image pull check")
+
+		return nil, nil
+	}
+
+	if !s.DeployConfig.ForceImagePull {
+		return nil, nil
+	}
+
+	stageLog.Debug("force image pull enabled, checking deployed image digests against registry")
+
+	changed, err := measurePreDeployOperation(stageLog, "image_digest_lookup", func() ([]string, error) {
+		if s.DeployConfig.Retry.Configured() {
+			desired := docker.DesiredProjectImageDigests(ctx, s.Docker.Cmd, s.Docker.Project, stageLog)
+			s.retryDesired = &docker.DeploymentDesiredState{ImageDigests: desired}
+
+			return docker.DeployedServicesWithChangedDesiredImageDigests(ctx, s.Docker.Cmd, s.Docker.SwarmMode, s.Docker.Project, desired, stageLog)
+		}
+
+		return docker.DeployedServicesWithChangedImageDigests(ctx, s.Docker.Cmd, s.Docker.SwarmMode, s.Docker.Project, stageLog)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to compare deployed service image digests: %w", err)
+	}
+
+	if len(changed) == 0 {
+		stageLog.Debug("deployed image digests match registry")
+
+		return nil, nil
+	}
+
+	decision.add(ReasonImageDigestChanged, changed...)
+	stageLog.Debug("deployed image digests differ from registry, proceeding with deployment",
+		slog.Any("services", changed))
+
+	return changed, nil
+}
+
+// mismatchedServices returns the services that are missing or differ from the Compose project,
+// for example in their replica count. Services that the job scheduler holds stopped are left out.
+func (s *StageManager) mismatchedServices(stageLog *slog.Logger, deployed map[docker.Service]docker.ServiceStatus) ([]docker.ServiceMismatch, error) {
+	mismatches, err := docker.CheckServiceMismatch(s.Docker.SwarmMode, deployed,
+		s.Docker.Project.Services, docker.SwarmSelfService(s.DeployConfig))
+	if err != nil {
+		return nil, fmt.Errorf("failed to check service mismatch: %w", err)
+	}
+
+	mismatches = s.dropSchedulerHeldMismatches(mismatches, stageLog)
+
+	if s.Docker.SwarmMode {
+		for _, mismatch := range mismatches {
+			status := deployed[docker.Service(mismatch.ServiceName)]
+			name, serviceID := swarmServiceLogIdentity(status, s.DeployConfig.Name+"_"+mismatch.ServiceName)
+
+			stageLog.Debug("swarm service status mismatch",
+				slog.String("service", name),
+				slog.String("service_id", serviceID),
+				slog.Any("reasons", mismatch.Reasons),
+			)
+		}
+	}
+
+	return mismatches, nil
 }
 
 func swarmServiceLogIdentity(status docker.ServiceStatus, fallbackName string) (string, string) {

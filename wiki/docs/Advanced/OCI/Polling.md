@@ -73,6 +73,16 @@ See also [Poll Settings](../../Poll-Settings.md) for general polling configurati
             - docker-compose.yml
     ```
 
+## Unchanged artifacts
+
+If the artifact digest and the Compose project did not change, doco-cd still checks the running services on each poll, as for Git sources.
+It deploys the stack again if:
+
+- a service is missing, or in Docker Swarm mode, its replica count or service mode differs from the Compose file.
+  In Docker Standalone, a missing service only counts if its `restart` policy is `always` or `unless-stopped`.
+- a service uses an image tag that has moved and [`force_image_pull`](../../Deploy-Settings.md#available-settings) is enabled.
+  Each poll then queries the image registry.
+
 ## Auto-discovery cleanup ownership
 
 Tags such as `production` and `staging` share a repository-based artifact store, but are independent
