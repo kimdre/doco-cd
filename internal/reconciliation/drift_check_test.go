@@ -16,6 +16,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 
+	"github.com/kimdre/doco-cd/internal/config"
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/lock"
@@ -292,6 +293,32 @@ func TestDriftCheckAtStartup(t *testing.T) {
 			fixture.manager.BeginRecovery()
 			fixture.manager.RegisterRecovered([]RecoveredStack{recovered})
 			fixture.manager.ActivateRecovered(t.Context())
+			time.Sleep(time.Minute)
+			log.require(t, 1)
+		})
+	})
+
+	t.Run("unchanged OCI startup poll", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			fixture := newEventStreamFixture(t, "tcp://proxy:2375")
+			defer fixture.manager.Close()
+
+			log := newDriftCheckLog()
+			req := driftCheckRequest(log, "app-"+uuid.NewString())
+			req.Repository.Source = config.SourceTypeOCI
+			req.Repository.Revision = "sha256:deployed"
+			req = deployedTestRequest(req)
+			req.unchangedRevisions = req.recoveryRevisions
+
+			fixture.manager.BeginRecovery()
+			fixture.poll(t, req)
+			fixture.manager.ActivateRecovered(t.Context())
+			time.Sleep(time.Minute)
+			log.require(t, 1)
+
+			fixture.poll(t, req)
 			time.Sleep(time.Minute)
 			log.require(t, 1)
 		})
