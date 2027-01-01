@@ -2,31 +2,34 @@ package onepassword
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestProviderCache_GetAndExpire(t *testing.T) {
-	provider := &Provider{
-		cache: NewCache(true, 15*time.Millisecond, 100),
-	}
+	synctest.Test(t, func(t *testing.T) {
+		provider := &Provider{
+			cache: NewCache(true, time.Minute, 100),
+		}
 
-	provider.setCachedSecret("op://vault/item/field", "cached-value")
+		provider.setCachedSecret("op://vault/item/field", "cached-value")
 
-	value, ok := provider.getCachedSecret("op://vault/item/field")
-	if !ok {
-		t.Fatal("expected cache hit")
-	}
+		value, ok := provider.getCachedSecret("op://vault/item/field")
+		if !ok {
+			t.Fatal("expected cache hit")
+		}
 
-	if value != "cached-value" {
-		t.Fatalf("expected cached value, got %q", value)
-	}
+		if value != "cached-value" {
+			t.Fatalf("expected cached value, got %q", value)
+		}
 
-	time.Sleep(20 * time.Millisecond)
+		time.Sleep(time.Minute + time.Nanosecond)
 
-	_, ok = provider.getCachedSecret("op://vault/item/field")
-	if ok {
-		t.Fatal("expected cache miss after ttl expiration")
-	}
+		_, ok = provider.getCachedSecret("op://vault/item/field")
+		if ok {
+			t.Fatal("expected cache miss after ttl expiration")
+		}
+	})
 }
 
 func TestProviderCache_Disabled(t *testing.T) {

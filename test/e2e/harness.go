@@ -631,16 +631,29 @@ func (h *Harness) daemonEnv() map[string]string {
 func (h *Harness) startRemoteDocker() {
 	h.t.Helper()
 
+	networks := []string{h.net.Name}
+	cmd := []string{"--host=tcp://0.0.0.0:2375"}
+
+	// The cache needs Docker Hub at startup. Scenarios can pass without it, so a
+	// failure is not fatal. The remote daemon then pulls from Docker Hub directly.
+	mirror, err := ensureRegistryMirror(h.ctx)
+	if err != nil {
+		h.logf("WARNING: remote Docker daemon runs without the registry mirror: %v", err)
+	} else {
+		networks = append(networks, mirror.net.Name)
+		cmd = append(cmd, "--registry-mirror="+registryMirrorURL)
+	}
+
 	h.logf("waiting for remote Docker API")
 
 	remote, err := testcontainers.GenericContainer(h.ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:          docker.TestRemoteDockerImage,
 			Name:           h.containerName("remote-docker"),
-			Networks:       []string{h.net.Name},
+			Networks:       networks,
 			NetworkAliases: map[string][]string{h.net.Name: {"remote-docker"}},
 			Env:            map[string]string{"DOCKER_TLS_CERTDIR": ""},
-			Cmd:            []string{"--host=tcp://0.0.0.0:2375"},
+			Cmd:            cmd,
 			ExposedPorts:   []string{"2375/tcp"},
 			HostConfigModifier: func(hc *container.HostConfig) {
 				hc.Privileged = true

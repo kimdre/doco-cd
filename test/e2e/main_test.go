@@ -22,6 +22,7 @@ func TestMain(m *testing.M) {
 
 	teardownSuiteHarnesses()
 	terminateSharedOCIRegistry()
+	terminateSharedRegistryMirror()
 	removeGitServerImage()
 	removeDaemonImage()
 	removePreloadArchive()

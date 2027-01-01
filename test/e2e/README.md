@@ -152,6 +152,15 @@ context to that list, and set `pull_policy: missing` on their Compose services.
 The archive keeps the full image index. Swarm pins services to the index
 digest, so Swarm tasks also use the loaded images and skip the pull.
 
+All other Docker Hub requests of the remote daemons, such as pulls of the Swarm
+helper image and tag lookups of Swarm deployments, go through one shared
+pull-through cache (`registry_mirror.go`). The cache reduces repeated downloads
+from Docker Hub, but it still checks tags there, and parallel first requests for
+the same image can each reach Docker Hub. When Docker Hub rejects a request, the
+cache serves the tags it already knows. If the cache cannot start, for example
+because Docker Hub is unreachable, the harness logs a warning and the remote
+daemons use Docker Hub directly. The cache does not cover the host daemon.
+
 The daemon polls `http://gitserver/<scenario>.git` every 10s (the minimum).
 Commits are written directly into the repo's storage directory via go-git,
 which is the same directory the gitserver container mounts read-only - so no
