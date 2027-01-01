@@ -162,11 +162,11 @@ func (j *job) requestDriftCheck(contextName string, swarmMode bool, stack string
 	}, time.Now().Add(driftCheckDelay))
 }
 
-// A startup poll did not check recovered or deferred stacks.
+// A startup poll did not check the services of recovered, deferred, or unchanged OCI stacks.
 func (j *job) needsStartupDriftCheck(dc *deploy.Config) bool {
 	_, carried := j.carried[dc]
 
-	return carried || j.recovered
+	return carried || j.recovered || j.info.unchangedRevisions[lock.StackKey(dc.Context, dc.Name)] != ""
 }
 
 func (j *job) requestStartupDriftChecks() {

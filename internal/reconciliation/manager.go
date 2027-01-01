@@ -16,6 +16,7 @@ import (
 	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 
+	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	deployConfig "github.com/kimdre/doco-cd/internal/config/deploy"
 
@@ -742,6 +743,11 @@ func (m *Manager) addJob(ctx context.Context, req DeployRequest, deferred map[*d
 
 	newJob.cleanupConfigs = m.currentCleanupRequest(req).DeployConfigs
 	if m.jobs.recovering {
+		// An unchanged OCI poll compares the digest and project hash, not the running services.
+		if req.Repository.Source == config.SourceTypeOCI {
+			newJob.info.unchangedRevisions = req.unchangedRevisions
+		}
+
 		// Even an empty poll result supersedes old labels. Keep it until registration finishes.
 		m.jobs.jobs[req.key()] = newJob
 

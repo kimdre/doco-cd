@@ -853,7 +853,7 @@ It does not deploy a newer revision, and it does not change a stack that matches
 
 A drift check runs:
 
-- after doco-cd starts. See the limitations for Docker Standalone below.
+- after doco-cd starts, including when the startup poll finds an unchanged OCI artifact. See the limitations for Docker Standalone below.
 - after doco-cd reconnects to the Docker daemon. If the connection is lost often, the check runs at most once every three minutes per connection.
 - after an event arrived while the stack was busy with a deployment or another reconciliation.
 

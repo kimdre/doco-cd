@@ -156,7 +156,7 @@ func (j *job) run(ctx context.Context) {
 				continue
 			}
 
-			// The drift check scans recovered and deferred stacks after the listener starts.
+			// Avoid a second unhealthy scan when the listener checks for drift.
 			unhealthyConfigs := slices.DeleteFunc(j.manager.recoveryGroupByEvent(j.info, configs)["unhealthy"], j.needsStartupDriftCheck)
 
 			startupRecoveryWG.Add(2)
