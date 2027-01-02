@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -32,6 +33,8 @@ type stackActionClient struct {
 	onTaskList func()
 	// onServiceList runs when an action looks up the services of the stack.
 	onServiceList func()
+	// waited are the services that a scale action waits for.
+	waited []string
 }
 
 func (c *stackActionClient) record(call string) {
@@ -51,11 +54,13 @@ func (c *stackActionClient) recorded() []string {
 func (c *stackActionClient) ServiceList(context.Context, client.ServiceListOptions) (client.ServiceListResult, error) {
 	c.record("list services")
 
+	services := c.services
+
 	if c.onServiceList != nil {
 		c.onServiceList()
 	}
 
-	return client.ServiceListResult{Items: c.services}, nil
+	return client.ServiceListResult{Items: services}, nil
 }
 
 func (c *stackActionClient) ServiceInspect(_ context.Context, service string, _ client.ServiceInspectOptions) (client.ServiceInspectResult, error) {
@@ -80,7 +85,9 @@ func (c *stackActionClient) ServiceRemove(context.Context, string, client.Servic
 	return client.ServiceRemoveResult{}, nil
 }
 
-func (c *stackActionClient) TaskList(context.Context, client.TaskListOptions) (client.TaskListResult, error) {
+func (c *stackActionClient) TaskList(_ context.Context, opts client.TaskListOptions) (client.TaskListResult, error) {
+	c.waited = append(c.waited, slices.Collect(maps.Keys(opts.Filters["service"]))...)
+
 	if c.onTaskList != nil {
 		c.onTaskList()
 	}
@@ -283,6 +290,29 @@ func TestStackActionKeepsStackLockUntilAllServicesChanged(t *testing.T) {
 				t.Errorf("calls = %v, want %v", calls, want)
 			}
 		})
+	}
+}
+
+// Other tools do not use the stack lock, so they can replace a service after the action looked it up.
+func TestScaleWaitsForReplacedService(t *testing.T) {
+	t.Parallel()
+
+	stack := "stack-" + uuid.NewString()
+	apiClient, cli := newStackActionCLI(stack, swarmTypes.ServiceMode{Replicated: &swarmTypes.ReplicatedService{}})
+
+	replaced := apiClient.services[0]
+	replaced.ID = "replacement"
+	apiClient.onServiceList = func() { apiClient.services = []swarmTypes.Service{replaced} }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	apiClient.onTaskList = cancel
+
+	_, _ = RunStackAction(ctx, cli, "", stack, "scale", "", 2, true, slog.New(slog.DiscardHandler))
+
+	if want := []string{"replacement"}; !slices.Equal(apiClient.waited, want) {
+		t.Errorf("waited for %v, want %v", apiClient.waited, want)
 	}
 }
 

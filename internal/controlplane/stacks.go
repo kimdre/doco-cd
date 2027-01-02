@@ -112,14 +112,20 @@ func RunStackAction(
 
 	// The stack is unlocked now, because a service that never converges must not block the deployment that fixes it.
 	for _, svc := range scaled {
-		if err := swarm.WaitOnService(ctx, dockerCLI, svc.Spec.Name, svc.ID); err != nil {
-			results = slices.DeleteFunc(results, func(result StackActionResult) bool { return result.Service == svc.Spec.Name })
+		if err := swarm.WaitOnService(ctx, dockerCLI, svc.name, svc.id); err != nil {
+			results = slices.DeleteFunc(results, func(result StackActionResult) bool { return result.Service == svc.name })
 
-			return results, &StackServiceActionError{Service: svc.Spec.Name, Cause: err}
+			return results, &StackServiceActionError{Service: svc.name, Cause: err}
 		}
 	}
 
 	return results, nil
+}
+
+// scaledService identifies a service that an action scaled.
+type scaledService struct {
+	name string
+	id   string
 }
 
 // changeStackServices applies an action to the matching services of a stack and returns the scaled ones.
@@ -133,7 +139,7 @@ func changeStackServices(
 	service string,
 	replicas int,
 	log *slog.Logger,
-) (results []StackActionResult, scaled []dockerswarmtypes.Service, err error) {
+) (results []StackActionResult, scaled []scaledService, err error) {
 	stackLock, err := lockStackForAction(ctx, log, contextName, stack, "stack action "+action)
 	if err != nil {
 		return nil, nil, err
@@ -170,9 +176,12 @@ func changeStackServices(
 		case "scale":
 			log.Info("scaling service", slog.String("service", svcName), slog.String("service_id", svc.ID), slog.Int("replicas", replicas))
 
-			err = swarm.ScaleService(ctx, dockerCLI, svcName, uint64(replicas), false, false) // #nosec G115 -- RunStackAction validates that replicas is non-negative.
+			// Use the returned ID, because other tools do not use the stack lock and can replace the service at any time.
+			var serviceID string
+
+			serviceID, err = swarm.ScaleService(ctx, dockerCLI, svcName, uint64(replicas), false, false) // #nosec G115 -- RunStackAction validates that replicas is non-negative.
 			if err == nil {
-				scaled = append(scaled, svc)
+				scaled = append(scaled, scaledService{name: svcName, id: serviceID})
 			}
 
 			if errors.Is(err, swarm.ErrNotReplicatedService) {

@@ -103,7 +103,7 @@ func TestDeployServicesPreserveReplicasIntegration(t *testing.T) {
 	deploy(0, preserve, nil)
 	assertSpec(0, nil)
 
-	if err := ScaleService(ctx, dockerCli, serviceName, 3, false, false); err != nil {
+	if _, err := ScaleService(ctx, dockerCli, serviceName, 3, false, false); err != nil {
 		t.Fatalf("scale service %s: %v", serviceName, err)
 	}
 

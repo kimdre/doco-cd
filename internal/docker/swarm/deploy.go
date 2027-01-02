@@ -77,7 +77,8 @@ func checkDaemonIsSwarmManager(ctx context.Context, dockerClient client.APIClien
 	return true, nil
 }
 
-func ScaleService(ctx context.Context, dockerCLI command.Cli, serviceName string, replicas uint64, wait, force bool) error {
+// ScaleService sets the replica count of a service and returns the ID of the updated service.
+func ScaleService(ctx context.Context, dockerCLI command.Cli, serviceName string, replicas uint64, wait, force bool) (string, error) {
 	apiClient := dockerCLI.Client()
 
 	var serviceID string
@@ -141,14 +142,14 @@ func ScaleService(ctx context.Context, dockerCLI command.Cli, serviceName string
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("update service %s: %w", ServiceIdentity(fullName, serviceID), err)
+		return serviceID, fmt.Errorf("update service %s: %w", ServiceIdentity(fullName, serviceID), err)
 	}
 
 	if wait {
-		return WaitOnService(ctx, dockerCLI, fullName, serviceID)
+		return serviceID, WaitOnService(ctx, dockerCLI, fullName, serviceID)
 	}
 
-	return nil
+	return serviceID, nil
 }
 
 // WaitOnService waits for a Swarm service to converge.
