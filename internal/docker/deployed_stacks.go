@@ -10,10 +10,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/client"
 
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -136,21 +138,31 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 		}
 	}
 
+	// The startup does not wait long for the recovery, so all stacks share one list.
+	listResources := sync.OnceValues(func() (existingResources, error) {
+		existing, err := listExistingResources(ctx, apiClient)
+		if err != nil {
+			slog.Default().Warn("failed to check the networks and volumes of stacks without containers, they are deployed again",
+				logger.ErrAttr(err))
+		}
+
+		return existing, err
+	})
+
 	for _, record := range recorded {
 		if collector.applyRecord(record) {
 			continue
 		}
 
-		complete, err := collector.addWithoutContainers(ctx, apiClient, record)
-		if err != nil {
-			slog.Default().Warn("failed to check the networks and volumes of a stack without containers, it is deployed again",
-				slog.String("stack", record.Stack), logger.ErrAttr(err))
+		if collector.mayHaveNoContainers(record) {
+			existing, err := listResources()
+			if err != nil {
+				continue
+			}
 
-			continue
-		}
-
-		if complete {
-			continue
+			if existing.contains(*record.WithoutContainers) && collector.addWithoutContainers(record) {
+				continue
+			}
 		}
 
 		if err = records.removeUnchanged(record); err != nil {
@@ -218,21 +230,20 @@ func (c *deployedStackCollector) applyRecord(record DeploymentRecord) bool {
 	return true
 }
 
-// addWithoutContainers adds a stack that has no containers because its deployment creates none. It returns false if the
-// containers, a network, or a volume of the stack was removed, or if the stack now runs as Swarm services.
-func (c *deployedStackCollector) addWithoutContainers(ctx context.Context, apiClient client.APIClient, record DeploymentRecord) (bool, error) {
-	if _, ok := c.stacks[deployedStackKey(record.Stack, true)]; ok || record.WithoutContainers == nil {
-		return false, nil
-	}
+// mayHaveNoContainers reports whether the recorded deployment created no containers. The record is outdated if the stack
+// now runs as Swarm services.
+func (c *deployedStackCollector) mayHaveNoContainers(record DeploymentRecord) bool {
+	_, swarmStack := c.stacks[deployedStackKey(record.Stack, true)]
 
+	return record.WithoutContainers != nil && !swarmStack
+}
+
+// addWithoutContainers adds a stack that has no containers because its deployment creates none. It returns false if the
+// labels of the record are unusable.
+func (c *deployedStackCollector) addWithoutContainers(record DeploymentRecord) bool {
 	ref, err := composeScheduledServiceRefFromLabels(record.Labels)
 	if err != nil {
-		return false, nil //nolint:nilerr // A record with unusable labels is removed like one of a removed stack.
-	}
-
-	existing, err := listComposeResources(ctx, apiClient, record.Stack)
-	if err != nil || !existing.contains(*record.WithoutContainers) {
-		return false, err
+		return false
 	}
 
 	stack := c.newStack(record.Labels, ref, false)
@@ -241,7 +252,52 @@ func (c *deployedStackCollector) addWithoutContainers(ctx context.Context, apiCl
 	stack.record = &record
 	c.stacks[deployedStackKey(stack.Name, false)] = stack
 
-	return true, nil
+	return true
+}
+
+// existingResources are the names of all networks and volumes of a Docker context.
+type existingResources struct {
+	networks, volumes set.Set[string]
+}
+
+func listExistingResources(ctx context.Context, apiClient client.APIClient) (existingResources, error) {
+	networks, err := apiClient.NetworkList(ctx, client.NetworkListOptions{})
+	if err != nil {
+		return existingResources{}, fmt.Errorf("list networks: %w", err)
+	}
+
+	volumes, err := apiClient.VolumeList(ctx, client.VolumeListOptions{})
+	if err != nil {
+		return existingResources{}, fmt.Errorf("list volumes: %w", err)
+	}
+
+	existing := existingResources{networks: set.New[string](), volumes: set.New[string]()}
+
+	for _, network := range networks.Items {
+		existing.networks.Add(network.Name)
+	}
+
+	for _, volume := range volumes.Items {
+		existing.volumes.Add(volume.Name)
+	}
+
+	return existing, nil
+}
+
+func (r existingResources) contains(resources ComposeResources) bool {
+	for _, name := range resources.Networks {
+		if !r.networks.Contains(name) {
+			return false
+		}
+	}
+
+	for _, name := range resources.Volumes {
+		if !r.volumes.Contains(name) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func deployedStackKey(name string, swarmMode bool) string {

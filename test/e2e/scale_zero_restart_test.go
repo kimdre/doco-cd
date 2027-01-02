@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/controlplane"
@@ -15,7 +16,8 @@ import (
 
 // TestScaleZeroRestart verifies that a restarted doco-cd does not deploy a Compose stack again if all its services are
 // scaled to zero and nothing changed. A stack whose containers were removed while doco-cd was down has no containers
-// either, but it must be deployed again. The same applies if the network of the stack without containers was removed.
+// either, but it must be deployed again. The same applies if a network or volume of the stack without containers was
+// removed.
 func TestScaleZeroRestart(t *testing.T) {
 	requireStandaloneSuite(t)
 	t.Parallel()
@@ -29,6 +31,25 @@ func TestScaleZeroRestart(t *testing.T) {
 	// The poll does not run on its own, so that only the runs below can deploy the stacks.
 	h.SetPollDocument(fmt.Sprintf("- url: http://gitserver/%s.git\n  reference: refs/heads/main\n  schedule: \"@yearly\"\n", h.scenario))
 	h.Start()
+
+	// Compose uses the first volume although it did not create it, and no longer uses the second one.
+	adopted, obsolete := parked+"-adopted", parked+"_obsolete"
+
+	for name, labels := range map[string]map[string]string{adopted: nil, obsolete: {api.ProjectLabel: parked, api.VolumeLabel: "obsolete"}} {
+		if _, err := h.docker.VolumeCreate(h.ctx, client.VolumeCreateOptions{Name: name, Labels: labels}); err != nil {
+			t.Fatalf("create volume %s: %v", name, err)
+		}
+
+		h.TrackVolume(name)
+	}
+
+	removeVolume := func(name string) {
+		t.Helper()
+
+		if _, err := h.docker.VolumeRemove(h.ctx, name, client.VolumeRemoveOptions{}); err != nil {
+			t.Fatalf("remove volume %s: %v", name, err)
+		}
+	}
 
 	deploy := func() {
 		t.Helper()
@@ -64,6 +85,8 @@ func TestScaleZeroRestart(t *testing.T) {
 		if _, err := h.docker.ContainerRemove(h.ctx, removedID, client.ContainerRemoveOptions{Force: true}); err != nil {
 			t.Fatalf("remove app of %s: %v", removed, err)
 		}
+
+		removeVolume(obsolete)
 	})
 
 	deploy()
@@ -89,6 +112,13 @@ func TestScaleZeroRestart(t *testing.T) {
 
 	if _, err := h.docker.NetworkInspect(h.ctx, network, client.NetworkInspectOptions{}); err != nil {
 		t.Fatalf("network %s was not restored after the restart: %v", network, err)
+	}
+
+	h.KillAndRestartDaemon(func() { removeVolume(adopted) })
+	deploy()
+
+	if _, err := h.docker.VolumeInspect(h.ctx, adopted, client.VolumeInspectOptions{}); err != nil {
+		t.Fatalf("volume %s was not restored after the restart: %v", adopted, err)
 	}
 
 	// A change must still be deployed.

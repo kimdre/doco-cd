@@ -1,7 +1,6 @@
 package docker
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,9 +17,7 @@ import (
 
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
-	"github.com/moby/moby/client"
 
-	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/filesystem"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
@@ -75,7 +72,7 @@ type DeploymentRecord struct {
 	WithoutContainers *ComposeResources `json:"without_containers,omitempty"`
 }
 
-// ComposeResources are the names of the networks and volumes that Compose created for a stack.
+// ComposeResources are the names of the networks and volumes that Compose creates for a stack.
 type ComposeResources struct {
 	Networks []string `json:"networks,omitempty"`
 	Volumes  []string `json:"volumes,omitempty"`
@@ -358,7 +355,7 @@ func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) 
 }
 
 // recordDeployment stores the deployment that just succeeded. The caller must hold the stack lock.
-func recordDeployment(ctx context.Context, req runtimeDeployRequest) {
+func recordDeployment(req runtimeDeployRequest) {
 	records := NewDeploymentRecords(req.request.ComposeLoad.DataMountPath)
 	deployConfig := req.request.DeployConfig
 
@@ -368,15 +365,8 @@ func recordDeployment(ctx context.Context, req runtimeDeployRequest) {
 	}
 
 	var withoutContainers *ComposeResources
-
 	if createsNoContainers(req.project) {
-		resources, err := listComposeResources(ctx, req.request.DockerCLI.Client(), deployConfig.Name)
-		if err != nil {
-			req.stackLog.Warn("failed to list the networks and volumes of a stack without containers, it is deployed again after a restart",
-				logger.ErrAttr(err))
-		} else {
-			withoutContainers = &resources
-		}
+		withoutContainers = managedResources(req.project)
 	}
 
 	err := records.save(deploymentStateRepositoryKey(req.request), deployConfig.Context, deployConfig.Name,
@@ -398,37 +388,27 @@ func createsNoContainers(project *types.Project) bool {
 	return true
 }
 
-// listComposeResources returns the networks and volumes that Compose created for a project.
-func listComposeResources(ctx context.Context, apiClient client.APIClient, projectName string) (ComposeResources, error) {
-	filters := make(client.Filters).Add("label", api.ProjectLabel+"="+projectName)
+// managedResources returns the networks and volumes that Compose creates for the project. It can also use existing ones
+// with the same name that it did not create, so their labels do not show that they belong to the project.
+func managedResources(project *types.Project) *ComposeResources {
+	resources := &ComposeResources{}
 
-	networks, err := apiClient.NetworkList(ctx, client.NetworkListOptions{Filters: filters})
-	if err != nil {
-		return ComposeResources{}, fmt.Errorf("list networks: %w", err)
+	for _, network := range project.Networks {
+		if !network.External {
+			resources.Networks = append(resources.Networks, network.Name)
+		}
 	}
 
-	volumes, err := apiClient.VolumeList(ctx, client.VolumeListOptions{Filters: filters})
-	if err != nil {
-		return ComposeResources{}, fmt.Errorf("list volumes: %w", err)
+	for _, volume := range project.Volumes {
+		if !volume.External {
+			resources.Volumes = append(resources.Volumes, volume.Name)
+		}
 	}
 
-	var resources ComposeResources
+	slices.Sort(resources.Networks)
+	slices.Sort(resources.Volumes)
 
-	for _, network := range networks.Items {
-		resources.Networks = append(resources.Networks, network.Name)
-	}
-
-	for _, volume := range volumes.Items {
-		resources.Volumes = append(resources.Volumes, volume.Name)
-	}
-
-	return resources, nil
-}
-
-// contains reports whether r has all networks and volumes of other.
-func (r ComposeResources) contains(other ComposeResources) bool {
-	return set.New(other.Networks...).Difference(set.New(r.Networks...)).IsEmpty() &&
-		set.New(other.Volumes...).Difference(set.New(r.Volumes...)).IsEmpty()
+	return resources
 }
 
 // ConfirmDeployment updates the record of a Compose stack that a deployment run found unchanged. This adds the record

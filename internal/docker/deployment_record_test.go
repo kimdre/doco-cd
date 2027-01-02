@@ -1,11 +1,13 @@
 package docker
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 	"golang.org/x/sys/unix"
 
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -110,7 +113,7 @@ func TestRecordDeployment(t *testing.T) {
 		t.Parallel()
 
 		dataMountPath := t.TempDir()
-		recordDeployment(t.Context(), request(dataMountPath))
+		recordDeployment(request(dataMountPath))
 
 		record, ok := NewDeploymentRecords(dataMountPath).load("", "app")
 		if !ok || record.Repository != recordTestRepository || record.Labels[DocoCDLabels.Deployment.CommitSHA] != "new" {
@@ -130,7 +133,7 @@ func TestRecordDeployment(t *testing.T) {
 		saveTestRecord(t, records, "", "app", recordTestOlder, "old")
 		breakRecordLock(t, records)
 
-		recordDeployment(t.Context(), request(dataMountPath))
+		recordDeployment(request(dataMountPath))
 
 		if record, _ := records.load("", "app"); record.Labels[DocoCDLabels.Deployment.CommitSHA] != "old" {
 			t.Fatalf("record = %+v, want the previous one", record)
@@ -146,7 +149,7 @@ func TestRecordDeployment(t *testing.T) {
 
 		req := request(dataMountPath)
 		req.project.Services["web"].CustomLabels[DocoCDLabels.Deployment.CommitSHA] = ""
-		recordDeployment(t.Context(), req)
+		recordDeployment(req)
 
 		if record, ok := records.load("", "app"); ok {
 			t.Fatalf("record = %+v, want none", record)
@@ -342,7 +345,10 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 	}
 
 	parked := []types.ServiceConfig{service("web", 0), service("db", 0)}
-	created := ComposeResources{Networks: []string{"app_default"}, Volumes: []string{"app_data", "app_cache"}}
+	// External networks and volumes are not created by Compose.
+	networks := types.Networks{"default": {Name: "app_default"}, "proxy": {Name: "proxy", External: true}}
+	volumes := types.Volumes{"data": {Name: "app_data"}, "cache": {Name: "app_cache"}, "nas": {Name: "nas", External: true}}
+	created := ComposeResources{Networks: []string{"app_default"}, Volumes: []string{"app_cache", "app_data"}}
 	swarmService := swarm.Service{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{
 		Labels: deployedStackLabels("app", "", recordTestNewer, "swarm"),
 	}}}
@@ -373,6 +379,13 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Networks: created.Networks, Volumes: []string{"app_data"}}),
 		},
 		{
+			name: "other networks and volumes exist", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{
+				Networks: append([]string{"bridge"}, created.Networks...), Volumes: append([]string{"other"}, created.Volumes...),
+			}),
+			wantRecord: true, wantStack: true,
+		},
+		{
 			name: "networks and volumes are unknown", services: parked,
 			restarted: newDeployedStacksTestCli(t, nil, nil), wantRecord: true,
 		},
@@ -385,7 +398,7 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 			t.Parallel()
 
 			dataMountPath := t.TempDir()
-			project := &types.Project{Name: "app", Services: types.Services{}}
+			project := &types.Project{Name: "app", Services: types.Services{}, Networks: networks, Volumes: volumes}
 
 			for _, svc := range tc.services {
 				project.Services[svc.Name] = svc
@@ -393,17 +406,23 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 
 			cli := newDeployedStacksTestCli(t, nil, nil, created)
 
-			recordDeployment(t.Context(), runtimeDeployRequest{
+			recordDeployment(runtimeDeployRequest{
 				request: DeployRequest{
-					RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"), DockerCLI: cli,
+					RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
 					ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
 				},
 				project: project, stackLog: slog.New(slog.DiscardHandler),
 			})
 
 			records := NewDeploymentRecords(dataMountPath)
-			if _, ok := records.load("", "app"); !ok {
+
+			record, ok := records.load("", "app")
+			if !ok {
 				t.Fatal("the deployment was not recorded")
+			}
+
+			if got := record.WithoutContainers; got != nil && !reflect.DeepEqual(*got, created) {
+				t.Errorf("recorded networks and volumes = %+v, want %+v", *got, created)
 			}
 
 			if tc.restarted != nil {
@@ -432,27 +451,63 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 	}
 }
 
-// Without the list, doco-cd cannot find out after a restart if a network or volume is missing.
-func TestRecordDeploymentWithUnknownResources(t *testing.T) {
+// listCountingClient counts how often the networks and volumes are listed.
+type listCountingClient struct {
+	client.APIClient
+	networks, volumes int
+}
+
+func (c *listCountingClient) NetworkList(ctx context.Context, options client.NetworkListOptions) (client.NetworkListResult, error) {
+	c.networks++
+
+	return c.APIClient.NetworkList(ctx, options)
+}
+
+func (c *listCountingClient) VolumeList(ctx context.Context, options client.VolumeListOptions) (client.VolumeListResult, error) {
+	c.volumes++
+
+	return c.APIClient.VolumeList(ctx, options)
+}
+
+// The startup does not wait long for the recovery, so the number of requests must not depend on the number of stacks.
+func TestListDeployedStacksListsResourcesOnce(t *testing.T) {
 	t.Parallel()
 
-	dataMountPath := t.TempDir()
-	scale := 0
+	for _, tc := range []struct {
+		name              string
+		withoutContainers *ComposeResources
+		wantStacks        int
+		wantLists         int
+	}{
+		{name: "stacks without containers", withoutContainers: &ComposeResources{Networks: []string{"shared"}}, wantStacks: 3, wantLists: 1},
+		{name: "removed stacks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	recordDeployment(t.Context(), runtimeDeployRequest{
-		request: DeployRequest{
-			RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
-			DockerCLI:   newDeployedStacksTestCli(t, nil, nil),
-			ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
-		},
-		project: &types.Project{Name: "app", Services: types.Services{
-			"web": {Name: "web", Scale: &scale, CustomLabels: deployedStackLabels("app", "web", recordTestNewer, "new")},
-		}},
-		stackLog: slog.New(slog.DiscardHandler),
-	})
+			records := NewDeploymentRecords(t.TempDir())
 
-	if record, ok := NewDeploymentRecords(dataMountPath).load("", "app"); !ok || record.WithoutContainers != nil {
-		t.Fatalf("record = %+v, %t, want one that is not marked as without containers", record, ok)
+			for _, stack := range []string{"a", "b", "c"} {
+				labels := deployedStackLabels(stack, "web", recordTestNewer, "new")
+				if err := records.save(recordTestRepository, "", stack, labels, tc.withoutContainers); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			counting := &listCountingClient{
+				APIClient: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Networks: []string{"shared"}}).Client(),
+			}
+
+			stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: deployedStacksTestCli{client: counting}}, records)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(stacks) != tc.wantStacks || counting.networks != tc.wantLists || counting.volumes != tc.wantLists {
+				t.Errorf("%d stacks with %d network and %d volume lists, want %d stacks with %d each",
+					len(stacks), counting.networks, counting.volumes, tc.wantStacks, tc.wantLists)
+			}
+		})
 	}
 }
 

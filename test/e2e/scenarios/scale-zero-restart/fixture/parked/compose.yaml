@@ -4,3 +4,9 @@ services:
     scale: 0
     init: true
     command: ["tail", "-f", "/dev/null"]
+    volumes:
+      - adopted:/data
+
+volumes:
+  adopted:
+    name: e2e-scale-zero-restart-adopted

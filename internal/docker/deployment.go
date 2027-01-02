@@ -395,7 +395,7 @@ func (s *LockedStack) deploy(ctx context.Context, req DeployRequest) error {
 
 	// Swarm updates the labels of all services, so they always describe the last deployment.
 	if !req.SwarmMode {
-		recordDeployment(ctx, runtimeReq)
+		recordDeployment(runtimeReq)
 	}
 
 	prometheus.DeploymentsTotal.WithLabelValues(repositoryLabel, deploymentLabel, contextLabel).Inc()
