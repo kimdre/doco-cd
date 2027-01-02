@@ -1145,6 +1145,74 @@ func TestSwarmRotationDuringRunningUpdate(t *testing.T) {
 	}
 }
 
+// updateRecorder records the service updates instead of sending them, and rejects those of one service.
+type updateRecorder struct {
+	client.APIClient
+	rejected string
+	updates  []client.ServiceUpdateOptions
+}
+
+func (c *updateRecorder) ServiceUpdate(_ context.Context, _ string, opts client.ServiceUpdateOptions) (client.ServiceUpdateResult, error) {
+	c.updates = append(c.updates, opts)
+	if opts.Spec.Name == c.rejected {
+		return client.ServiceUpdateResult{}, errUpdateRejected
+	}
+
+	return client.ServiceUpdateResult{}, nil
+}
+
+var errUpdateRejected = errors.New("update rejected")
+
+type recordedCli struct {
+	command.Cli
+	client *updateRecorder
+}
+
+func (c recordedCli) Client() client.APIClient { return c.client }
+
+// TestSwarmRotationDoesNotRollBackOwnStack verifies that a rotation of doco-cd's own stack does not roll back
+// a running update. The rollback could stop this process before it submits the new update.
+func TestSwarmRotationDoesNotRollBackOwnStack(t *testing.T) {
+	stack := newSwarmRotationStack(t)
+	stack.monitor = 10 * time.Second
+
+	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	stack.timeout = 2 * time.Second
+	if err := stack.deploy(t, recordTestNewer, "new", `["sh", "-c", "sleep 8; exit 1"]`); err == nil {
+		t.Fatal("expected the deployment to time out")
+	}
+
+	before := stack.services(t)
+	if status := before["worker"].UpdateStatus; status == nil || status.State != swarmTypes.UpdateStateUpdating {
+		t.Fatalf("expected a running update of the worker, got %+v", status)
+	}
+
+	// The own service is updated last, so the worker comes first.
+	withSwarmSelfIdentity(t, stack.name, "app")
+
+	cli := recordedCli{Cli: stack.cli, client: &updateRecorder{APIClient: stack.cli.Client(), rejected: stack.name + "_worker"}}
+	provider := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, stack.expiry)}, nil)
+
+	err := RotateProjectCertificates(t.Context(), "", cli, SwarmServiceLabels(before["app"]), provider, true, stack.opts)
+	if !errors.Is(err, errUpdateRejected) {
+		t.Fatalf("rotation error = %v, want %v", err, errUpdateRejected)
+	}
+
+	updates := cli.client.updates
+	for _, update := range updates {
+		if update.Rollback != "" {
+			t.Errorf("expected the rotation not to roll back the running update of %s", update.Spec.Name)
+		}
+	}
+
+	if len(updates) != 1 || updates[0].Spec.Name != stack.name+"_worker" {
+		t.Errorf("expected only an update of the worker before it was rejected, got %d updates", len(updates))
+	}
+}
+
 // hookedProvider calls onResolve while a rotation resolves its external secrets.
 type hookedProvider struct {
 	secretprovider.SecretProvider

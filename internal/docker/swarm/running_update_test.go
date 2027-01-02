@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/docker/cli/cli/compose/convert"
 	"github.com/docker/cli/cli/compose/loader"
@@ -75,6 +77,14 @@ func (c *runningUpdateClient) ServiceUpdate(_ context.Context, _ string, opts cl
 	c.service.Version.Index++
 
 	return client.ServiceUpdateResult{}, nil
+}
+
+func (c *runningUpdateClient) TaskList(ctx context.Context, _ client.TaskListOptions) (client.TaskListResult, error) {
+	return client.TaskListResult{}, ctx.Err()
+}
+
+func (c *runningUpdateClient) NodeList(context.Context, client.NodeListOptions) (client.NodeListResult, error) {
+	return client.NodeListResult{}, nil
 }
 
 func runningUpdateSpec(revision, image string) swarmTypes.ServiceSpec {
@@ -182,6 +192,94 @@ func TestDeployServicesDuringRunningUpdate(t *testing.T) {
 
 			if tc.wantErr == nil && (len(deployed) != 1 || (deployed[0].pending != nil) != tc.wantPending) {
 				t.Errorf("deployed = %+v, want pending = %v", deployed, tc.wantPending)
+			}
+		})
+	}
+}
+
+// TestUpdateAfterRunningConcurrentChange changes the service while the deployment waits for the running update.
+func TestUpdateAfterRunningConcurrentChange(t *testing.T) {
+	t.Parallel()
+
+	scale := func(spec *swarmTypes.ServiceSpec) { spec.Mode.Replicated.Replicas = new(uint64(5)) }
+
+	for _, tc := range []struct {
+		name             string
+		change           func(*swarmTypes.ServiceSpec)
+		preserveReplicas bool
+		wantReplicas     uint64
+		wantErr          error
+	}{
+		{name: "no change", change: func(*swarmTypes.ServiceSpec) {}, wantReplicas: 1},
+		{name: "image", change: func(s *swarmTypes.ServiceSpec) { s.TaskTemplate.ContainerSpec.Image = "example:other" }, wantErr: errServiceChanged},
+		{name: "service label", change: func(s *swarmTypes.ServiceSpec) { s.Labels["owner"] = "other" }, wantErr: errServiceChanged},
+		{
+			name: "published port", wantErr: errServiceChanged,
+			change: func(s *swarmTypes.ServiceSpec) {
+				s.EndpointSpec.Ports = []swarmTypes.PortConfig{{TargetPort: 80, PublishedPort: 8080}}
+			},
+		},
+		{name: "update settings", change: func(s *swarmTypes.ServiceSpec) { s.UpdateConfig.Parallelism = 2 }, wantErr: errServiceChanged},
+		{name: "replicas", change: scale, wantErr: errServiceChanged},
+		{name: "preserved replicas", change: scale, preserveReplicas: true, wantReplicas: 5},
+		{
+			name: "preserved replicas and service label", preserveReplicas: true, wantErr: errServiceChanged,
+			change: func(s *swarmTypes.ServiceSpec) {
+				scale(s)
+				s.Labels["owner"] = "other"
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			apiClient := newRunningUpdateClient()
+			apiClient.service.Spec.TaskTemplate.Networks = nil
+			cli := testServiceIdentityCLI(apiClient, io.Discard, io.Discard)
+
+			spec := runningUpdateSpec("retry", "example:bad")
+			spec.TaskTemplate.Networks = nil
+
+			if tc.preserveReplicas {
+				labels := map[string]string{PreserveReplicasLabel: "true"}
+				apiClient.service.Spec.TaskTemplate.ContainerSpec.Labels = labels
+				spec.TaskTemplate.ContainerSpec.Labels = labels
+			}
+
+			deployed, err := deployServices(t.Context(), cli, map[string]swarmTypes.ServiceSpec{"web": spec},
+				convert.NewNamespace("stack"), &options.Deploy{ResolveImage: ResolveImageNever})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(deployed) != 1 || deployed[0].pending == nil {
+				t.Fatalf("deployed = %+v, want a pending update", deployed)
+			}
+
+			tc.change(&apiClient.service.Spec)
+			apiClient.service.UpdateStatus.State = swarmTypes.UpdateStateCompleted
+			apiClient.service.Version.Index++
+			before := clone.New(&apiClient.service.Spec)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			if err = updateAfterRunning(ctx, cli, deployed[0]); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("updateAfterRunning() error = %v, want %v", err, tc.wantErr)
+			}
+
+			got := apiClient.service.Spec
+
+			if tc.wantErr != nil {
+				if !reflect.DeepEqual(got, *before) {
+					t.Errorf("service spec = %+v, want the concurrent change %+v", got, *before)
+				}
+
+				return
+			}
+
+			if got.Labels["revision"] != "retry" || *got.Mode.Replicated.Replicas != tc.wantReplicas {
+				t.Errorf("revision = %q, replicas = %d, want retry and %d", got.Labels["revision"], *got.Mode.Replicated.Replicas, tc.wantReplicas)
 			}
 		})
 	}

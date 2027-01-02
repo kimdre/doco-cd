@@ -56,7 +56,7 @@ A deployment or a [certificate rotation](../External-Secrets/Openbao.md#automati
 doco-cd then keeps the last good version as the rollback target:
 
 - **New version:** doco-cd rolls back the running update first and then starts the new one. Swarm can briefly start tasks of the last good version in between.
-- **Same version:** doco-cd does not start another update. It waits for the running one within the deployment `timeout`, and the deployment fails if Swarm rolls it back.
+- **Same version:** doco-cd does not start another update. It waits for the running one within the deployment `timeout`, and the deployment fails if Swarm rolls it back or if something else changes the service in the meantime.
 
 This does not apply to the stack of doco-cd itself, or if the running update has another `failure_action`.
 

@@ -180,7 +180,7 @@ func updateAfterRollback(ctx context.Context, apiClient client.ServiceAPIClient,
 }
 
 // updateAfterRunning waits for the running update of a service and then submits the pending one.
-// It fails without an update if Swarm rolls back the running one.
+// It fails without an update if Swarm rolls back the running one, or if the service changed in the meantime.
 func updateAfterRunning(ctx context.Context, dockerCli command.Cli, service deployedService) error {
 	apiClient := dockerCli.Client()
 	pending := service.pending
@@ -194,15 +194,18 @@ func updateAfterRunning(ctx context.Context, dockerCli command.Cli, service depl
 		return err
 	}
 
-	if !reflect.DeepEqual(live.Spec.TaskTemplate, pending.running.TaskTemplate) {
-		return errServiceChanged
-	}
-
 	opts := pending.opts
 	opts.Version = live.Version
+	running := pending.running
 
 	if pending.preserveReplicas {
 		applyLivePreservedReplicas(&opts.Spec, live.Spec)
+		applyLivePreservedReplicas(&running, live.Spec)
+	}
+
+	// The pending update would overwrite a change that something else made in the meantime.
+	if !reflect.DeepEqual(live.Spec, running) {
+		return errServiceChanged
 	}
 
 	response, err := apiClient.ServiceUpdate(ctx, service.id, opts)

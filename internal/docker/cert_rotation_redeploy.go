@@ -325,6 +325,11 @@ func rotateSwarmProjectCertificates(
 
 	opts.Logger = slog.Default().With(slog.String("stack", ref.Project))
 
+	// A stack with the same name in another context does not contain this instance.
+	if NormalizeContextName(contextName) == "" {
+		opts.SelfService = SwarmSelfService(deployConfig)
+	}
+
 	// Rotation updates the metadata of unchanged siblings too. Recover their stale
 	// mounts in that same update before the new timestamp can hide the replacement.
 	opts.ForceUpdateServices, err = staleSwarmArtifactServices(ctx, dockerCli.Client(), ref.Project, certOpts.Scheduled.ComposeLoad)
