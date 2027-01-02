@@ -57,8 +57,7 @@ func (s *StageManager) checkServiceDrift(ctx context.Context, stageLog *slog.Log
 		return skipDeployment(SkipReasonSelfUpdate, "it is not retried automatically")
 	}
 
-	mismatches, err := docker.CheckServiceMismatch(s.Docker.SwarmMode, deployed.DeployedStatus,
-		s.Docker.Project.Services, docker.SwarmSelfService(s.DeployConfig))
+	mismatches, err := s.checkServiceMismatch(deployed.DeployedStatus, s.Docker.Project.Services)
 	if err != nil {
 		return fmt.Errorf("failed to check service mismatch: %w", err)
 	}

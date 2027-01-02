@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/moby/client"
+
 	"github.com/kimdre/doco-cd/internal/webhook"
 )
 
@@ -119,6 +121,62 @@ func TestOCISourceDeployment(t *testing.T) {
 	h.WaitForLogAfter(`"msg":"destroying stack"`, mark, 2*time.Minute)
 	h.WaitForContainerRemoval(stack, service, 2*time.Minute)
 	h.WaitForContainerRemoval(stack, "included", 2*time.Minute)
+}
+
+// TestOCIUnchangedArtifactRestoresService removes a service of a stack whose artifact does not change.
+// Reconciliation is off, so only the poll can restore the service.
+func TestOCIUnchangedArtifactRestoresService(t *testing.T) {
+	t.Parallel()
+
+	const stack = "e2e-oci-unchanged"
+
+	h := NewHarness(t, "oci-source")
+	h.TrackStack(stack)
+
+	ref := h.PushOCIArtifact("unchanged", map[string]string{
+		".doco-cd.yaml": "name: " + stack + "\nworking_dir: .\nreconciliation: false\n",
+		"compose.yaml": `services:
+  app:
+    image: alpine:3.22
+    command: ["sleep", "600"]
+    restart: always
+  sibling:
+    image: alpine:3.22
+    command: ["sleep", "600"]
+    restart: always
+`,
+	})
+	h.SetPollDocument("- source: oci\n  url: " + ref + "\n  interval: 10s\n")
+	h.Start()
+
+	var appID, siblingID string
+
+	h.WaitFor(3*time.Minute, "stack deployed from the OCI artifact", func() bool {
+		appID = h.ContainerID(stack, "app")
+		siblingID = h.ContainerID(stack, "sibling")
+
+		return appID != "" && siblingID != ""
+	})
+
+	// A service that is removed during the first deployment fails that deployment instead.
+	h.WaitForLog(deployCompletedLog, 2*time.Minute)
+
+	var err error
+	if h.isSwarmMode() {
+		_, err = h.docker.ServiceRemove(h.ctx, stack+"_app", client.ServiceRemoveOptions{})
+	} else {
+		_, err = h.docker.ContainerRemove(h.ctx, appID, client.ContainerRemoveOptions{Force: true})
+	}
+
+	if err != nil {
+		t.Fatalf("remove service app: %v", err)
+	}
+
+	h.WaitForContainerRecreate(stack, "app", appID, 2*time.Minute)
+
+	if got := h.ContainerID(stack, "sibling"); got != siblingID {
+		t.Errorf("container of the unchanged service = %q, want %q", got, siblingID)
+	}
 }
 
 func TestOCISourceDeploymentConfigBaseDir(t *testing.T) {

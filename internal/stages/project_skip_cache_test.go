@@ -332,6 +332,7 @@ func TestProjectSkipCacheAutostart(t *testing.T) {
 		replicas     uint64
 		scale        int
 		extra        bool
+		keepOrphans  bool
 		wantSkip     bool
 		wantError    bool
 	}{
@@ -358,12 +359,17 @@ func TestProjectSkipCacheAutostart(t *testing.T) {
 		{name: "disabled excess running", restart: "unless-stopped", labels: types.Labels{label: "false"}, containers: 2, replicas: 2, scale: 1},
 		{name: "disabled running", restart: "unless-stopped", labels: types.Labels{label: "false"}, containers: 1, replicas: 1, scale: 1, wantSkip: true},
 		{name: "unnecessary service", restart: "unless-stopped", labels: types.Labels{label: "false"}, containers: 1, scale: 1, extra: true},
+		{
+			name: "unnecessary service that is kept", restart: "unless-stopped", labels: types.Labels{label: "false"},
+			containers: 1, scale: 1, extra: true, keepOrphans: true, wantSkip: true,
+		},
 		{name: "invalid autostart", restart: "unless-stopped", labels: types.Labels{label: "invalid"}, containers: 1, scale: 1, wantError: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &deploy.Config{
 				Name: "stack", WorkingDirectory: ".", ComposeFiles: []string{"compose.yaml"},
 				AutoDiscovery: deploy.AutoDiscoveryConfig{Enabled: true},
+				RemoveOrphans: !tt.keepOrphans,
 			}
 			cfg.Internal.Hash = "effective-config"
 			project := &types.Project{
@@ -398,7 +404,7 @@ func TestProjectSkipCacheAutostart(t *testing.T) {
 				status["extra"] = docker.ServiceStatus{Replicas: 1, Containers: 1}
 			}
 
-			mismatches, err := docker.CheckServiceMismatch(false, status, project.Services, "")
+			mismatches, err := s.checkServiceMismatch(status, project.Services)
 			if (err != nil) != tt.wantError {
 				t.Fatalf("full drift check error = %v, wantError %t", err, tt.wantError)
 			}
