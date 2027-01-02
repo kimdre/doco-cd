@@ -14,6 +14,7 @@ import (
 	connectonepassword "github.com/1Password/connect-sdk-go/onepassword"
 	opsdk "github.com/1password/onepassword-sdk-go"
 	openbao "github.com/openbao/openbao/api/v2"
+	"github.com/scaleway/scaleway-sdk-go/scw"
 
 	openbaoprovider "github.com/kimdre/doco-cd/internal/secretprovider/openbao"
 	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
@@ -535,6 +536,18 @@ func TestIsRetryable(t *testing.T) {
 		},
 		"1password connect 429": {
 			err:  &connectonepassword.Error{StatusCode: http.StatusTooManyRequests, Message: "slow down"},
+			want: true,
+		},
+		"scaleway 400 mentioning http-timeout": {
+			err:  fmt.Errorf("get secret %q: %w", "/app/http-timeout", &scw.ResponseError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}),
+			want: false,
+		},
+		"scaleway 429": {
+			err:  fmt.Errorf("get secret %q: %w", "/app/token", &scw.ResponseError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}),
+			want: true,
+		},
+		"scaleway 520": {
+			err:  fmt.Errorf("get secret %q: %w", "/app/token", &scw.ResponseError{StatusCode: 520, Status: "520 "}),
 			want: true,
 		},
 		"1password sdk rate limit": {

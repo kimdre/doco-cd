@@ -15,6 +15,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/secretprovider/azurekeyvault"
 	"github.com/kimdre/doco-cd/internal/secretprovider/bitwardensecretsmanager"
 	"github.com/kimdre/doco-cd/internal/secretprovider/openbao"
+	"github.com/kimdre/doco-cd/internal/secretprovider/scalewaysecretmanager"
 )
 
 func TestInitialize(t *testing.T) {
@@ -123,5 +124,23 @@ func TestInitializeAzureKeyVault(t *testing.T) {
 
 	if got := provider.Name(); got != azurekeyvault.Name {
 		t.Fatalf("provider.Name() = %q, want %q", got, azurekeyvault.Name)
+	}
+}
+
+func TestInitializeScalewaySecretManager(t *testing.T) {
+	t.Setenv("SECRET_PROVIDER_REGION", "fr-par")
+	t.Setenv("SECRET_PROVIDER_PROJECT_ID", "11111111-1111-1111-1111-111111111111")
+	t.Setenv("SECRET_PROVIDER_ACCESS_KEY", "SCW00000000000000000")
+	t.Setenv("SECRET_PROVIDER_SECRET_KEY", "22222222-2222-2222-2222-222222222222")
+
+	provider, err := secretprovider.Initialize(t.Context(), scalewaysecretmanager.Name, "v0.0.0-test")
+	if err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+
+	t.Cleanup(provider.Close)
+
+	if got := provider.Name(); got != scalewaysecretmanager.Name {
+		t.Fatalf("provider.Name() = %q, want %q", got, scalewaysecretmanager.Name)
 	}
 }

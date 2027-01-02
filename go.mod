@@ -53,6 +53,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.75.0
+	github.com/scaleway/scaleway-sdk-go v1.44.0
 	github.com/sigstore/cosign/v3 v3.1.7
 	github.com/sigstore/sigstore v1.11.4
 	github.com/stretchr/testify v1.12.1
@@ -352,6 +353,7 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/ini.v1 v1.68.0 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	modernc.org/b/v2 v2.1.2 // indirect
 	mvdan.cc/gofumpt v0.12.0 // indirect
