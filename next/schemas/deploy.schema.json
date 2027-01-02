@@ -434,7 +434,7 @@
         },
         "additionalProperties": false
       },
-      "description": "ExternalSecretsPaths lists secret provider paths. All secrets below each path are fetched and made available as variables named after the secrets (upper case, other characters replaced by underscore). Explicit ExternalSecrets entries win on name collision. Supported by Infisical, OpenBao, AWS Secrets Manager, Azure Key Vault, Bitwarden Secrets Manager and 1Password.",
+      "description": "ExternalSecretsPaths lists secret provider paths. All secrets below each path are fetched and made available as variables named after the secrets (upper case, other characters replaced by underscore). Explicit ExternalSecrets entries win on name collision. Supported by Infisical, OpenBao, AWS Secrets Manager, Azure Key Vault, Bitwarden Secrets Manager, Scaleway Secret Manager and 1Password.",
       "default": []
     },
     "auto_discovery": {
@@ -716,5 +716,5 @@
   },
   "title": "Doco-CD deployment configuration",
   "type": "object",
-  "x-doco-cd-version": "v0.147.0"
+  "x-doco-cd-version": "843e645bac9ba7b48c5bf24e9cfb0e84a97579b7"
 }

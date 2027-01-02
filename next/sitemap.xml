@@ -118,6 +118,9 @@
         <loc>https://doco.cd/next/External-Secrets/Openbao/</loc>
       </url>
       <url>
+        <loc>https://doco.cd/next/External-Secrets/Scaleway-Secret-Manager/</loc>
+      </url>
+      <url>
         <loc>https://doco.cd/next/External-Secrets/Webhook/</loc>
       </url>
       <url>
