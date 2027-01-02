@@ -99,6 +99,7 @@ func TestPreDeployChecksServicesOfUnchangedSource(t *testing.T) {
 		deployedImage  string
 		forceImagePull bool
 		held           bool
+		keepOrphans    bool
 		want           []DeploymentReason
 	}{
 		{name: "matching services", running: []string{"app", "sibling"}, deployedImage: previous},
@@ -107,6 +108,15 @@ func TestPreDeployChecksServicesOfUnchangedSource(t *testing.T) {
 			want: []DeploymentReason{{Code: ReasonServiceMissing, Service: "sibling"}},
 		},
 		{name: "missing service held by the scheduler", running: []string{"app"}, deployedImage: current, held: true},
+		{
+			name: "orphan", running: []string{"app", "sibling", "removed"}, deployedImage: current,
+			want: []DeploymentReason{{Code: ReasonServiceObsolete, Service: "removed"}},
+		},
+		{name: "kept orphan", running: []string{"app", "sibling", "removed"}, deployedImage: current, keepOrphans: true},
+		{
+			name: "kept orphan and missing service", running: []string{"app", "removed"}, deployedImage: current, keepOrphans: true,
+			want: []DeploymentReason{{Code: ReasonServiceMissing, Service: "sibling"}},
+		},
 		{name: "current image", running: []string{"app", "sibling"}, deployedImage: current, forceImagePull: true},
 		{
 			name: "moved image", running: []string{"app", "sibling"}, deployedImage: previous, forceImagePull: true,
@@ -125,6 +135,7 @@ func TestPreDeployChecksServicesOfUnchangedSource(t *testing.T) {
 				// A reference with a digest needs no registry to find the desired image.
 				sm, labels := newUnchangedSourceManager(t, stack, source, apiClient, "test@"+current, false)
 				sm.DeployConfig.ForceImagePull = tc.forceImagePull
+				sm.DeployConfig.RemoveOrphans = !tc.keepOrphans
 
 				if tc.held {
 					sm.SchedulerHolds = &fakeSchedulerHolds{held: map[string]bool{"/" + stack + "/sibling": true}}
@@ -158,6 +169,12 @@ func TestPreDeployChecksReplicasOfUnchangedSource(t *testing.T) {
 					TaskTemplate: swarmTypes.TaskSpec{ContainerSpec: &swarmTypes.ContainerSpec{Image: "test"}},
 				}})
 			}
+
+			// This service is not in the Compose project and has to be kept.
+			orphan := apiClient.services[0]
+			orphan.ID, orphan.Spec.Name = "removed", stack+"_removed"
+			apiClient.services = append(apiClient.services, orphan)
+			sm.DeployConfig.RemoveOrphans = false
 
 			assertUnchangedSourceDecision(t, sm, []DeploymentReason{{Code: ReasonReplicaDrift, Service: "sibling"}})
 		})

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/compose-spec/compose-go/v2/types"
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -823,11 +824,25 @@ func (s *StageManager) changedImageServices(ctx context.Context, stageLog *slog.
 	return changed, nil
 }
 
+// checkServiceMismatch compares the deployed services with the services of the Compose project.
+// It ignores services that are no longer in the project if remove_orphans is off, because a deployment keeps them.
+func (s *StageManager) checkServiceMismatch(deployed map[docker.Service]docker.ServiceStatus, services types.Services) ([]docker.ServiceMismatch, error) {
+	mismatches, err := docker.CheckServiceMismatch(s.Docker.SwarmMode, deployed, services, docker.SwarmSelfService(s.DeployConfig))
+	if err != nil || s.DeployConfig.RemoveOrphans {
+		return mismatches, err
+	}
+
+	return slices.DeleteFunc(mismatches, func(mismatch docker.ServiceMismatch) bool {
+		return slices.ContainsFunc(mismatch.Reasons, func(reason docker.ServiceMismatchReason) bool {
+			return reason.Reason == docker.ServiceMismatchReasonUnnecessary
+		})
+	}), nil
+}
+
 // mismatchedServices returns the services that are missing or differ from the Compose project,
 // for example in their replica count. Services that the job scheduler holds stopped are left out.
 func (s *StageManager) mismatchedServices(stageLog *slog.Logger, deployed map[docker.Service]docker.ServiceStatus) ([]docker.ServiceMismatch, error) {
-	mismatches, err := docker.CheckServiceMismatch(s.Docker.SwarmMode, deployed,
-		s.Docker.Project.Services, docker.SwarmSelfService(s.DeployConfig))
+	mismatches, err := s.checkServiceMismatch(deployed, s.Docker.Project.Services)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check service mismatch: %w", err)
 	}

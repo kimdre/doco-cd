@@ -702,8 +702,7 @@ func (s *StageManager) skipFromCachedProject(
 		return fallback(reason)
 	}
 
-	mismatches, err := docker.CheckServiceMismatch(s.Docker.SwarmMode, deployedStatus,
-		snapshot.services, docker.SwarmSelfService(s.DeployConfig))
+	mismatches, err := s.checkServiceMismatch(deployedStatus, snapshot.services)
 	if err != nil {
 		return fallback(err.Error())
 	}

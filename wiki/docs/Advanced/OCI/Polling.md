@@ -79,7 +79,9 @@ If the artifact digest and the Compose project did not change, doco-cd still che
 It deploys the stack again if:
 
 - a service is missing, or in Docker Swarm mode, its replica count or service mode differs from the Compose file.
-  In Docker Standalone, a missing service only counts if its `restart` policy is `always` or `unless-stopped`.
+  In Docker Standalone, a missing service only counts if its `restart` policy is `always` or `unless-stopped`, or if its
+  [autostart is disabled](../../Deploy-Settings.md#preserve-a-services-running-state). Containers with disabled autostart are created again, but not started.
+- a service is no longer in the Compose project and [`remove_orphans`](../../Deploy-Settings.md#available-settings) is enabled.
 - a service uses an image tag that has moved and [`force_image_pull`](../../Deploy-Settings.md#available-settings) is enabled.
   Each poll then queries the image registry.
 

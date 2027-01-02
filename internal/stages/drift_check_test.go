@@ -29,6 +29,7 @@ func TestDriftCheckPreDeploy(t *testing.T) {
 		// deployed is the revision of the running containers. It defaults to the checked revision.
 		deployed      string
 		held          bool
+		keepOrphans   bool
 		unconfirmed   bool
 		failure       error
 		wantReasons   []DeploymentReason
@@ -42,6 +43,14 @@ func TestDriftCheckPreDeploy(t *testing.T) {
 		{name: "missing service", running: []string{"app"}, wantDeploy: true, wantReasons: []DeploymentReason{mismatch}},
 		{
 			name: "missing service held by the scheduler", running: []string{"app"}, held: true,
+			wantReasons: []DeploymentReason{{Code: ReasonNoChanges}}, wantUnchanged: true,
+		},
+		{
+			name: "orphan", running: []string{"app", "sibling", "removed"}, wantDeploy: true,
+			wantReasons: []DeploymentReason{{Code: ReasonServiceObsolete, Service: "removed"}},
+		},
+		{
+			name: "kept orphan", running: []string{"app", "sibling", "removed"}, keepOrphans: true,
 			wantReasons: []DeploymentReason{{Code: ReasonNoChanges}}, wantUnchanged: true,
 		},
 		{name: "missing service of an unconfirmed revision", running: []string{"app"}, unconfirmed: true},
@@ -71,6 +80,7 @@ func TestDriftCheckPreDeploy(t *testing.T) {
 				sm.Repository.Revision = revision
 				// Even an explicit force_recreate setting must not trigger a clean drift check.
 				sm.DeployConfig.ForceRecreate = true
+				sm.DeployConfig.RemoveOrphans = !tc.keepOrphans
 
 				if tc.held {
 					sm.SchedulerHolds = &fakeSchedulerHolds{held: map[string]bool{"/" + sm.DeployConfig.Name + "/sibling": true}}
