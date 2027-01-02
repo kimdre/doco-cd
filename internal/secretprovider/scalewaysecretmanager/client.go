@@ -10,6 +10,8 @@ import (
 
 	secret "github.com/scaleway/scaleway-sdk-go/api/secret/v1beta1"
 	"github.com/scaleway/scaleway-sdk-go/scw"
+
+	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
 )
 
 const Name = "scaleway_sm"
@@ -53,7 +55,7 @@ func NewValueProvider(cfg *Config) (*ValueProvider, error) {
 func (p *ValueProvider) GetSecret(ctx context.Context, ref string) (string, error) {
 	path, name, revision, err := parseSecretReference(ref)
 	if err != nil {
-		return "", fmt.Errorf("get secret %q: %w", ref, err)
+		return "", fmt.Errorf("get secret %q: %w", ref, markPermanent(err))
 	}
 
 	version, err := p.client.AccessSecretVersionByPath(&secret.AccessSecretVersionByPathRequest{
@@ -62,7 +64,7 @@ func (p *ValueProvider) GetSecret(ctx context.Context, ref string) (string, erro
 		Revision:   revision,
 	}, scw.WithContext(ctx))
 	if err != nil {
-		return "", fmt.Errorf("get secret %q: %w", ref, err)
+		return "", fmt.Errorf("get secret %q: %w", ref, markPermanent(err))
 	}
 
 	return string(version.Data), nil
@@ -83,7 +85,7 @@ func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recur
 
 	list, err := p.client.ListSecrets(req, scw.WithContext(ctx), scw.WithAllPages())
 	if err != nil {
-		return nil, err
+		return nil, markPermanent(err)
 	}
 
 	prefix := strings.TrimSuffix(folder, "/") + "/"
@@ -101,6 +103,8 @@ func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recur
 			SecretID: s.ID,
 			Revision: latestEnabled,
 		}, scw.WithContext(ctx))
+		// An expired revision can stay the latest enabled one for a while and then fails with a
+		// PreconditionFailedError. It is not skipped, since an older revision can still be enabled.
 		if _, notFound := errors.AsType[*scw.ResourceNotFoundError](err); notFound {
 			slog.Warn("skipping secret without an enabled revision", slog.String("secret", fullName))
 
@@ -108,7 +112,7 @@ func (p *ValueProvider) GetSecretsByPath(ctx context.Context, path string, recur
 		}
 
 		if err != nil {
-			return nil, fmt.Errorf("get secret %q: %w", fullName, err)
+			return nil, fmt.Errorf("get secret %q: %w", fullName, markPermanent(err))
 		}
 
 		out[name] = string(version.Data)
@@ -133,4 +137,28 @@ func parseSecretReference(ref string) (path, name, revision string, err error) {
 	}
 
 	return path, name, revision, nil
+}
+
+// markPermanent marks an error with secrettypes.ErrNotRetryable when another attempt cannot fix it.
+// The retry wrapper matches keywords such as "timeout" in error text, and secret names in these
+// errors must not cause useless retries. Other errors are returned unchanged.
+func markPermanent(err error) error {
+	if !isPermanent(err) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", secrettypes.ErrNotRetryable, err)
+}
+
+// isPermanent reports whether err is an invalid reference or a request that Scaleway rejected.
+// The retry wrapper checks the status code of a scw.ResponseError itself.
+func isPermanent(err error) bool {
+	return errors.Is(err, ErrInvalidSecretReference) ||
+		errors.As(err, new(*scw.InvalidArgumentsError)) ||
+		errors.As(err, new(*scw.DeniedAuthenticationError)) ||
+		errors.As(err, new(*scw.PermissionsDeniedError)) ||
+		errors.As(err, new(*scw.ResourceNotFoundError)) ||
+		errors.As(err, new(*scw.ResourceLockedError)) ||
+		errors.As(err, new(*scw.ResourceExpiredError)) ||
+		errors.As(err, new(*scw.PreconditionFailedError)) // e.g. for a disabled revision
 }

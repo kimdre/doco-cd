@@ -3,12 +3,16 @@ package scalewaysecretmanager
 import (
 	"errors"
 	"maps"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
 
 	secret "github.com/scaleway/scaleway-sdk-go/api/secret/v1beta1"
 	"github.com/scaleway/scaleway-sdk-go/scw"
+
+	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
 )
 
 const testProjectID = "11111111-1111-1111-1111-111111111111"
@@ -163,5 +167,62 @@ func TestValueProviderGetSecretsByPathSkipsSecretsWithoutEnabledRevision(t *test
 	got, err := (&ValueProvider{client: client}).GetSecretsByPath(t.Context(), "/", false)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("GetSecretsByPath() = %v, %v, want no secrets and no error", got, err)
+	}
+}
+
+// The retry wrapper matches keywords such as "timeout" in error text, so permanent errors that
+// contain a secret name like "http-timeout" need the ErrNotRetryable marker.
+func TestValueProviderMarksPermanentErrors(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		err       error
+		permanent bool
+	}{
+		{name: "invalid arguments", err: &scw.InvalidArgumentsError{}, permanent: true},
+		{name: "denied authentication", err: &scw.DeniedAuthenticationError{}, permanent: true},
+		{name: "permissions denied", err: &scw.PermissionsDeniedError{}, permanent: true},
+		{name: "not found", err: &scw.ResourceNotFoundError{}, permanent: true},
+		{name: "locked", err: &scw.ResourceLockedError{}, permanent: true},
+		{name: "expired", err: &scw.ResourceExpiredError{}, permanent: true},
+		{name: "disabled revision", err: &scw.PreconditionFailedError{}, permanent: true},
+		{name: "rate limit", err: &scw.ResponseError{StatusCode: http.StatusTooManyRequests}},
+		{name: "service unavailable", err: &scw.ResponseError{StatusCode: http.StatusServiceUnavailable}},
+		{name: "network error", err: &url.Error{Op: "Get", URL: "https://api.scaleway.com", Err: errors.New("connection refused")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			check := func(call string, err error) {
+				t.Helper()
+
+				if !errors.Is(err, test.err) {
+					t.Fatalf("%s error = %v, want %v", call, err, test.err)
+				}
+
+				if got := errors.Is(err, secrettypes.ErrNotRetryable); got != test.permanent {
+					t.Fatalf("%s error = %v, marked as not retryable = %t, want %t", call, err, got, test.permanent)
+				}
+			}
+
+			secrets := []*secret.Secret{{ID: "one", Path: "/app", Name: "http-timeout"}}
+			provider := &ValueProvider{client: &fakeSecretClient{secrets: secrets, accessErr: test.err}}
+
+			_, err := provider.GetSecret(t.Context(), "/app/http-timeout")
+			check("GetSecret()", err)
+
+			// A secret that is not found is skipped here, see TestValueProviderGetSecretsByPathSkipsSecretsWithoutEnabledRevision.
+			if _, notFound := errors.AsType[*scw.ResourceNotFoundError](test.err); !notFound {
+				_, err = provider.GetSecretsByPath(t.Context(), "/app", false)
+				check("GetSecretsByPath() access", err)
+			}
+
+			provider = &ValueProvider{client: &fakeSecretClient{listErr: test.err}}
+
+			_, err = provider.GetSecretsByPath(t.Context(), "/app/timeout", false)
+			check("GetSecretsByPath() list", err)
+		})
+	}
+
+	_, err := (&ValueProvider{}).GetSecret(t.Context(), "/app/http-timeout:newest")
+	if !errors.Is(err, ErrInvalidSecretReference) || !errors.Is(err, secrettypes.ErrNotRetryable) {
+		t.Fatalf("GetSecret() error = %v, want ErrInvalidSecretReference that is not retryable", err)
 	}
 }
