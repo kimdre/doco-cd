@@ -961,8 +961,9 @@ func (s *swarmRotationStack) deploy(t *testing.T, timestamp, commit, workerComma
     secrets: *secrets
     configs: *configs
     deploy:
+      # Docker can reject the first task while it still removes the network of an earlier stack.
       restart_policy:
-        condition: none
+        condition: on-failure
       update_config:
         failure_action: rollback
         monitor: %s
@@ -1025,6 +1026,27 @@ func (s *swarmRotationStack) services(t *testing.T) map[string]swarmTypes.Servic
 	return result
 }
 
+// waitForWorkerRollback waits until Swarm has rolled back the worker. Until then, Swarm still updates the status of the
+// service, which changes its version.
+func (s *swarmRotationStack) waitForWorkerRollback(t *testing.T) {
+	t.Helper()
+
+	deadline := time.Now().Add(time.Minute)
+
+	for {
+		status := s.services(t)["worker"].UpdateStatus
+		if status != nil && status.State == swarmTypes.UpdateStateRollbackCompleted {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for the rollback of the worker, got %+v", status)
+		}
+
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // objects returns the sorted names of the secrets and configs of the stack.
 func (s *swarmRotationStack) objects(t *testing.T) []string {
 	t.Helper()
@@ -1079,6 +1101,8 @@ func TestSwarmRotationKeepsRollback(t *testing.T) {
 	if err := stack.deploy(t, recordTestNewer, "new", `["false"]`); err == nil {
 		t.Fatal("expected the update of the worker to fail")
 	}
+
+	stack.waitForWorkerRollback(t)
 
 	before := stack.services(t)
 
