@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/docker/cli/cli/command"
@@ -16,6 +17,13 @@ import (
 	"github.com/moby/moby/client/pkg/versions"
 
 	"github.com/kimdre/doco-cd/internal/docker/options"
+)
+
+const (
+	// networkRemoveTimeout limits how long the removal of a network that is still
+	// in use by a task is repeated.
+	networkRemoveTimeout  = 10 * time.Second
+	networkRemoveInterval = 100 * time.Millisecond
 )
 
 // RunRemove is the swarm implementation of docker stack remove.
@@ -133,13 +141,35 @@ func removeNetworks(ctx context.Context, dockerCLI command.Cli, networks []netwo
 
 	for _, nw := range networks {
 		_, _ = fmt.Fprintln(dockerCLI.Out(), "Removing network", nw.Name)
-		if _, err := dockerCLI.Client().NetworkRemove(ctx, nw.ID, client.NetworkRemoveOptions{}); err != nil {
+		if err := removeNetwork(ctx, dockerCLI.Client(), nw.ID); err != nil {
 			hasError = true
 			_, _ = fmt.Fprintf(dockerCLI.Err(), "Failed to remove network %s: %s", nw.ID, err)
 		}
 	}
 
 	return hasError
+}
+
+// removeNetwork removes a network and repeats the removal while a task uses it.
+// Swarm stops the tasks of a removed service in the background and refuses to
+// remove their network until then, for example right after the service was scaled.
+func removeNetwork(ctx context.Context, apiClient client.APIClient, id string) error {
+	deadline := time.Now().Add(networkRemoveTimeout)
+
+	for {
+		_, err := apiClient.NetworkRemove(ctx, id, client.NetworkRemoveOptions{})
+		// Docker has no specific error type for this case. A network that is in
+		// use by a service stays in use, so do not wait for it.
+		if err == nil || !strings.Contains(err.Error(), "is in use by task") || !time.Now().Before(deadline) {
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(networkRemoveInterval):
+		}
+	}
 }
 
 func removeSecrets(ctx context.Context, dockerCli command.Cli, secrets []swarm.Secret) bool {
