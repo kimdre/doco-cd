@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ const (
 func saveTestRecord(t *testing.T, records DeploymentRecords, contextName, stack, timestamp, commit string) {
 	t.Helper()
 
-	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit)); err != nil {
+	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit), false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -78,11 +79,11 @@ func TestDeploymentRecords(t *testing.T) {
 	}
 
 	labels := deployedStackLabels("app", "web", recordTestNewer, "")
-	if err = records.save(recordTestRepository, "", "app", labels); err == nil {
+	if err = records.save(recordTestRepository, "", "app", labels, false); err == nil {
 		t.Error("save() without a revision must fail")
 	}
 
-	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels); err != nil {
+	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels, false); err != nil {
 		t.Errorf("save() without a data mount = %v", err)
 	}
 }
@@ -241,7 +242,7 @@ func TestConfirmDeploymentComparesComposeHash(t *testing.T) {
 			t.Parallel()
 
 			records := NewDeploymentRecords(t.TempDir())
-			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old")); err != nil {
+			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old"), false); err != nil {
 				t.Fatal(err)
 			}
 
@@ -325,6 +326,111 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 		if _, ok := records.load(contextName, "gone"); ok != want {
 			t.Errorf("record of the removed stack in context %q exists = %t, want %t", contextName, ok, want)
 		}
+	}
+}
+
+// A stack whose services are all scaled to zero never has containers, so only its record describes the deployment.
+func TestListDeployedStacksWithoutContainers(t *testing.T) {
+	t.Parallel()
+
+	service := func(name string, scale int, extra ...string) types.ServiceConfig {
+		return types.ServiceConfig{
+			Name: name, Scale: &scale, CustomLabels: deployedStackLabels("app", name, recordTestNewer, "new", extra...),
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		services []types.ServiceConfig
+		swarm    bool
+		want     bool
+	}{
+		{name: "all services are scaled to zero", services: []types.ServiceConfig{service("web", 0), service("db", 0)}, want: true},
+		{name: "containers were removed", services: []types.ServiceConfig{service("web", 1)}},
+		{name: "containers of one service were removed", services: []types.ServiceConfig{service("web", 0), service("db", 1)}},
+		{
+			name:     "scheduled job is scaled to zero",
+			services: []types.ServiceConfig{service("web", 0, DocoCDJobLabels.JobSchedule, "@daily")},
+		},
+		// In Swarm mode, the services must be created even if they have no replicas.
+		{name: "context uses Swarm mode", services: []types.ServiceConfig{service("web", 0)}, swarm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dataMountPath := t.TempDir()
+			project := &types.Project{Name: "app", Services: types.Services{}}
+
+			for _, svc := range tc.services {
+				project.Services[svc.Name] = svc
+			}
+
+			recordDeployment(runtimeDeployRequest{
+				request: DeployRequest{
+					RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
+					ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
+				},
+				project: project, stackLog: slog.New(slog.DiscardHandler),
+			})
+
+			records := NewDeploymentRecords(dataMountPath)
+			if _, ok := records.load("", "app"); !ok {
+				t.Fatal("the deployment was not recorded")
+			}
+
+			cli := newDeployedStacksTestCli(t, nil, nil)
+
+			// The second pass is another restart without a deployment in between.
+			for range 2 {
+				stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: tc.swarm}, records)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if _, ok := records.load("", "app"); ok != tc.want {
+					t.Errorf("record exists = %t, want %t", ok, tc.want)
+				}
+
+				if got := len(stacks) == 1 && stacks[0].Name == "app" && stacks[0].CommitSHA == "new"; got != tc.want {
+					t.Errorf("stacks = %+v, want the recorded stack = %t", stacks, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDeploymentRecordNoContainers(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	labels := deployedStackLabels("app", "web", recordTestNewer, "new")
+
+	save := func(noContainers bool) string {
+		t.Helper()
+
+		if err := records.save(recordTestRepository, "", "app", labels, noContainers); err != nil {
+			t.Fatal(err)
+		}
+
+		content, err := os.ReadFile(records.path("", "app"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if record, ok := records.load("", "app"); !ok || record.NoContainers != noContainers || record.Version != 1 {
+			t.Fatalf("record = %+v, %t, want version 1 with no containers = %t", record, ok, noContainers)
+		}
+
+		return string(content)
+	}
+
+	if content := save(true); !strings.Contains(content, `"no_containers":true`) {
+		t.Errorf("record = %s, want the no_containers field", content)
+	}
+
+	// A record of a stack with containers has the same content as in versions without the field.
+	if content := save(false); strings.Contains(content, "no_containers") {
+		t.Errorf("record = %s, want no no_containers field", content)
 	}
 }
 
@@ -436,7 +542,7 @@ func TestRemoveUnchangedDeploymentRecord(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"))
+	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"), false)
 
 	if err = errors.Join(err, unix.Flock(int(lockFile.Fd()), unix.LOCK_UN), <-done); err != nil {
 		t.Fatal(err)
@@ -472,7 +578,7 @@ func TestDeploymentRecordsRequireLock(t *testing.T) {
 
 	for name, change := range map[string]func(DeploymentRecords, map[string]string) error{
 		"save": func(r DeploymentRecords, labels map[string]string) error {
-			return r.save(recordTestRepository, "", "app", labels)
+			return r.save(recordTestRepository, "", "app", labels, false)
 		},
 		"confirm": func(r DeploymentRecords, labels map[string]string) error {
 			return r.ConfirmDeployment(recordTestRepository, "", "app", LatestServiceStatus{
@@ -651,7 +757,7 @@ func TestSelfUpdateRestoresStatusOfDeploymentRepository(t *testing.T) {
 
 			records := NewDeploymentRecords(t.TempDir())
 			if tc.recorded != "" {
-				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old")); err != nil {
+				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old"), false); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,7 +136,7 @@ func (r *Recovery) Register(ctx context.Context) <-chan struct{} {
 
 // register skips a stack that cannot be recovered, so a problem with one stack does not affect the others.
 func (r *Recovery) register(ctx context.Context) {
-	deployed := r.deployedStacks(ctx)
+	deployed := restoreStacksWithoutContainers(r.deployedStacks(ctx))
 	if len(deployed) == 0 {
 		return
 	}
@@ -178,6 +179,19 @@ func (r *Recovery) register(ctx context.Context) {
 
 	r.log.Info("recovered reconciliation state of deployed stacks",
 		slog.Int64("recovered", recovered.Load()), slog.Int("deployed", len(deployed)))
+}
+
+// restoreStacksWithoutContainers restores the deploy status of the stacks that have no containers because all their
+// services are scaled to zero, so that the next run does not deploy them again. It returns the other stacks.
+// Stacks without containers need no reconciliation, and their source files can already be removed.
+func restoreStacksWithoutContainers(stacks []docker.DeployedStack) []docker.DeployedStack {
+	return slices.DeleteFunc(stacks, func(stack docker.DeployedStack) bool {
+		if stack.NoContainers {
+			stack.RestoreDeployStatus()
+		}
+
+		return stack.NoContainers
+	})
 }
 
 // Activate waits for registration and scheduler holds. Only startup polls may time out.

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
 
 	"github.com/kimdre/doco-cd/internal/filesystem"
@@ -66,6 +67,9 @@ type DeploymentRecord struct {
 	// Repository is the repository key of the deploy status cache.
 	Repository string            `json:"repository"`
 	Labels     map[string]string `json:"labels"`
+	// NoContainers is set if the deployment creates no containers, because all services are scaled to zero.
+	// Then a missing container does not mean that the stack was removed. Versions without this field ignore it.
+	NoContainers bool `json:"no_containers,omitempty"`
 }
 
 func (r DeploymentRecord) timestamp() time.Time {
@@ -121,7 +125,7 @@ func (r DeploymentRecords) path(contextName, stack string) string {
 
 // save replaces the record of a stack with the deployment that labels describe. If it cannot store the new record, it
 // removes the previous one, which does not describe this deployment.
-func (r DeploymentRecords) save(repository, contextName, stack string, labels map[string]string) error {
+func (r DeploymentRecords) save(repository, contextName, stack string, labels map[string]string, noContainers bool) error {
 	if !r.enabled() {
 		return nil
 	}
@@ -132,20 +136,21 @@ func (r DeploymentRecords) save(repository, contextName, stack string, labels ma
 	}
 	defer unlock()
 
-	if err = r.saveLocked(repository, contextName, stack, labels); err != nil {
+	if err = r.saveLocked(repository, contextName, stack, labels, noContainers); err != nil {
 		return errors.Join(err, r.removeLocked(contextName, stack))
 	}
 
 	return nil
 }
 
-func (r DeploymentRecords) saveLocked(repository, contextName, stack string, labels map[string]string) error {
+func (r DeploymentRecords) saveLocked(repository, contextName, stack string, labels map[string]string, noContainers bool) error {
 	record := DeploymentRecord{
-		Version:    deploymentRecordVersion,
-		Context:    NormalizeContextName(contextName),
-		Stack:      stack,
-		Repository: repository,
-		Labels:     make(map[string]string, len(deploymentRecordLabels)),
+		Version:      deploymentRecordVersion,
+		Context:      NormalizeContextName(contextName),
+		Stack:        stack,
+		Repository:   repository,
+		Labels:       make(map[string]string, len(deploymentRecordLabels)),
+		NoContainers: noContainers,
 	}
 
 	for _, key := range deploymentRecordLabels {
@@ -354,10 +359,22 @@ func recordDeployment(req runtimeDeployRequest) {
 	}
 
 	err := records.save(deploymentStateRepositoryKey(req.request), deployConfig.Context, deployConfig.Name,
-		req.project.Services[services[0]].CustomLabels)
+		req.project.Services[services[0]].CustomLabels, createsNoContainers(req.project))
 	if err != nil {
 		req.stackLog.Warn("failed to store the deployed revision, after a restart reconciliation can use an older one", logger.ErrAttr(err))
 	}
+}
+
+// createsNoContainers reports whether all services of the project are scaled to zero. Scheduled jobs do not count as
+// scaled to zero, because the scheduler needs their containers.
+func createsNoContainers(project *types.Project) bool {
+	for _, svc := range project.Services {
+		if !isScaledToZero(svc) || hasJobLabels(svc) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // ConfirmDeployment updates the record of a Compose stack that a deployment run found unchanged. This adds the record
@@ -398,7 +415,8 @@ func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack stri
 		return nil
 	}
 
-	return r.saveLocked(repository, contextName, stack, labels)
+	// The labels come from containers, so the stack has some.
+	return r.saveLocked(repository, contextName, stack, labels, false)
 }
 
 // SaveSelfUpdate stores the deployment that a self-update completed. The process that started it stops before it can
@@ -422,7 +440,7 @@ func (r DeploymentRecords) SaveSelfUpdate(update selfupdate.Record) error {
 		return nil
 	}
 
-	return r.saveLocked(r.SelfUpdateRepository(update), update.Context, stack, update.Labels)
+	return r.saveLocked(r.SelfUpdateRepository(update), update.Context, stack, update.Labels, false)
 }
 
 // SelfUpdateRepository returns the repository key of the deploy status cache for a stack that a self-update deployed.

@@ -51,6 +51,9 @@ type DeployedStack struct {
 	// Confirmed is set if CommitSHA is known to be the last deployed revision. Otherwise, it comes from the labels of
 	// Compose containers, which can be older, see DeploymentRecord.
 	Confirmed bool
+	// NoContainers is set if the stack has no containers because all its services are scaled to zero. Only its deployment
+	// record describes it, and there is nothing to reconcile.
+	NoContainers bool
 
 	// record is the deployment record that confirmed the revision.
 	record         *DeploymentRecord
@@ -75,7 +78,8 @@ type DeployedStackSource struct {
 
 // ListDeployedStacks returns the stacks that doco-cd deployed to one Docker context.
 // A Swarm manager can also run Compose projects, so both kinds are listed there.
-// It removes the deployment records of stacks that no longer have containers.
+// It removes the deployment records of stacks that no longer have containers, unless all their services are scaled to
+// zero.
 func ListDeployedStacks(ctx context.Context, contextClient ContextClient, records DeploymentRecords) ([]DeployedStack, error) {
 	// List the records first. A stack that is deployed for the first time in the meantime then keeps its record.
 	recorded, err := records.List(contextClient.Name)
@@ -133,7 +137,7 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 	}
 
 	for _, record := range recorded {
-		if collector.applyRecord(record) {
+		if collector.applyRecord(record) || collector.addWithoutContainers(record) {
 			continue
 		}
 
@@ -198,6 +202,28 @@ func (c *deployedStackCollector) applyRecord(record DeploymentRecord) bool {
 	stack.Confirmed = true
 	stack.record = &record
 	c.stacks[key] = stack
+
+	return true
+}
+
+// addWithoutContainers adds a stack that has no containers because its deployment creates none. It returns false if the
+// containers of the stack were removed. It also returns false if the context uses Swarm mode, because the next
+// deployment can then have to create Swarm services without replicas.
+func (c *deployedStackCollector) addWithoutContainers(record DeploymentRecord) bool {
+	if !record.NoContainers || c.swarmAvailable {
+		return false
+	}
+
+	ref, err := composeScheduledServiceRefFromLabels(record.Labels)
+	if err != nil {
+		return false
+	}
+
+	stack := c.newStack(record.Labels, ref, false)
+	stack.Confirmed = true
+	stack.NoContainers = true
+	stack.record = &record
+	c.stacks[deployedStackKey(stack.Name, false)] = stack
 
 	return true
 }

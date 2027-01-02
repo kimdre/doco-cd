@@ -137,6 +137,30 @@ func TestRecoveryRegisterSkipsFailures(t *testing.T) {
 	}
 }
 
+// A stack without containers has nothing to reconcile, and its source files can already be removed.
+func TestRecoveryRegisterSkipsStacksWithoutContainers(t *testing.T) {
+	t.Parallel()
+
+	recovery, jobs := newTestRecovery(t, nil, fakeContextLister{names: []string{""}})
+
+	recovery.listStacks = func(context.Context, docker.ContextClient) ([]docker.DeployedStack, error) {
+		return []docker.DeployedStack{{Name: "parked", SourceURL: recoveryTestURL, Confirmed: true, NoContainers: true}}, nil
+	}
+	recovery.loadSource = func(_ context.Context, stack docker.DeployedStack, _ []*deploy.Config,
+		_ docker.ScheduledComposeOptions,
+	) (docker.DeployedStackSource, error) {
+		t.Errorf("loaded the source of %s", stack.Name)
+
+		return docker.DeployedStackSource{}, errors.New("no artifact")
+	}
+
+	<-recovery.Register(t.Context())
+
+	if len(jobs.stacks) != 0 {
+		t.Fatalf("recovered %+v, want no stack", jobs.stacks)
+	}
+}
+
 func TestRecoveryDeployRequest(t *testing.T) {
 	t.Parallel()
 
