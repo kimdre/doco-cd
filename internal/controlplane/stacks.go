@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/docker/cli/cli/command"
 	dockerswarmtypes "github.com/moby/moby/api/types/swarm"
@@ -104,28 +105,47 @@ func RunStackAction(
 		return nil, fmt.Errorf("%w: %s", restapi.ErrInvalidAction, action)
 	}
 
-	var services []dockerswarmtypes.Service
+	results, scaled, err := changeStackServices(ctx, dockerCLI, contextName, stack, action, service, replicas, log)
+	if err != nil || !wait {
+		return results, err
+	}
 
-	withLock := func(run func() error) error {
-		stackLock, err := lockStackForAction(ctx, log, contextName, stack, "stack action "+action)
-		if err != nil {
-			return err
+	// The stack is unlocked now, because a service that never converges must not block the deployment that fixes it.
+	for _, svc := range scaled {
+		if err := swarm.WaitOnService(ctx, dockerCLI, svc.Spec.Name, svc.ID); err != nil {
+			results = slices.DeleteFunc(results, func(result StackActionResult) bool { return result.Service == svc.Spec.Name })
+
+			return results, &StackServiceActionError{Service: svc.Spec.Name, Cause: err}
 		}
-		defer stackLock.Release()
-
-		return run()
 	}
 
-	// A deployment that the action waited for can change the services of the stack.
-	if err := withLock(func() (err error) {
-		services, err = GetStackServices(ctx, dockerCLI, stack)
+	return results, nil
+}
 
-		return err
-	}); err != nil {
-		return nil, err
+// changeStackServices applies an action to the matching services of a stack and returns the scaled ones.
+// It looks up and changes the services under one lock, so no deployment can replace them in between.
+func changeStackServices(
+	ctx context.Context,
+	dockerCLI command.Cli,
+	contextName string,
+	stack string,
+	action string,
+	service string,
+	replicas int,
+	log *slog.Logger,
+) (results []StackActionResult, scaled []dockerswarmtypes.Service, err error) {
+	stackLock, err := lockStackForAction(ctx, log, contextName, stack, "stack action "+action)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer stackLock.Release()
+
+	services, err := GetStackServices(ctx, dockerCLI, stack)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	results := make([]StackActionResult, 0, len(services))
+	results = make([]StackActionResult, 0, len(services))
 	matched := false
 	succeeded := false
 
@@ -150,12 +170,9 @@ func RunStackAction(
 		case "scale":
 			log.Info("scaling service", slog.String("service", svcName), slog.String("service_id", svc.ID), slog.Int("replicas", replicas))
 
-			err = withLock(func() error {
-				return swarm.ScaleService(ctx, dockerCLI, svcName, uint64(replicas), false, false) // #nosec G115 -- replicas is validated as non-negative above.
-			})
-			// A service that never converges must not block the deployment that fixes it.
-			if err == nil && wait {
-				err = swarm.WaitOnService(ctx, dockerCLI, svcName, svc.ID)
+			err = swarm.ScaleService(ctx, dockerCLI, svcName, uint64(replicas), false, false) // #nosec G115 -- RunStackAction validates that replicas is non-negative.
+			if err == nil {
+				scaled = append(scaled, svc)
 			}
 
 			if errors.Is(err, swarm.ErrNotReplicatedService) {
@@ -170,9 +187,7 @@ func RunStackAction(
 			} else {
 				log.Info("restarting service", slog.String("service", svcName), slog.String("service_id", svc.ID))
 
-				err = withLock(func() error {
-					return docker.RestartService(ctx, dockerCLI.Client(), svcName)
-				})
+				err = docker.RestartService(ctx, dockerCLI.Client(), svcName)
 				if errors.Is(err, docker.ErrJobServiceRestartNotSupported) {
 					result.Status = "skipped"
 					result.Reason = docker.ErrJobServiceRestartNotSupported.Error()
@@ -181,9 +196,7 @@ func RunStackAction(
 		case "run":
 			log.Info("retriggering job service", slog.String("service", svcName), slog.String("service_id", svc.ID))
 
-			err = withLock(func() error {
-				return docker.RerunJobService(ctx, dockerCLI.Client(), svcName)
-			})
+			err = docker.RerunJobService(ctx, dockerCLI.Client(), svcName)
 			if errors.Is(err, docker.ErrNotAJobService) {
 				result.Status = "skipped"
 				result.Reason = docker.ErrNotAJobService.Error()
@@ -191,7 +204,7 @@ func RunStackAction(
 		}
 
 		if err != nil && result.Status != "skipped" {
-			return results, &StackServiceActionError{Service: svcName, Cause: err}
+			return results, scaled, &StackServiceActionError{Service: svcName, Cause: err}
 		}
 
 		if result.Status == "skipped" {
@@ -206,14 +219,14 @@ func RunStackAction(
 	}
 
 	if !matched {
-		return results, &StackServiceNotFoundError{Service: fullServiceName}
+		return results, scaled, &StackServiceNotFoundError{Service: fullServiceName}
 	}
 
 	if !succeeded {
-		return results, ErrNoApplicableStackServices
+		return results, scaled, ErrNoApplicableStackServices
 	}
 
-	return results, nil
+	return results, scaled, nil
 }
 
 // RemoveStack removes all resources belonging to a Swarm stack.

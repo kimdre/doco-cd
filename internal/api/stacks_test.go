@@ -1,20 +1,25 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	dockerswarmtypes "github.com/moby/moby/api/types/swarm"
 
 	"github.com/kimdre/doco-cd/internal/config/app"
 
 	"github.com/kimdre/doco-cd/internal/docker"
+	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
 	restAPI "github.com/kimdre/doco-cd/internal/restapi"
+	"github.com/kimdre/doco-cd/internal/test"
 )
 
 func TestStackActionApiHandlerValidationPrecedence(t *testing.T) {
@@ -87,19 +92,95 @@ func TestStackActionApiHandlerIgnoresWaitForNonScaleActions(t *testing.T) {
 
 func TestStackActionApiHandlerLooksUpStackBeforeValidation(t *testing.T) {
 	h := newStackActionRESTTestHandler(t, nil, nil)
-	rr := httptest.NewRecorder()
+	stack := test.ConvertTestName(t.Name())
 
 	mux := http.NewServeMux()
 	if _, err := RegisterRoutes(mux, h, Mounts{}); err != nil {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, APIPath+"/stack/missing/restart", nil)
-	req.Header.Set(restAPI.KeyHeader, h.appConfig.APIKeys[0].Key)
-	mux.ServeHTTP(rr, req)
+	// An invalid request must not wait for a deployment.
+	key := lock.StackKey("", stack)
 
-	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "stack not found: missing") {
-		t.Fatalf("response = %d %s, want stack lookup 404", rr.Code, rr.Body.String())
+	lock.LockStack(key)
+	defer lock.UnlockStack(key)
+
+	for _, testCase := range []struct {
+		method string
+		action string
+	}{
+		{method: http.MethodGet, action: "restart"},
+		{method: http.MethodPost, action: "scale"},
+		{method: http.MethodPost, action: "scale?replicas=-1"},
+		{method: http.MethodPost, action: "scale?replicas=invalid"},
+		{method: http.MethodPost, action: "scale?replicas=1&wait=invalid"},
+	} {
+		t.Run(testCase.method+" "+testCase.action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(ctx, testCase.method, APIPath+"/stack/"+stack+"/"+testCase.action, nil)
+			req.Header.Set(restAPI.KeyHeader, h.appConfig.APIKeys[0].Key)
+			mux.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "stack not found: "+stack) {
+				t.Fatalf("response = %d %s, want stack lookup 404", rr.Code, rr.Body.String())
+			}
+		})
+	}
+}
+
+// TestStackActionApiHandlerWaitsForDeployment calls an action while the first deployment of the stack
+// has not created a service yet.
+func TestStackActionApiHandlerWaitsForDeployment(t *testing.T) {
+	stack := test.ConvertTestName(t.Name())
+	service := dockerswarmtypes.Service{ID: "web-id", Spec: dockerswarmtypes.ServiceSpec{
+		Annotations: dockerswarmtypes.Annotations{Name: stack + "_web"},
+		Mode:        dockerswarmtypes.ServiceMode{Replicated: &dockerswarmtypes.ReplicatedService{}},
+	}}
+
+	for _, testCase := range []struct {
+		name       string
+		deployed   bool
+		wantStatus int
+		contains   string
+	}{
+		{name: "deployment creates the stack", deployed: true, wantStatus: http.StatusOK, contains: "stack restarted: " + stack},
+		{name: "deployment fails", wantStatus: http.StatusNotFound, contains: "stack not found: " + stack},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var deployed atomic.Bool
+
+			h := newChangingStackRESTTestHandler(t, func() []dockerswarmtypes.Service {
+				if deployed.Load() {
+					return []dockerswarmtypes.Service{service}
+				}
+
+				return []dockerswarmtypes.Service{}
+			})
+			key := lock.StackKey("", stack)
+
+			lock.LockStack(key)
+
+			response := make(chan *httptest.ResponseRecorder, 1)
+
+			go func() { response <- callStackActionREST(t, h, "/stack/"+stack+"/restart") }()
+
+			select {
+			case rr := <-response:
+				lock.UnlockStack(key)
+				t.Fatalf("response during the deployment = %d %s, want the request to wait", rr.Code, rr.Body.String())
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			deployed.Store(testCase.deployed)
+			lock.UnlockStack(key)
+
+			if rr := <-response; rr.Code != testCase.wantStatus || !strings.Contains(rr.Body.String(), testCase.contains) {
+				t.Fatalf("response = %d %s, want %d containing %q", rr.Code, rr.Body.String(), testCase.wantStatus, testCase.contains)
+			}
+		})
 	}
 }
 
@@ -257,15 +338,22 @@ func TestRegisteredStackActionRoutes(t *testing.T) {
 func newStackActionRESTSuccessTestHandler(t *testing.T, services []dockerswarmtypes.Service) *Handler {
 	t.Helper()
 
+	return newChangingStackRESTTestHandler(t, func() []dockerswarmtypes.Service { return services })
+}
+
+// newChangingStackRESTTestHandler is newStackActionRESTSuccessTestHandler for services that change during the test.
+func newChangingStackRESTTestHandler(t *testing.T, services func() []dockerswarmtypes.Service) *Handler {
+	t.Helper()
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/services"):
-			_ = json.NewEncoder(w).Encode(services)
+			_ = json.NewEncoder(w).Encode(services())
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/services/"):
 			serviceName := path.Base(r.URL.Path)
-			for _, service := range services {
+			for _, service := range services() {
 				if service.Spec.Name == serviceName || service.ID == serviceName {
 					_ = json.NewEncoder(w).Encode(service)
 

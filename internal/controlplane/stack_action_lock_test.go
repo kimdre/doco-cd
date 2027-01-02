@@ -30,6 +30,8 @@ type stackActionClient struct {
 	services []swarmTypes.Service
 	// onTaskList runs while a scale action waits for its service.
 	onTaskList func()
+	// onServiceList runs when an action looks up the services of the stack.
+	onServiceList func()
 }
 
 func (c *stackActionClient) record(call string) {
@@ -49,11 +51,21 @@ func (c *stackActionClient) recorded() []string {
 func (c *stackActionClient) ServiceList(context.Context, client.ServiceListOptions) (client.ServiceListResult, error) {
 	c.record("list services")
 
+	if c.onServiceList != nil {
+		c.onServiceList()
+	}
+
 	return client.ServiceListResult{Items: c.services}, nil
 }
 
-func (c *stackActionClient) ServiceInspect(context.Context, string, client.ServiceInspectOptions) (client.ServiceInspectResult, error) {
-	return client.ServiceInspectResult{Service: c.services[0]}, nil
+func (c *stackActionClient) ServiceInspect(_ context.Context, service string, _ client.ServiceInspectOptions) (client.ServiceInspectResult, error) {
+	for _, candidate := range c.services {
+		if candidate.ID == service || candidate.Spec.Name == service {
+			return client.ServiceInspectResult{Service: candidate}, nil
+		}
+	}
+
+	return client.ServiceInspectResult{}, errStackActionDocker
 }
 
 func (c *stackActionClient) ServiceUpdate(context.Context, string, client.ServiceUpdateOptions) (client.ServiceUpdateResult, error) {
@@ -219,5 +231,83 @@ func TestScaleReleasesStackLockWhileWaiting(t *testing.T) {
 
 	if !waited {
 		t.Error("expected the action to wait for the service")
+	}
+}
+
+// A deployment that runs between the lookup and the changes could replace the services of the stack.
+func TestStackActionKeepsStackLockUntilAllServicesChanged(t *testing.T) {
+	t.Parallel()
+
+	replicated := swarmTypes.ServiceMode{Replicated: &swarmTypes.ReplicatedService{}}
+
+	for _, tc := range []struct {
+		action string
+		mode   swarmTypes.ServiceMode
+	}{
+		{action: "scale", mode: replicated},
+		{action: "restart", mode: replicated},
+		{action: "run", mode: swarmTypes.ServiceMode{ReplicatedJob: &swarmTypes.ReplicatedJob{}}},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			t.Parallel()
+
+			stack := "stack-" + uuid.NewString()
+			apiClient, cli := newStackActionCLI(stack, tc.mode)
+
+			second := apiClient.services[0]
+			second.ID, second.Spec.Name = "api", stack+"_api"
+			apiClient.services = append(apiClient.services, second)
+
+			deployed := make(chan struct{})
+			apiClient.onServiceList = func() {
+				go func() {
+					defer close(deployed)
+
+					lock.LockStack(stack)
+					apiClient.record("deploy")
+					lock.UnlockStack(stack)
+				}()
+
+				// Let the deployment wait for the lock.
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			if _, err := RunStackAction(t.Context(), cli, "", stack, tc.action, "", 2, false, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatal(err)
+			}
+
+			<-deployed
+
+			want := []string{"list services", "update service", "update service", "deploy"}
+			if calls := apiClient.recorded(); !slices.Equal(calls, want) {
+				t.Errorf("calls = %v, want %v", calls, want)
+			}
+		})
+	}
+}
+
+// A service that does not converge must not hide the services that the action also changed.
+func TestScaleReportsServicesIfOneDoesNotConverge(t *testing.T) {
+	t.Parallel()
+
+	stack := "stack-" + uuid.NewString()
+	apiClient, cli := newStackActionCLI(stack, swarmTypes.ServiceMode{Replicated: &swarmTypes.ReplicatedService{}})
+
+	second := apiClient.services[0]
+	second.ID, second.Spec.Name = "api", stack+"_api"
+	apiClient.services = append(apiClient.services, second)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	apiClient.onTaskList = cancel
+
+	results, err := RunStackAction(ctx, cli, "", stack, "scale", "", 2, true, slog.New(slog.DiscardHandler))
+	if actionErr, ok := errors.AsType[*StackServiceActionError](err); !ok || actionErr.Service != stack+"_web" {
+		t.Errorf("error = %v, want the service that did not converge", err)
+	}
+
+	if want := []StackActionResult{{Service: stack + "_api", Status: "ok"}}; !slices.Equal(results, want) {
+		t.Errorf("results = %+v, want %+v", results, want)
 	}
 }

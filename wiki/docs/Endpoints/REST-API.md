@@ -519,6 +519,8 @@ validated as a boolean. Invalid values return `400 Bad Request`.
 `scale`, `restart`, `run`, and `DELETE` requests wait until a running deployment or
 [scheduled job](../Advanced/Job-Scheduling.md) of the stack is finished. If the client
 disconnects while the request waits, doco-cd makes no further changes to the stack.
+A `scale` request with `wait` changes all selected services first and then waits for them. Deployments are not
+blocked during that wait.
 
 !!! warning
     A scheduled job must not call these endpoints for its own stack or project. The request waits for the
