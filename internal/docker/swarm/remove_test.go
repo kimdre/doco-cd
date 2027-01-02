@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
@@ -52,4 +53,60 @@ func TestWaitOnTasks(t *testing.T) {
 			})
 		})
 	}
+}
+
+type removeNetworkClient struct {
+	client.APIClient
+	errs  []error
+	calls int
+}
+
+func (c *removeNetworkClient) NetworkRemove(context.Context, string, client.NetworkRemoveOptions) (client.NetworkRemoveResult, error) {
+	c.calls++
+
+	return client.NetworkRemoveResult{}, c.errs[min(c.calls, len(c.errs))-1]
+}
+
+func TestRemoveNetwork(t *testing.T) {
+	t.Parallel()
+
+	usedByTask := errors.New("rpc error: code = FailedPrecondition desc = network net is in use by task task-id")
+	usedByService := errors.New("rpc error: code = FailedPrecondition desc = network net is in use by service service-id")
+
+	for _, tt := range []struct {
+		name      string
+		errs      []error
+		wantErr   error
+		wantCalls int
+		wantTime  time.Duration
+	}{
+		{name: "removed at once", errs: []error{nil}, wantCalls: 1},
+		{name: "task is released", errs: []error{usedByTask, usedByTask, nil}, wantCalls: 3, wantTime: 2 * networkRemoveInterval},
+		{name: "task is never released", errs: []error{usedByTask}, wantErr: usedByTask, wantCalls: 101, wantTime: networkRemoveTimeout},
+		{name: "other service uses the network", errs: []error{usedByService}, wantErr: usedByService, wantCalls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				apiClient := &removeNetworkClient{errs: tt.errs}
+				start := time.Now()
+
+				assert.ErrorIs(t, removeNetwork(t.Context(), apiClient, "net"), tt.wantErr)
+				assert.Equal(t, apiClient.calls, tt.wantCalls)
+				assert.Equal(t, time.Since(start), tt.wantTime)
+			})
+		})
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := removeNetwork(ctx, &removeNetworkClient{errs: []error{usedByTask}}, "net")
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.ErrorIs(t, err, usedByTask)
+	})
 }
