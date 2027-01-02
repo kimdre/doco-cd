@@ -349,6 +349,9 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 	networks := types.Networks{"default": {Name: "app_default"}, "proxy": {Name: "proxy", External: true}}
 	volumes := types.Volumes{"data": {Name: "app_data"}, "cache": {Name: "app_cache"}, "nas": {Name: "nas", External: true}}
 	created := ComposeResources{Networks: []string{"app_default"}, Volumes: []string{"app_cache", "app_data"}}
+	incompleteVolumes := func(resources ComposeResources) command.Cli {
+		return deployedStacksTestCli{client: incompleteVolumesClient{newDeployedStacksTestCli(t, nil, nil, resources).Client()}}
+	}
 	swarmService := swarm.Service{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{
 		Labels: deployedStackLabels("app", "", recordTestNewer, "swarm"),
 	}}}
@@ -384,6 +387,18 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 				Networks: append([]string{"bridge"}, created.Networks...), Volumes: append([]string{"other"}, created.Volumes...),
 			}),
 			wantRecord: true, wantStack: true,
+		},
+		{
+			name: "volume is missing in an incomplete list", services: parked,
+			restarted: incompleteVolumes(ComposeResources{Networks: created.Networks, Volumes: []string{"app_data"}}), wantRecord: true,
+		},
+		{
+			name: "all volumes are in an incomplete list", services: parked,
+			restarted: incompleteVolumes(created), wantRecord: true, wantStack: true,
+		},
+		{
+			name: "network was removed and the volume list is incomplete", services: parked,
+			restarted: incompleteVolumes(ComposeResources{Volumes: created.Volumes}),
 		},
 		{
 			name: "networks and volumes are unknown", services: parked,
@@ -449,6 +464,18 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// incompleteVolumesClient lists volumes like a daemon with a volume driver that does not respond.
+type incompleteVolumesClient struct {
+	client.APIClient
+}
+
+func (c incompleteVolumesClient) VolumeList(ctx context.Context, options client.VolumeListOptions) (client.VolumeListResult, error) {
+	result, err := c.APIClient.VolumeList(ctx, options)
+	result.Warnings = append(result.Warnings, "driver does not respond")
+
+	return result, err
 }
 
 // listCountingClient counts how often the networks and volumes are listed.

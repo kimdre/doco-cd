@@ -146,6 +146,11 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 				logger.ErrAttr(err))
 		}
 
+		if len(existing.volumeWarnings) > 0 {
+			slog.Default().Warn("the list of volumes is incomplete, stacks without containers are deployed again if one of their volumes is not listed",
+				slog.Any("warnings", existing.volumeWarnings))
+		}
+
 		return existing, err
 	})
 
@@ -160,7 +165,13 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 				continue
 			}
 
-			if existing.contains(*record.WithoutContainers) && collector.addWithoutContainers(record) {
+			hasNetworks, hasVolumes := existing.contain(*record.WithoutContainers)
+			if hasNetworks && hasVolumes && collector.addWithoutContainers(record) {
+				continue
+			}
+
+			// A volume that is not in an incomplete list can still exist.
+			if hasNetworks && !hasVolumes && len(existing.volumeWarnings) > 0 {
 				continue
 			}
 		}
@@ -258,6 +269,8 @@ func (c *deployedStackCollector) addWithoutContainers(record DeploymentRecord) b
 // existingResources are the names of all networks and volumes of a Docker context.
 type existingResources struct {
 	networks, volumes set.Set[string]
+	// volumeWarnings is set if Docker could not list all volumes, for example because a volume driver does not respond.
+	volumeWarnings []string
 }
 
 func listExistingResources(ctx context.Context, apiClient client.APIClient) (existingResources, error) {
@@ -271,7 +284,7 @@ func listExistingResources(ctx context.Context, apiClient client.APIClient) (exi
 		return existingResources{}, fmt.Errorf("list volumes: %w", err)
 	}
 
-	existing := existingResources{networks: set.New[string](), volumes: set.New[string]()}
+	existing := existingResources{networks: set.New[string](), volumes: set.New[string](), volumeWarnings: volumes.Warnings}
 
 	for _, network := range networks.Items {
 		existing.networks.Add(network.Name)
@@ -284,20 +297,13 @@ func listExistingResources(ctx context.Context, apiClient client.APIClient) (exi
 	return existing, nil
 }
 
-func (r existingResources) contains(resources ComposeResources) bool {
-	for _, name := range resources.Networks {
-		if !r.networks.Contains(name) {
-			return false
-		}
+// contain reports whether all networks and whether all volumes of a stack exist.
+func (r existingResources) contain(resources ComposeResources) (networks, volumes bool) {
+	missing := func(existing set.Set[string]) func(string) bool {
+		return func(name string) bool { return !existing.Contains(name) }
 	}
 
-	for _, name := range resources.Volumes {
-		if !r.volumes.Contains(name) {
-			return false
-		}
-	}
-
-	return true
+	return !slices.ContainsFunc(resources.Networks, missing(r.networks)), !slices.ContainsFunc(resources.Volumes, missing(r.volumes))
 }
 
 func deployedStackKey(name string, swarmMode bool) string {
