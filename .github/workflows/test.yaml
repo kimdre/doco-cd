@@ -120,7 +120,10 @@ jobs:
       - name: Enable Swarm mode
         if: matrix.mode == 'swarm'
         run: docker swarm init
-      - run: go test -ldflags="$BW_SDK_BUILD_FLAGS" -v -coverprofile=coverage-${{ matrix.mode }}.out -covermode=atomic -timeout 20m ./...
+      # Go does not know whether the daemon runs in Swarm mode, so without
+      # -count=1 the swarm leg would reuse cached standalone results, in which
+      # the Swarm tests are skipped.
+      - run: go test -ldflags="$BW_SDK_BUILD_FLAGS" ${{ matrix.mode == 'swarm' && '-count=1' || '' }} -v -coverprofile=coverage-${{ matrix.mode }}.out -covermode=atomic -timeout 20m ./...
         timeout-minutes: 20
         env:
           WEBHOOK_SECRET: test_Secret1
