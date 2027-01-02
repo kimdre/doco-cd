@@ -51,9 +51,9 @@ type DeployedStack struct {
 	// Confirmed is set if CommitSHA is known to be the last deployed revision. Otherwise, it comes from the labels of
 	// Compose containers, which can be older, see DeploymentRecord.
 	Confirmed bool
-	// NoContainers is set if the stack has no containers because all its services are scaled to zero. Only its deployment
-	// record describes it, and there is nothing to reconcile.
-	NoContainers bool
+	// WithoutContainers is set if the stack has no containers because all its services are scaled to zero. Only its
+	// deployment record describes it, and there is nothing to reconcile.
+	WithoutContainers bool
 
 	// record is the deployment record that confirmed the revision.
 	record         *DeploymentRecord
@@ -79,7 +79,7 @@ type DeployedStackSource struct {
 // ListDeployedStacks returns the stacks that doco-cd deployed to one Docker context.
 // A Swarm manager can also run Compose projects, so both kinds are listed there.
 // It removes the deployment records of stacks that no longer have containers, unless all their services are scaled to
-// zero.
+// zero and their networks and volumes still exist.
 func ListDeployedStacks(ctx context.Context, contextClient ContextClient, records DeploymentRecords) ([]DeployedStack, error) {
 	// List the records first. A stack that is deployed for the first time in the meantime then keeps its record.
 	recorded, err := records.List(contextClient.Name)
@@ -137,7 +137,19 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 	}
 
 	for _, record := range recorded {
-		if collector.applyRecord(record) || collector.addWithoutContainers(record) {
+		if collector.applyRecord(record) {
+			continue
+		}
+
+		complete, err := collector.addWithoutContainers(ctx, apiClient, record)
+		if err != nil {
+			slog.Default().Warn("failed to check the networks and volumes of a stack without containers, it is deployed again",
+				slog.String("stack", record.Stack), logger.ErrAttr(err))
+
+			continue
+		}
+
+		if complete {
 			continue
 		}
 
@@ -207,25 +219,29 @@ func (c *deployedStackCollector) applyRecord(record DeploymentRecord) bool {
 }
 
 // addWithoutContainers adds a stack that has no containers because its deployment creates none. It returns false if the
-// containers of the stack were removed. It also returns false if the context uses Swarm mode, because the next
-// deployment can then have to create Swarm services without replicas.
-func (c *deployedStackCollector) addWithoutContainers(record DeploymentRecord) bool {
-	if !record.NoContainers || c.swarmAvailable {
-		return false
+// containers, a network, or a volume of the stack was removed, or if the stack now runs as Swarm services.
+func (c *deployedStackCollector) addWithoutContainers(ctx context.Context, apiClient client.APIClient, record DeploymentRecord) (bool, error) {
+	if _, ok := c.stacks[deployedStackKey(record.Stack, true)]; ok || record.WithoutContainers == nil {
+		return false, nil
 	}
 
 	ref, err := composeScheduledServiceRefFromLabels(record.Labels)
 	if err != nil {
-		return false
+		return false, nil //nolint:nilerr // A record with unusable labels is removed like one of a removed stack.
+	}
+
+	existing, err := listComposeResources(ctx, apiClient, record.Stack)
+	if err != nil || !existing.contains(*record.WithoutContainers) {
+		return false, err
 	}
 
 	stack := c.newStack(record.Labels, ref, false)
 	stack.Confirmed = true
-	stack.NoContainers = true
+	stack.WithoutContainers = true
 	stack.record = &record
 	c.stacks[deployedStackKey(stack.Name, false)] = stack
 
-	return true
+	return true, nil
 }
 
 func deployedStackKey(name string, swarmMode bool) string {

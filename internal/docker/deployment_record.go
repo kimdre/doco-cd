@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +18,9 @@ import (
 
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
+	"github.com/moby/moby/client"
 
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/filesystem"
 	"github.com/kimdre/doco-cd/internal/lock"
 	"github.com/kimdre/doco-cd/internal/logger"
@@ -67,9 +70,15 @@ type DeploymentRecord struct {
 	// Repository is the repository key of the deploy status cache.
 	Repository string            `json:"repository"`
 	Labels     map[string]string `json:"labels"`
-	// NoContainers is set if the deployment creates no containers, because all services are scaled to zero.
+	// WithoutContainers is set if the deployment creates no containers, because all services are scaled to zero.
 	// Then a missing container does not mean that the stack was removed. Versions without this field ignore it.
-	NoContainers bool `json:"no_containers,omitempty"`
+	WithoutContainers *ComposeResources `json:"without_containers,omitempty"`
+}
+
+// ComposeResources are the names of the networks and volumes that Compose created for a stack.
+type ComposeResources struct {
+	Networks []string `json:"networks,omitempty"`
+	Volumes  []string `json:"volumes,omitempty"`
 }
 
 func (r DeploymentRecord) timestamp() time.Time {
@@ -125,7 +134,7 @@ func (r DeploymentRecords) path(contextName, stack string) string {
 
 // save replaces the record of a stack with the deployment that labels describe. If it cannot store the new record, it
 // removes the previous one, which does not describe this deployment.
-func (r DeploymentRecords) save(repository, contextName, stack string, labels map[string]string, noContainers bool) error {
+func (r DeploymentRecords) save(repository, contextName, stack string, labels map[string]string, withoutContainers *ComposeResources) error {
 	if !r.enabled() {
 		return nil
 	}
@@ -136,21 +145,21 @@ func (r DeploymentRecords) save(repository, contextName, stack string, labels ma
 	}
 	defer unlock()
 
-	if err = r.saveLocked(repository, contextName, stack, labels, noContainers); err != nil {
+	if err = r.saveLocked(repository, contextName, stack, labels, withoutContainers); err != nil {
 		return errors.Join(err, r.removeLocked(contextName, stack))
 	}
 
 	return nil
 }
 
-func (r DeploymentRecords) saveLocked(repository, contextName, stack string, labels map[string]string, noContainers bool) error {
+func (r DeploymentRecords) saveLocked(repository, contextName, stack string, labels map[string]string, withoutContainers *ComposeResources) error {
 	record := DeploymentRecord{
-		Version:      deploymentRecordVersion,
-		Context:      NormalizeContextName(contextName),
-		Stack:        stack,
-		Repository:   repository,
-		Labels:       make(map[string]string, len(deploymentRecordLabels)),
-		NoContainers: noContainers,
+		Version:           deploymentRecordVersion,
+		Context:           NormalizeContextName(contextName),
+		Stack:             stack,
+		Repository:        repository,
+		Labels:            make(map[string]string, len(deploymentRecordLabels)),
+		WithoutContainers: withoutContainers,
 	}
 
 	for _, key := range deploymentRecordLabels {
@@ -349,7 +358,7 @@ func (r DeploymentRecords) List(contextName string) ([]DeploymentRecord, error) 
 }
 
 // recordDeployment stores the deployment that just succeeded. The caller must hold the stack lock.
-func recordDeployment(req runtimeDeployRequest) {
+func recordDeployment(ctx context.Context, req runtimeDeployRequest) {
 	records := NewDeploymentRecords(req.request.ComposeLoad.DataMountPath)
 	deployConfig := req.request.DeployConfig
 
@@ -358,8 +367,20 @@ func recordDeployment(req runtimeDeployRequest) {
 		return
 	}
 
+	var withoutContainers *ComposeResources
+
+	if createsNoContainers(req.project) {
+		resources, err := listComposeResources(ctx, req.request.DockerCLI.Client(), deployConfig.Name)
+		if err != nil {
+			req.stackLog.Warn("failed to list the networks and volumes of a stack without containers, it is deployed again after a restart",
+				logger.ErrAttr(err))
+		} else {
+			withoutContainers = &resources
+		}
+	}
+
 	err := records.save(deploymentStateRepositoryKey(req.request), deployConfig.Context, deployConfig.Name,
-		req.project.Services[services[0]].CustomLabels, createsNoContainers(req.project))
+		req.project.Services[services[0]].CustomLabels, withoutContainers)
 	if err != nil {
 		req.stackLog.Warn("failed to store the deployed revision, after a restart reconciliation can use an older one", logger.ErrAttr(err))
 	}
@@ -375,6 +396,39 @@ func createsNoContainers(project *types.Project) bool {
 	}
 
 	return true
+}
+
+// listComposeResources returns the networks and volumes that Compose created for a project.
+func listComposeResources(ctx context.Context, apiClient client.APIClient, projectName string) (ComposeResources, error) {
+	filters := make(client.Filters).Add("label", api.ProjectLabel+"="+projectName)
+
+	networks, err := apiClient.NetworkList(ctx, client.NetworkListOptions{Filters: filters})
+	if err != nil {
+		return ComposeResources{}, fmt.Errorf("list networks: %w", err)
+	}
+
+	volumes, err := apiClient.VolumeList(ctx, client.VolumeListOptions{Filters: filters})
+	if err != nil {
+		return ComposeResources{}, fmt.Errorf("list volumes: %w", err)
+	}
+
+	var resources ComposeResources
+
+	for _, network := range networks.Items {
+		resources.Networks = append(resources.Networks, network.Name)
+	}
+
+	for _, volume := range volumes.Items {
+		resources.Volumes = append(resources.Volumes, volume.Name)
+	}
+
+	return resources, nil
+}
+
+// contains reports whether r has all networks and volumes of other.
+func (r ComposeResources) contains(other ComposeResources) bool {
+	return set.New(other.Networks...).Difference(set.New(r.Networks...)).IsEmpty() &&
+		set.New(other.Volumes...).Difference(set.New(r.Volumes...)).IsEmpty()
 }
 
 // ConfirmDeployment updates the record of a Compose stack that a deployment run found unchanged. This adds the record
@@ -416,7 +470,7 @@ func (r DeploymentRecords) ConfirmDeployment(repository, contextName, stack stri
 	}
 
 	// The labels come from containers, so the stack has some.
-	return r.saveLocked(repository, contextName, stack, labels, false)
+	return r.saveLocked(repository, contextName, stack, labels, nil)
 }
 
 // SaveSelfUpdate stores the deployment that a self-update completed. The process that started it stops before it can
@@ -440,7 +494,7 @@ func (r DeploymentRecords) SaveSelfUpdate(update selfupdate.Record) error {
 		return nil
 	}
 
-	return r.saveLocked(r.SelfUpdateRepository(update), update.Context, stack, update.Labels, false)
+	return r.saveLocked(r.SelfUpdateRepository(update), update.Context, stack, update.Labels, nil)
 }
 
 // SelfUpdateRepository returns the repository key of the deploy status cache for a stack that a self-update deployed.

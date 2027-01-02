@@ -15,7 +15,7 @@ import (
 
 // TestScaleZeroRestart verifies that a restarted doco-cd does not deploy a Compose stack again if all its services are
 // scaled to zero and nothing changed. A stack whose containers were removed while doco-cd was down has no containers
-// either, but it must be deployed again.
+// either, but it must be deployed again. The same applies if the network of the stack without containers was removed.
 func TestScaleZeroRestart(t *testing.T) {
 	requireStandaloneSuite(t)
 	t.Parallel()
@@ -74,6 +74,21 @@ func TestScaleZeroRestart(t *testing.T) {
 
 	if h.ComposeContainerID(removed, "app") == "" {
 		t.Fatalf("%s was not deployed again after its container was removed", removed)
+	}
+
+	// Compose also creates the networks of services without containers, and containers of other projects can use them.
+	network := parked + "_default"
+
+	h.KillAndRestartDaemon(func() {
+		if _, err := h.docker.NetworkRemove(h.ctx, network, client.NetworkRemoveOptions{}); err != nil {
+			t.Fatalf("remove network %s: %v", network, err)
+		}
+	})
+
+	deploy()
+
+	if _, err := h.docker.NetworkInspect(h.ctx, network, client.NetworkInspectOptions{}); err != nil {
+		t.Fatalf("network %s was not restored after the restart: %v", network, err)
 	}
 
 	// A change must still be deployed.

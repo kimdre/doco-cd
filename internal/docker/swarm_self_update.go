@@ -171,7 +171,7 @@ func prepareSwarmSelfUpdate(ctx context.Context, req runtimeDeployRequest, curre
 func RecordSwarmHandoverOutcome(handover selfupdate.SwarmHandover) error {
 	if handover.Record.Error == "" {
 		RecordDeployStatus(handover.Record.Source.RepoName, handover.Record.Context, handover.Record.Stack,
-			handover.Record.Source.CommitSHA, handover.Record.Source.ProjectHash)
+			handover.Record.Source.CommitSHA, handover.Record.Source.ProjectHash, true)
 	}
 
 	if len(handover.Recovery) == 0 {

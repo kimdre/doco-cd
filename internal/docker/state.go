@@ -8,6 +8,8 @@ import (
 type deployStatus struct {
 	ComposeHash string
 	CommitSHA   string
+	// SwarmMode is the mode the stack was deployed in.
+	SwarmMode bool
 }
 
 // for case when some services(not all) are removed, the compose_hash, commit_sha will change,
@@ -39,12 +41,12 @@ func getDeployStatusFromCache(cacheMap *sync.Map, repoName, contextName, deployN
 
 // RecordDeployStatus lets a successor record the deploy status of a handover it
 // finished on behalf of the process that started it.
-func RecordDeployStatus(repoName, contextName, stack, commitSHA, composeHash string) {
+func RecordDeployStatus(repoName, contextName, stack, commitSHA, composeHash string, swarmMode bool) {
 	if repoName == "" || stack == "" {
 		return
 	}
 
-	setDeployStatusToCache(repoName, contextName, stack, deployStatus{CommitSHA: commitSHA, ComposeHash: composeHash})
+	setDeployStatusToCache(repoName, contextName, stack, deployStatus{CommitSHA: commitSHA, ComposeHash: composeHash, SwarmMode: swarmMode})
 }
 
 // restoreDeployStatus sets the deploy status of a previous process unless this process already deployed the stack.

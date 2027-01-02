@@ -6,11 +6,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/swarm"
@@ -32,7 +34,7 @@ const (
 func saveTestRecord(t *testing.T, records DeploymentRecords, contextName, stack, timestamp, commit string) {
 	t.Helper()
 
-	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit), false); err != nil {
+	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit), nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -79,11 +81,11 @@ func TestDeploymentRecords(t *testing.T) {
 	}
 
 	labels := deployedStackLabels("app", "web", recordTestNewer, "")
-	if err = records.save(recordTestRepository, "", "app", labels, false); err == nil {
+	if err = records.save(recordTestRepository, "", "app", labels, nil); err == nil {
 		t.Error("save() without a revision must fail")
 	}
 
-	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels, false); err != nil {
+	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels, nil); err != nil {
 		t.Errorf("save() without a data mount = %v", err)
 	}
 }
@@ -108,7 +110,7 @@ func TestRecordDeployment(t *testing.T) {
 		t.Parallel()
 
 		dataMountPath := t.TempDir()
-		recordDeployment(request(dataMountPath))
+		recordDeployment(t.Context(), request(dataMountPath))
 
 		record, ok := NewDeploymentRecords(dataMountPath).load("", "app")
 		if !ok || record.Repository != recordTestRepository || record.Labels[DocoCDLabels.Deployment.CommitSHA] != "new" {
@@ -128,7 +130,7 @@ func TestRecordDeployment(t *testing.T) {
 		saveTestRecord(t, records, "", "app", recordTestOlder, "old")
 		breakRecordLock(t, records)
 
-		recordDeployment(request(dataMountPath))
+		recordDeployment(t.Context(), request(dataMountPath))
 
 		if record, _ := records.load("", "app"); record.Labels[DocoCDLabels.Deployment.CommitSHA] != "old" {
 			t.Fatalf("record = %+v, want the previous one", record)
@@ -144,7 +146,7 @@ func TestRecordDeployment(t *testing.T) {
 
 		req := request(dataMountPath)
 		req.project.Services["web"].CustomLabels[DocoCDLabels.Deployment.CommitSHA] = ""
-		recordDeployment(req)
+		recordDeployment(t.Context(), req)
 
 		if record, ok := records.load("", "app"); ok {
 			t.Fatalf("record = %+v, want none", record)
@@ -242,7 +244,7 @@ func TestConfirmDeploymentComparesComposeHash(t *testing.T) {
 			t.Parallel()
 
 			records := NewDeploymentRecords(t.TempDir())
-			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old"), false); err != nil {
+			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old"), nil); err != nil {
 				t.Fatal(err)
 			}
 
@@ -339,21 +341,45 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 		}
 	}
 
+	parked := []types.ServiceConfig{service("web", 0), service("db", 0)}
+	created := ComposeResources{Networks: []string{"app_default"}, Volumes: []string{"app_data", "app_cache"}}
+	swarmService := swarm.Service{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{
+		Labels: deployedStackLabels("app", "", recordTestNewer, "swarm"),
+	}}}
+
 	for _, tc := range []struct {
 		name     string
 		services []types.ServiceConfig
-		swarm    bool
-		want     bool
+		// restarted is the daemon after the restart. It has the created resources by default.
+		restarted command.Cli
+		swarmMode bool
+		// wantRecord is set if the record must exist after the restart, and wantStack if the stack must be restored.
+		wantRecord, wantStack bool
 	}{
-		{name: "all services are scaled to zero", services: []types.ServiceConfig{service("web", 0), service("db", 0)}, want: true},
+		{name: "all services are scaled to zero", services: parked, wantRecord: true, wantStack: true},
+		{name: "Compose stack on a Swarm manager", services: parked, swarmMode: true, wantRecord: true, wantStack: true},
 		{name: "containers were removed", services: []types.ServiceConfig{service("web", 1)}},
 		{name: "containers of one service were removed", services: []types.ServiceConfig{service("web", 0), service("db", 1)}},
 		{
 			name:     "scheduled job is scaled to zero",
 			services: []types.ServiceConfig{service("web", 0, DocoCDJobLabels.JobSchedule, "@daily")},
 		},
-		// In Swarm mode, the services must be created even if they have no replicas.
-		{name: "context uses Swarm mode", services: []types.ServiceConfig{service("web", 0)}, swarm: true},
+		{
+			name: "network was removed", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Volumes: created.Volumes}),
+		},
+		{
+			name: "volume was removed", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Networks: created.Networks, Volumes: []string{"app_data"}}),
+		},
+		{
+			name: "networks and volumes are unknown", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil), wantRecord: true,
+		},
+		{
+			name: "stack was deployed in Swarm mode", services: parked, swarmMode: true,
+			restarted: newDeployedStacksTestCli(t, nil, []swarm.Service{swarmService}, created),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -365,9 +391,11 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 				project.Services[svc.Name] = svc
 			}
 
-			recordDeployment(runtimeDeployRequest{
+			cli := newDeployedStacksTestCli(t, nil, nil, created)
+
+			recordDeployment(t.Context(), runtimeDeployRequest{
 				request: DeployRequest{
-					RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
+					RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"), DockerCLI: cli,
 					ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
 				},
 				project: project, stackLog: slog.New(slog.DiscardHandler),
@@ -378,37 +406,66 @@ func TestListDeployedStacksWithoutContainers(t *testing.T) {
 				t.Fatal("the deployment was not recorded")
 			}
 
-			cli := newDeployedStacksTestCli(t, nil, nil)
+			if tc.restarted != nil {
+				cli = tc.restarted
+			}
 
 			// The second pass is another restart without a deployment in between.
 			for range 2 {
-				stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: tc.swarm}, records)
+				stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: tc.swarmMode}, records)
 				if err != nil {
 					t.Fatal(err)
 				}
 
-				if _, ok := records.load("", "app"); ok != tc.want {
-					t.Errorf("record exists = %t, want %t", ok, tc.want)
+				if _, ok := records.load("", "app"); ok != tc.wantRecord {
+					t.Errorf("record exists = %t, want %t", ok, tc.wantRecord)
 				}
 
-				if got := len(stacks) == 1 && stacks[0].Name == "app" && stacks[0].CommitSHA == "new"; got != tc.want {
-					t.Errorf("stacks = %+v, want the recorded stack = %t", stacks, tc.want)
+				restored := slices.ContainsFunc(stacks, func(stack DeployedStack) bool {
+					return stack.Name == "app" && stack.CommitSHA == "new" && stack.WithoutContainers
+				})
+				if restored != tc.wantStack {
+					t.Errorf("stacks = %+v, want the recorded stack = %t", stacks, tc.wantStack)
 				}
 			}
 		})
 	}
 }
 
-func TestDeploymentRecordNoContainers(t *testing.T) {
+// Without the list, doco-cd cannot find out after a restart if a network or volume is missing.
+func TestRecordDeploymentWithUnknownResources(t *testing.T) {
+	t.Parallel()
+
+	dataMountPath := t.TempDir()
+	scale := 0
+
+	recordDeployment(t.Context(), runtimeDeployRequest{
+		request: DeployRequest{
+			RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
+			DockerCLI:   newDeployedStacksTestCli(t, nil, nil),
+			ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
+		},
+		project: &types.Project{Name: "app", Services: types.Services{
+			"web": {Name: "web", Scale: &scale, CustomLabels: deployedStackLabels("app", "web", recordTestNewer, "new")},
+		}},
+		stackLog: slog.New(slog.DiscardHandler),
+	})
+
+	if record, ok := NewDeploymentRecords(dataMountPath).load("", "app"); !ok || record.WithoutContainers != nil {
+		t.Fatalf("record = %+v, %t, want one that is not marked as without containers", record, ok)
+	}
+}
+
+func TestDeploymentRecordWithoutContainers(t *testing.T) {
 	t.Parallel()
 
 	records := NewDeploymentRecords(t.TempDir())
 	labels := deployedStackLabels("app", "web", recordTestNewer, "new")
 
-	save := func(noContainers bool) string {
+	save := func(withoutContainers *ComposeResources) string {
 		t.Helper()
 
-		if err := records.save(recordTestRepository, "", "app", labels, noContainers); err != nil {
+		if err := records.save(recordTestRepository, "", "app", labels, withoutContainers); err != nil {
 			t.Fatal(err)
 		}
 
@@ -417,20 +474,24 @@ func TestDeploymentRecordNoContainers(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if record, ok := records.load("", "app"); !ok || record.NoContainers != noContainers || record.Version != 1 {
-			t.Fatalf("record = %+v, %t, want version 1 with no containers = %t", record, ok, noContainers)
+		record, ok := records.load("", "app")
+		if !ok || (record.WithoutContainers != nil) != (withoutContainers != nil) || record.Version != 1 {
+			t.Fatalf("record = %+v, %t, want version 1 and without containers = %+v", record, ok, withoutContainers)
 		}
 
 		return string(content)
 	}
 
-	if content := save(true); !strings.Contains(content, `"no_containers":true`) {
-		t.Errorf("record = %s, want the no_containers field", content)
+	// A stack can also have no networks and volumes, for example if it only uses external ones.
+	for _, resources := range []ComposeResources{{}, {Networks: []string{"app_default"}}} {
+		if content := save(&resources); !strings.Contains(content, `"without_containers":{`) {
+			t.Errorf("record = %s, want the without_containers field", content)
+		}
 	}
 
 	// A record of a stack with containers has the same content as in versions without the field.
-	if content := save(false); strings.Contains(content, "no_containers") {
-		t.Errorf("record = %s, want no no_containers field", content)
+	if content := save(nil); strings.Contains(content, "without_containers") {
+		t.Errorf("record = %s, want no without_containers field", content)
 	}
 }
 
@@ -542,7 +603,7 @@ func TestRemoveUnchangedDeploymentRecord(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"), false)
+	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"), nil)
 
 	if err = errors.Join(err, unix.Flock(int(lockFile.Fd()), unix.LOCK_UN), <-done); err != nil {
 		t.Fatal(err)
@@ -578,7 +639,7 @@ func TestDeploymentRecordsRequireLock(t *testing.T) {
 
 	for name, change := range map[string]func(DeploymentRecords, map[string]string) error{
 		"save": func(r DeploymentRecords, labels map[string]string) error {
-			return r.save(recordTestRepository, "", "app", labels, false)
+			return r.save(recordTestRepository, "", "app", labels, nil)
 		},
 		"confirm": func(r DeploymentRecords, labels map[string]string) error {
 			return r.ConfirmDeployment(recordTestRepository, "", "app", LatestServiceStatus{
@@ -757,7 +818,7 @@ func TestSelfUpdateRestoresStatusOfDeploymentRepository(t *testing.T) {
 
 			records := NewDeploymentRecords(t.TempDir())
 			if tc.recorded != "" {
-				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old"), false); err != nil {
+				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old"), nil); err != nil {
 					t.Fatal(err)
 				}
 			}

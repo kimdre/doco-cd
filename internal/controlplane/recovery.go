@@ -84,7 +84,9 @@ type Recovery struct {
 
 	log        *slog.Logger
 	listStacks func(context.Context, docker.ContextClient) ([]docker.DeployedStack, error)
-	loadSource func(context.Context, docker.DeployedStack, []*deploy.Config, docker.ScheduledComposeOptions) (docker.DeployedStackSource, error)
+	// restoreStatus restores the deploy status of a stack without containers.
+	restoreStatus func(docker.DeployedStack)
+	loadSource    func(context.Context, docker.DeployedStack, []*deploy.Config, docker.ScheduledComposeOptions) (docker.DeployedStackSource, error)
 }
 
 // NewRecovery validates dependencies and creates a Recovery.
@@ -101,7 +103,8 @@ func NewRecovery(dependencies RecoveryDependencies) (*Recovery, error) {
 		listStacks: func(ctx context.Context, client docker.ContextClient) ([]docker.DeployedStack, error) {
 			return docker.ListDeployedStacks(ctx, client, records)
 		},
-		loadSource: docker.LoadDeployedStackSource,
+		restoreStatus: func(stack docker.DeployedStack) { stack.RestoreDeployStatus() },
+		loadSource:    docker.LoadDeployedStackSource,
 	}, nil
 }
 
@@ -136,7 +139,7 @@ func (r *Recovery) Register(ctx context.Context) <-chan struct{} {
 
 // register skips a stack that cannot be recovered, so a problem with one stack does not affect the others.
 func (r *Recovery) register(ctx context.Context) {
-	deployed := restoreStacksWithoutContainers(r.deployedStacks(ctx))
+	deployed := r.deployedStacks(ctx)
 	if len(deployed) == 0 {
 		return
 	}
@@ -181,19 +184,6 @@ func (r *Recovery) register(ctx context.Context) {
 		slog.Int64("recovered", recovered.Load()), slog.Int("deployed", len(deployed)))
 }
 
-// restoreStacksWithoutContainers restores the deploy status of the stacks that have no containers because all their
-// services are scaled to zero, so that the next run does not deploy them again. It returns the other stacks.
-// Stacks without containers need no reconciliation, and their source files can already be removed.
-func restoreStacksWithoutContainers(stacks []docker.DeployedStack) []docker.DeployedStack {
-	return slices.DeleteFunc(stacks, func(stack docker.DeployedStack) bool {
-		if stack.NoContainers {
-			stack.RestoreDeployStatus()
-		}
-
-		return stack.NoContainers
-	})
-}
-
 // Activate waits for registration and scheduler holds. Only startup polls may time out.
 func (r *Recovery) Activate(ctx context.Context, registered, holdsRecovered, pollsDone <-chan struct{}) {
 	select {
@@ -221,7 +211,10 @@ func (r *Recovery) Activate(ctx context.Context, registered, holdsRecovered, pol
 	r.Jobs.ActivateRecovered(ctx)
 }
 
-// deployedStacks lists the deployed stacks of all reachable Docker contexts.
+// deployedStacks lists the deployed stacks of all reachable Docker contexts that reconciliation can watch.
+// It restores the deploy status of the other stacks, which have no containers because all their services are scaled to
+// zero, so that the next run does not deploy them again. This does not wait for the other contexts, because the startup
+// continues before an unreachable context times out.
 func (r *Recovery) deployedStacks(ctx context.Context) []docker.DeployedStack {
 	names, err := r.Contexts.Names()
 	if err != nil {
@@ -243,6 +236,13 @@ func (r *Recovery) deployedStacks(ctx context.Context) []docker.DeployedStack {
 			client, err := r.Contexts.Get(contextCtx, name)
 			if err == nil {
 				results[i], err = r.listStacks(contextCtx, client)
+				results[i] = slices.DeleteFunc(results[i], func(stack docker.DeployedStack) bool {
+					if stack.WithoutContainers {
+						r.restoreStatus(stack)
+					}
+
+					return stack.WithoutContainers
+				})
 			}
 
 			if err != nil {

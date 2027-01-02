@@ -389,12 +389,13 @@ func (s *LockedStack) deploy(ctx context.Context, req DeployRequest) error {
 		deployStatus{
 			CommitSHA:   req.LatestCommit,
 			ComposeHash: projectHash,
+			SwarmMode:   req.SwarmMode,
 		},
 	)
 
 	// Swarm updates the labels of all services, so they always describe the last deployment.
 	if !req.SwarmMode {
-		recordDeployment(runtimeReq)
+		recordDeployment(ctx, runtimeReq)
 	}
 
 	prometheus.DeploymentsTotal.WithLabelValues(repositoryLabel, deploymentLabel, contextLabel).Inc()

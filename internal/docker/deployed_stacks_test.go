@@ -33,8 +33,19 @@ func (c deployedStacksTestCli) Client() client.APIClient {
 	return c.client
 }
 
-func newDeployedStacksTestCli(t *testing.T, containers []container.Summary, services []swarm.Service) command.Cli {
+// newDeployedStacksTestCli returns a CLI for a daemon with the given objects. Without resources, listing networks and
+// volumes fails.
+func newDeployedStacksTestCli(t *testing.T, containers []container.Summary, services []swarm.Service, resources ...ComposeResources) command.Cli {
 	t.Helper()
+
+	named := func(names []string) []map[string]string {
+		items := make([]map[string]string, 0, len(names))
+		for _, name := range names {
+			items = append(items, map[string]string{"Name": name})
+		}
+
+		return items
+	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -48,6 +59,10 @@ func newDeployedStacksTestCli(t *testing.T, containers []container.Summary, serv
 			_ = json.NewEncoder(w).Encode(containers)
 		case strings.HasSuffix(r.URL.Path, "/services"):
 			_ = json.NewEncoder(w).Encode(services)
+		case strings.HasSuffix(r.URL.Path, "/networks") && len(resources) > 0:
+			_ = json.NewEncoder(w).Encode(named(resources[0].Networks))
+		case strings.HasSuffix(r.URL.Path, "/volumes") && len(resources) > 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Volumes": named(resources[0].Volumes)})
 		default:
 			http.NotFound(w, r)
 		}

@@ -169,7 +169,7 @@ func TestRecreateUsesLastDeployedRevision(t *testing.T) {
 				recorded[api.WorkingDirLabel] = s.labels[DocoCDLabels.Deployment.WorkingDir]
 				recorded[api.ConfigFilesLabel] = filepath.Join(s.labels[DocoCDLabels.Deployment.WorkingDir], "compose.yaml")
 
-				if err := records.save("example.com/owner/repo", "", s.name, recorded, false); err != nil {
+				if err := records.save("example.com/owner/repo", "", s.name, recorded, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -273,7 +273,7 @@ func TestRecreateWithDeploymentRepository(t *testing.T) {
 				recorded[api.WorkingDirLabel] = labels[DocoCDLabels.Deployment.WorkingDir]
 				recorded[api.ConfigFilesLabel] = filepath.Join(labels[DocoCDLabels.Deployment.WorkingDir], "compose.yaml")
 
-				if err := NewDeploymentRecords(dataMountPath).save(git.GetRepoName(deploymentURL), "", stackName, recorded, false); err != nil {
+				if err := NewDeploymentRecords(dataMountPath).save(git.GetRepoName(deploymentURL), "", stackName, recorded, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
