@@ -143,7 +143,13 @@ func deployCompose(ctx context.Context, dockerCli command.Cli, opts *options.Dep
 		logService(opts.Logger, "waiting for service to converge", service)
 		_, _ = fmt.Fprintf(dockerCli.Out(), "Waiting for service %s to converge\n", ServiceIdentity(service.name, service.id))
 
-		err := waitOnService(ctx, dockerCli, service.id)
+		var err error
+		if service.pending != nil {
+			err = updateAfterRunning(ctx, dockerCli, service)
+		} else {
+			err = waitOnService(ctx, dockerCli, service.id)
+		}
+
 		if lifecycle.IsCanceledOnly(err) {
 			logServiceDebug(opts.Logger, "stopped waiting for service to converge", service, err)
 		} else if err != nil {
@@ -516,6 +522,8 @@ type deployedService struct {
 	name        string
 	isJobMode   bool
 	isScheduled bool
+	// pending is set if the deployment did not update the service yet.
+	pending *pendingUpdate
 }
 
 // UnavailableIdentity marks a service name or ID that could not be determined.
@@ -776,7 +784,38 @@ func deployServices(ctx context.Context, dockerCLI command.Cli, services map[str
 
 			updateOpts.Spec = serviceSpec
 
-			response, err := apiClient.ServiceUpdate(ctx, service.ID, updateOpts)
+			rollbackFirst := false
+
+			// A rollback of this instance's stack could stop this process before it submits the new update.
+			if opts.SelfService == "" && !opts.Detach && shouldWaitForService(identity) && replacesRollbackTarget(service) {
+				same, err := sameServiceVersion(ctx, apiClient, serviceSpec, service.Spec)
+				if err != nil {
+					return deployed, fmt.Errorf("compare service %s with its running update: %w", ServiceIdentity(name, service.ID), err)
+				}
+
+				if same {
+					logService(log, "waiting for the running update of the same version", identity)
+
+					identity.pending = &pendingUpdate{opts: updateOpts, running: service.Spec, preserveReplicas: preserveReplicas.Contains(internalName)}
+					deployed = append(deployed, identity)
+
+					continue
+				}
+
+				rollbackFirst = true
+			}
+
+			var (
+				response client.ServiceUpdateResult
+				err      error
+			)
+
+			if rollbackFirst {
+				response, err = updateAfterRollback(ctx, apiClient, log, identity, service, updateOpts)
+			} else {
+				response, err = apiClient.ServiceUpdate(ctx, service.ID, updateOpts)
+			}
+
 			if err != nil {
 				logServiceError(log, "failed to update service", identity, err)
 				return deployed, fmt.Errorf("failed to update service %s: %w", ServiceIdentity(name, service.ID), err)

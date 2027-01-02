@@ -877,6 +877,10 @@ type swarmRotationStack struct {
 	cli        command.Cli
 	opts       CertificateRotationOptions
 	expiry     time.Time
+	// monitor is the time in which Swarm rolls back a failed worker.
+	monitor time.Duration
+	// timeout overrides the deployment timeout.
+	timeout time.Duration
 }
 
 func newSwarmRotationStack(t *testing.T) *swarmRotationStack {
@@ -908,7 +912,8 @@ func newSwarmRotationStack(t *testing.T) *swarmRotationStack {
 				DeployConfigBaseDir: "/",
 			},
 		},
-		expiry: time.Now().Add(48 * time.Hour).Truncate(time.Second),
+		expiry:  time.Now().Add(48 * time.Hour).Truncate(time.Second),
+		monitor: 2 * time.Second,
 	}
 
 	for _, dir := range []string{filepath.Join(repoRoot, ".git"), stack.workingDir} {
@@ -960,7 +965,7 @@ func (s *swarmRotationStack) deploy(t *testing.T, timestamp, commit, workerComma
         condition: none
       update_config:
         failure_action: rollback
-        monitor: 2s
+        monitor: %s
 secrets: &objects
   cert:
     environment: CERT
@@ -970,7 +975,7 @@ secrets: &objects
     labels:
       cd.doco.swarm.shared: "true"
 configs: *objects
-`, workerCommand, s.name))
+`, workerCommand, s.monitor, s.name))
 
 	ref, err := composeScheduledServiceRefFromSwarmLabels(map[string]string{
 		DocoCDLabels.Deployment.Name:       s.name,
@@ -996,6 +1001,10 @@ configs: *objects
 
 	addSwarmServiceLabels(cfg, project, dc, &webhook.ParsedPayload{FullName: "owner/repo"}, ref.RepositoryURL,
 		s.workingDir, "dev", timestamp, commit, "hash")
+
+	if s.timeout > 0 {
+		opts.Timeout = s.timeout
+	}
 
 	return DeploySwarmStack(t.Context(), s.cli, cfg, opts)
 }
@@ -1092,6 +1101,116 @@ func TestSwarmRotationKeepsRollback(t *testing.T) {
 	}
 
 	assertSwarmServiceUnchanged(t, after["worker"], before["worker"])
+}
+
+// TestSwarmRotationDuringRunningUpdate verifies that Swarm still restores the last good version
+// if a rotation starts while a failing update of the service runs.
+func TestSwarmRotationDuringRunningUpdate(t *testing.T) {
+	t.Parallel()
+
+	stack := newSwarmRotationStack(t)
+	stack.monitor = 10 * time.Second
+
+	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	stack.timeout = 2 * time.Second
+	if err := stack.deploy(t, recordTestNewer, "new", `["sh", "-c", "sleep 6; exit 1"]`); err == nil {
+		t.Fatal("expected the deployment to time out")
+	}
+
+	before := stack.services(t)
+	if status := before["worker"].UpdateStatus; status == nil || status.State != swarmTypes.UpdateStateUpdating {
+		t.Fatalf("expected a running update of the worker, got %+v", status)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	provider := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, stack.expiry)}, nil)
+
+	err := RotateProjectCertificates(ctx, "", stack.cli, SwarmServiceLabels(before["app"]), provider, true, stack.opts)
+	if err == nil || !strings.Contains(err.Error(), "rollback state") {
+		t.Errorf("rotation error = %v, want a rollback of the worker", err)
+	}
+
+	worker := stack.services(t)["worker"].Spec
+	if got := worker.Labels[DocoCDLabels.Deployment.CommitSHA]; got != "old" {
+		t.Errorf("worker commit = %q, want the last good version", got)
+	}
+
+	if got := worker.TaskTemplate.ContainerSpec.Args; !slices.Equal(got, []string{"sleep", "600"}) {
+		t.Errorf("worker command = %v, want the one of the last good version", got)
+	}
+}
+
+// updateRecorder records the service updates instead of sending them, and rejects those of one service.
+type updateRecorder struct {
+	client.APIClient
+	rejected string
+	updates  []client.ServiceUpdateOptions
+}
+
+func (c *updateRecorder) ServiceUpdate(_ context.Context, _ string, opts client.ServiceUpdateOptions) (client.ServiceUpdateResult, error) {
+	c.updates = append(c.updates, opts)
+	if opts.Spec.Name == c.rejected {
+		return client.ServiceUpdateResult{}, errUpdateRejected
+	}
+
+	return client.ServiceUpdateResult{}, nil
+}
+
+var errUpdateRejected = errors.New("update rejected")
+
+type recordedCli struct {
+	command.Cli
+	client *updateRecorder
+}
+
+func (c recordedCli) Client() client.APIClient { return c.client }
+
+// TestSwarmRotationDoesNotRollBackOwnStack verifies that a rotation of doco-cd's own stack does not roll back
+// a running update. The rollback could stop this process before it submits the new update.
+func TestSwarmRotationDoesNotRollBackOwnStack(t *testing.T) {
+	stack := newSwarmRotationStack(t)
+	stack.monitor = 10 * time.Second
+
+	if err := stack.deploy(t, recordTestOlder, "old", `["sleep", "600"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	stack.timeout = 2 * time.Second
+	if err := stack.deploy(t, recordTestNewer, "new", `["sh", "-c", "sleep 8; exit 1"]`); err == nil {
+		t.Fatal("expected the deployment to time out")
+	}
+
+	before := stack.services(t)
+	if status := before["worker"].UpdateStatus; status == nil || status.State != swarmTypes.UpdateStateUpdating {
+		t.Fatalf("expected a running update of the worker, got %+v", status)
+	}
+
+	// The own service is updated last, so the worker comes first.
+	withSwarmSelfIdentity(t, stack.name, "app")
+
+	cli := recordedCli{Cli: stack.cli, client: &updateRecorder{APIClient: stack.cli.Client(), rejected: stack.name + "_worker"}}
+	provider := newStubProvider(map[string]string{"CERT": generateTestCertPEM(t, stack.expiry)}, nil)
+
+	err := RotateProjectCertificates(t.Context(), "", cli, SwarmServiceLabels(before["app"]), provider, true, stack.opts)
+	if !errors.Is(err, errUpdateRejected) {
+		t.Fatalf("rotation error = %v, want %v", err, errUpdateRejected)
+	}
+
+	updates := cli.client.updates
+	for _, update := range updates {
+		if update.Rollback != "" {
+			t.Errorf("expected the rotation not to roll back the running update of %s", update.Spec.Name)
+		}
+	}
+
+	if len(updates) != 1 || updates[0].Spec.Name != stack.name+"_worker" {
+		t.Errorf("expected only an update of the worker before it was rejected, got %d updates", len(updates))
+	}
 }
 
 // hookedProvider calls onResolve while a rotation resolves its external secrets.

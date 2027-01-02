@@ -23,6 +23,7 @@ import (
 	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/logger"
 	"github.com/kimdre/doco-cd/internal/secretprovider"
+	"github.com/kimdre/doco-cd/internal/selfupdate"
 )
 
 // Watcher periodically checks all deployments carrying rotation-capable certificate labels and
@@ -220,6 +221,12 @@ func (w *Watcher) checkAndRotateContextMode(ctx context.Context, result docker.C
 				)
 
 				continue
+			}
+
+			if errors.Is(err, selfupdate.ErrHandover) {
+				contextLog.Info("certificate rotation replaces this instance", slog.String("project", project))
+
+				return
 			}
 
 			contextLog.Error("failed to rotate certificate",

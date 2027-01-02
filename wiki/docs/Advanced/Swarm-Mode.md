@@ -47,6 +47,23 @@ If a rollout times out, the error includes the last available task counts for th
 For example, `0/1 tasks running: no suitable node` means Swarm could not place the task.
 Check node availability, placement constraints and resource reservations with `docker node ls` and `docker service ps --no-trunc <service>`.
 
+## Updates during a running update
+
+If an update fails, `failure_action: rollback` restores the service configuration from before the last update.
+Swarm keeps only this one configuration, even if the last update never finished.
+
+A deployment or a [certificate rotation](../External-Secrets/Openbao.md#automatic-certificate-rotation) can start while Swarm still updates a service with `failure_action: rollback`, for example after the previous deployment timed out.
+doco-cd then keeps the last good version as the rollback target:
+
+- **New version:** doco-cd rolls back the running update first and then starts the new one. Swarm can briefly start tasks of the last good version in between.
+- **Same version:** doco-cd does not start another update. It waits for the running one within the deployment `timeout`, and the deployment fails if Swarm rolls it back or if something else changes the service in the meantime.
+
+This does not apply to the stack of doco-cd itself, or if the running update has another `failure_action`.
+
+!!! warning
+    Scaling or restarting a service during a running update still replaces the rollback target, also with `docker service scale` or the doco-cd API.
+    Wait until the update is finished.
+
 ## Configs and Secrets
 
 When deploying configs or secrets in Swarm mode, doco-cd will add a suffix to the name of configs and secrets. 
