@@ -21,6 +21,11 @@ import (
 	"github.com/kimdre/doco-cd/internal/test"
 )
 
+const (
+	testDigestA = "@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testDigestB = "@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
 // runningUpdateClient keeps one service like Swarm does: an update replaces the previous spec,
 // and a rollback swaps both specs.
 type runningUpdateClient struct {
@@ -90,7 +95,7 @@ func (c *runningUpdateClient) NodeList(context.Context, client.NodeListOptions) 
 func runningUpdateSpec(revision, image string) swarmTypes.ServiceSpec {
 	return swarmTypes.ServiceSpec{
 		Name:   "stack_web",
-		Labels: map[string]string{"revision": revision},
+		Labels: map[string]string{"revision": revision, convert.LabelImage: image},
 		TaskTemplate: swarmTypes.TaskSpec{
 			ContainerSpec: &swarmTypes.ContainerSpec{Image: image},
 			Networks:      []swarmTypes.NetworkAttachmentConfig{{Target: "id-stack_default"}},
@@ -126,6 +131,29 @@ func TestDeployServicesDuringRunningUpdate(t *testing.T) {
 	}{
 		{name: "new version", image: "example:new", wantUpdates: []string{"rollback", "update"}, wantPrevious: "good"},
 		{name: "same version", image: "example:bad", wantPrevious: "good", wantPending: true},
+		{
+			name: "pinned image while the running update has no digest", image: "example:bad" + testDigestA,
+			wantUpdates: []string{"rollback", "update"}, wantPrevious: "good",
+		},
+		{
+			name: "tag while the running update has a pinned image", image: "example:bad",
+			change: func(c *runningUpdateClient) {
+				c.service.Spec = runningUpdateSpec("bad", "example:bad"+testDigestA)
+			},
+			wantUpdates: []string{"rollback", "update"}, wantPrevious: "good",
+		},
+		{
+			name: "same tag that Swarm resolved", image: "example:bad", wantPrevious: "good", wantPending: true,
+			change: func(c *runningUpdateClient) {
+				c.service.Spec.TaskTemplate.ContainerSpec.Image = "example:bad" + testDigestA
+			},
+		},
+		{
+			name: "same pinned image", image: "example:bad" + testDigestA, wantPrevious: "good", wantPending: true,
+			change: func(c *runningUpdateClient) {
+				c.service.Spec = runningUpdateSpec("bad", "example:bad"+testDigestA)
+			},
+		},
 		{
 			name: "rollback finishes before the new update", image: "example:new",
 			change:      func(c *runningUpdateClient) { c.outOfSequence = 2 },
@@ -402,27 +430,34 @@ secrets: {token: {file: ./token}}
 	}
 }
 
-func TestDifferentDigests(t *testing.T) {
+// TestSameServiceVersionImage covers images whose digest the deployment resolved before the comparison.
+func TestSameServiceVersionImage(t *testing.T) {
 	t.Parallel()
 
-	const (
-		digestA = "@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		digestB = "@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	)
-
 	for _, tc := range []struct {
-		name, a, b string
-		want       bool
+		name, desired, live string
+		want                bool
 	}{
-		{name: "same digest", a: "example:1" + digestA, b: "example:1" + digestA},
-		{name: "new digest of the same tag", a: "example:1" + digestA, b: "example:1" + digestB, want: true},
-		{name: "unresolved image", a: "example:1", b: "example:1" + digestB},
+		{name: "same digest", desired: "example:1" + testDigestA, live: "example:1" + testDigestA, want: true},
+		{name: "new digest of the same tag", desired: "example:1" + testDigestA, live: "example:1" + testDigestB},
+		{name: "digest and unresolved tag", desired: "example:1" + testDigestA, live: "example:1"},
+		{name: "unresolved tag and digest", desired: "example:1", live: "example:1" + testDigestB, want: true},
+		{name: "other tag", desired: "example:1", live: "example:2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := differentDigests(tc.a, tc.b); got != tc.want {
-				t.Errorf("differentDigests() = %v, want %v", got, tc.want)
+			desired, live := runningUpdateSpec("new", "example:1"), runningUpdateSpec("bad", "example:1")
+			desired.TaskTemplate.ContainerSpec.Image, desired.TaskTemplate.Networks = tc.desired, nil
+			live.TaskTemplate.ContainerSpec.Image, live.TaskTemplate.Networks = tc.live, nil
+
+			got, err := sameServiceVersion(t.Context(), newRunningUpdateClient(), desired, live)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tc.want {
+				t.Errorf("sameServiceVersion() = %v, want %v", got, tc.want)
 			}
 		})
 	}

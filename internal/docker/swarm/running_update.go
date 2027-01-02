@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/avast/retry-go/v5"
-	"github.com/distribution/reference"
 	"github.com/docker/cli/cli/command"
+	"github.com/docker/cli/cli/compose/convert"
 	swarmTypes "github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 
 	"github.com/kimdre/doco-cd/internal/common/types/clone"
+	"github.com/kimdre/doco-cd/internal/docker/imageref"
 	"github.com/kimdre/doco-cd/internal/selfupdate"
 )
 
@@ -50,8 +51,11 @@ func replacesRollbackTarget(service swarmTypes.Service) bool {
 
 // sameServiceVersion reports whether desired only changes the labels or the rollback settings of the live spec.
 func sameServiceVersion(ctx context.Context, apiClient client.NetworkAPIClient, desired, live swarmTypes.ServiceSpec) (bool, error) {
+	// The task hash ignores digests. The label holds the image from the Compose file, so it also shows
+	// that a pinned image became a tag, which can resolve to another digest.
 	if !reflect.DeepEqual(comparableServiceSpec(desired), comparableServiceSpec(live)) ||
-		differentDigests(desired.TaskTemplate.ContainerSpec.Image, live.TaskTemplate.ContainerSpec.Image) {
+		desired.Labels[convert.LabelImage] != live.Labels[convert.LabelImage] ||
+		!imageref.Equal(desired.TaskTemplate.ContainerSpec.Image, live.TaskTemplate.ContainerSpec.Image) {
 		return false, nil
 	}
 
@@ -115,21 +119,6 @@ func comparableServiceSpec(spec swarmTypes.ServiceSpec) swarmTypes.ServiceSpec {
 	}
 
 	return result
-}
-
-// differentDigests reports whether both images have a digest and the digests differ.
-func differentDigests(a, b string) bool {
-	refA, errA := reference.ParseNormalizedNamed(a)
-	refB, errB := reference.ParseNormalizedNamed(b)
-
-	if errA != nil || errB != nil {
-		return false
-	}
-
-	digestA, okA := refA.(reference.Digested)
-	digestB, okB := refB.(reference.Digested)
-
-	return okA && okB && digestA.Digest() != digestB.Digest()
 }
 
 // updateAfterRollback rolls back the running update of a service before it submits the new one,
