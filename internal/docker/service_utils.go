@@ -152,13 +152,22 @@ func buildRepositoryLabelCandidates(repository string) set.Set[string] {
 }
 
 // GetLatestDeployStatus retrieves the deployed status for a given repository and deploy name.
+// It returns no compose hash if the last deployment used the other deployment mode. Without containers, nothing else
+// shows that the services were not created in this mode.
 func GetLatestDeployStatus(ctx context.Context, client client.APIClient, swarmMode bool, cloneURL, contextName, deployName string) (LatestServiceStatus, error) {
 	serviceLabels, err := getDeployStatus(ctx, client, swarmMode, deployName)
 	if err != nil {
 		return LatestServiceStatus{}, fmt.Errorf("failed to retrieve service labels: %w", err)
 	}
 
-	return getLatestServiceStatus(&deployStatusCache, serviceLabels, cloneURL, contextName, deployName), nil
+	status := getLatestServiceStatus(&deployStatusCache, serviceLabels, cloneURL, contextName, deployName)
+
+	cached, ok := getDeployStatusFromCache(&deployStatusCache, normalizeRepositoryForLabelMatch(cloneURL), contextName, deployName)
+	if ok && cached.SwarmMode != swarmMode {
+		status.deploymentComposeHash = ""
+	}
+
+	return status, nil
 }
 
 func getLatestServiceStatus(cacheMap *sync.Map, statusMap map[Service]ServiceStatus, repository, contextName, deployName string) LatestServiceStatus {

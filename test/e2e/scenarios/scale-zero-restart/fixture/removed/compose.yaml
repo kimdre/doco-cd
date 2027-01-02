@@ -1,0 +1,6 @@
+services:
+  app:
+    image: alpine:3.22
+    init: true
+    # A run does not report a missing service without a restart policy as a mismatch.
+    command: ["tail", "-f", "/dev/null"]

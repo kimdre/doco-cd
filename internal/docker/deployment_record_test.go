@@ -1,18 +1,24 @@
 package docker
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 	"golang.org/x/sys/unix"
 
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -31,7 +37,7 @@ const (
 func saveTestRecord(t *testing.T, records DeploymentRecords, contextName, stack, timestamp, commit string) {
 	t.Helper()
 
-	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit)); err != nil {
+	if err := records.save(recordTestRepository, contextName, stack, deployedStackLabels(stack, "web", timestamp, commit), nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -78,11 +84,11 @@ func TestDeploymentRecords(t *testing.T) {
 	}
 
 	labels := deployedStackLabels("app", "web", recordTestNewer, "")
-	if err = records.save(recordTestRepository, "", "app", labels); err == nil {
+	if err = records.save(recordTestRepository, "", "app", labels, nil); err == nil {
 		t.Error("save() without a revision must fail")
 	}
 
-	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels); err != nil {
+	if err = NewDeploymentRecords("").save(recordTestRepository, "", "app", labels, nil); err != nil {
 		t.Errorf("save() without a data mount = %v", err)
 	}
 }
@@ -241,7 +247,7 @@ func TestConfirmDeploymentComparesComposeHash(t *testing.T) {
 			t.Parallel()
 
 			records := NewDeploymentRecords(t.TempDir())
-			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old")); err != nil {
+			if err := records.save(recordTestRepository, "", "app", withHash(recordTestOlder, "a", "old"), nil); err != nil {
 				t.Fatal(err)
 			}
 
@@ -325,6 +331,249 @@ func TestListDeployedStacksUsesRecords(t *testing.T) {
 		if _, ok := records.load(contextName, "gone"); ok != want {
 			t.Errorf("record of the removed stack in context %q exists = %t, want %t", contextName, ok, want)
 		}
+	}
+}
+
+// A stack whose services are all scaled to zero never has containers, so only its record describes the deployment.
+func TestListDeployedStacksWithoutContainers(t *testing.T) {
+	t.Parallel()
+
+	service := func(name string, scale int, extra ...string) types.ServiceConfig {
+		return types.ServiceConfig{
+			Name: name, Scale: &scale, CustomLabels: deployedStackLabels("app", name, recordTestNewer, "new", extra...),
+		}
+	}
+
+	parked := []types.ServiceConfig{service("web", 0), service("db", 0)}
+	// External networks and volumes are not created by Compose.
+	networks := types.Networks{"default": {Name: "app_default"}, "proxy": {Name: "proxy", External: true}}
+	volumes := types.Volumes{"data": {Name: "app_data"}, "cache": {Name: "app_cache"}, "nas": {Name: "nas", External: true}}
+	created := ComposeResources{Networks: []string{"app_default"}, Volumes: []string{"app_cache", "app_data"}}
+	incompleteVolumes := func(resources ComposeResources) command.Cli {
+		return deployedStacksTestCli{client: incompleteVolumesClient{newDeployedStacksTestCli(t, nil, nil, resources).Client()}}
+	}
+	swarmService := swarm.Service{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{
+		Labels: deployedStackLabels("app", "", recordTestNewer, "swarm"),
+	}}}
+
+	for _, tc := range []struct {
+		name     string
+		services []types.ServiceConfig
+		// restarted is the daemon after the restart. It has the created resources by default.
+		restarted command.Cli
+		swarmMode bool
+		// wantRecord is set if the record must exist after the restart, and wantStack if the stack must be restored.
+		wantRecord, wantStack bool
+	}{
+		{name: "all services are scaled to zero", services: parked, wantRecord: true, wantStack: true},
+		{name: "Compose stack on a Swarm manager", services: parked, swarmMode: true, wantRecord: true, wantStack: true},
+		{name: "containers were removed", services: []types.ServiceConfig{service("web", 1)}},
+		{name: "containers of one service were removed", services: []types.ServiceConfig{service("web", 0), service("db", 1)}},
+		{
+			name:     "scheduled job is scaled to zero",
+			services: []types.ServiceConfig{service("web", 0, DocoCDJobLabels.JobSchedule, "@daily")},
+		},
+		{
+			name: "network was removed", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Volumes: created.Volumes}),
+		},
+		{
+			name: "volume was removed", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Networks: created.Networks, Volumes: []string{"app_data"}}),
+		},
+		{
+			name: "other networks and volumes exist", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil, ComposeResources{
+				Networks: append([]string{"bridge"}, created.Networks...), Volumes: append([]string{"other"}, created.Volumes...),
+			}),
+			wantRecord: true, wantStack: true,
+		},
+		{
+			name: "volume is missing in an incomplete list", services: parked,
+			restarted: incompleteVolumes(ComposeResources{Networks: created.Networks, Volumes: []string{"app_data"}}), wantRecord: true,
+		},
+		{
+			name: "all volumes are in an incomplete list", services: parked,
+			restarted: incompleteVolumes(created), wantRecord: true, wantStack: true,
+		},
+		{
+			name: "network was removed and the volume list is incomplete", services: parked,
+			restarted: incompleteVolumes(ComposeResources{Volumes: created.Volumes}),
+		},
+		{
+			name: "networks and volumes are unknown", services: parked,
+			restarted: newDeployedStacksTestCli(t, nil, nil), wantRecord: true,
+		},
+		{
+			name: "stack was deployed in Swarm mode", services: parked, swarmMode: true,
+			restarted: newDeployedStacksTestCli(t, nil, []swarm.Service{swarmService}, created),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dataMountPath := t.TempDir()
+			project := &types.Project{Name: "app", Services: types.Services{}, Networks: networks, Volumes: volumes}
+
+			for _, svc := range tc.services {
+				project.Services[svc.Name] = svc
+			}
+
+			cli := newDeployedStacksTestCli(t, nil, nil, created)
+
+			recordDeployment(runtimeDeployRequest{
+				request: DeployRequest{
+					RepositoryName: recordTestRepository, DeployConfig: deploy.New("app", "main"),
+					ComposeLoad: ComposeLoadOptions{DataMountPath: dataMountPath},
+				},
+				project: project, stackLog: slog.New(slog.DiscardHandler),
+			})
+
+			records := NewDeploymentRecords(dataMountPath)
+
+			record, ok := records.load("", "app")
+			if !ok {
+				t.Fatal("the deployment was not recorded")
+			}
+
+			if got := record.WithoutContainers; got != nil && !reflect.DeepEqual(*got, created) {
+				t.Errorf("recorded networks and volumes = %+v, want %+v", *got, created)
+			}
+
+			if tc.restarted != nil {
+				cli = tc.restarted
+			}
+
+			// The second pass is another restart without a deployment in between.
+			for range 2 {
+				stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: cli, SwarmMode: tc.swarmMode}, records)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if _, ok := records.load("", "app"); ok != tc.wantRecord {
+					t.Errorf("record exists = %t, want %t", ok, tc.wantRecord)
+				}
+
+				restored := slices.ContainsFunc(stacks, func(stack DeployedStack) bool {
+					return stack.Name == "app" && stack.CommitSHA == "new" && stack.WithoutContainers
+				})
+				if restored != tc.wantStack {
+					t.Errorf("stacks = %+v, want the recorded stack = %t", stacks, tc.wantStack)
+				}
+			}
+		})
+	}
+}
+
+// incompleteVolumesClient lists volumes like a daemon with a volume driver that does not respond.
+type incompleteVolumesClient struct {
+	client.APIClient
+}
+
+func (c incompleteVolumesClient) VolumeList(ctx context.Context, options client.VolumeListOptions) (client.VolumeListResult, error) {
+	result, err := c.APIClient.VolumeList(ctx, options)
+	result.Warnings = append(result.Warnings, "driver does not respond")
+
+	return result, err
+}
+
+// listCountingClient counts how often the networks and volumes are listed.
+type listCountingClient struct {
+	client.APIClient
+	networks, volumes int
+}
+
+func (c *listCountingClient) NetworkList(ctx context.Context, options client.NetworkListOptions) (client.NetworkListResult, error) {
+	c.networks++
+
+	return c.APIClient.NetworkList(ctx, options)
+}
+
+func (c *listCountingClient) VolumeList(ctx context.Context, options client.VolumeListOptions) (client.VolumeListResult, error) {
+	c.volumes++
+
+	return c.APIClient.VolumeList(ctx, options)
+}
+
+// The startup does not wait long for the recovery, so the number of requests must not depend on the number of stacks.
+func TestListDeployedStacksListsResourcesOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name              string
+		withoutContainers *ComposeResources
+		wantStacks        int
+		wantLists         int
+	}{
+		{name: "stacks without containers", withoutContainers: &ComposeResources{Networks: []string{"shared"}}, wantStacks: 3, wantLists: 1},
+		{name: "removed stacks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			records := NewDeploymentRecords(t.TempDir())
+
+			for _, stack := range []string{"a", "b", "c"} {
+				labels := deployedStackLabels(stack, "web", recordTestNewer, "new")
+				if err := records.save(recordTestRepository, "", stack, labels, tc.withoutContainers); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			counting := &listCountingClient{
+				APIClient: newDeployedStacksTestCli(t, nil, nil, ComposeResources{Networks: []string{"shared"}}).Client(),
+			}
+
+			stacks, err := ListDeployedStacks(t.Context(), ContextClient{Name: "default", Cli: deployedStacksTestCli{client: counting}}, records)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(stacks) != tc.wantStacks || counting.networks != tc.wantLists || counting.volumes != tc.wantLists {
+				t.Errorf("%d stacks with %d network and %d volume lists, want %d stacks with %d each",
+					len(stacks), counting.networks, counting.volumes, tc.wantStacks, tc.wantLists)
+			}
+		})
+	}
+}
+
+func TestDeploymentRecordWithoutContainers(t *testing.T) {
+	t.Parallel()
+
+	records := NewDeploymentRecords(t.TempDir())
+	labels := deployedStackLabels("app", "web", recordTestNewer, "new")
+
+	save := func(withoutContainers *ComposeResources) string {
+		t.Helper()
+
+		if err := records.save(recordTestRepository, "", "app", labels, withoutContainers); err != nil {
+			t.Fatal(err)
+		}
+
+		content, err := os.ReadFile(records.path("", "app"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		record, ok := records.load("", "app")
+		if !ok || (record.WithoutContainers != nil) != (withoutContainers != nil) || record.Version != 1 {
+			t.Fatalf("record = %+v, %t, want version 1 and without containers = %+v", record, ok, withoutContainers)
+		}
+
+		return string(content)
+	}
+
+	// A stack can also have no networks and volumes, for example if it only uses external ones.
+	for _, resources := range []ComposeResources{{}, {Networks: []string{"app_default"}}} {
+		if content := save(&resources); !strings.Contains(content, `"without_containers":{`) {
+			t.Errorf("record = %s, want the without_containers field", content)
+		}
+	}
+
+	// A record of a stack with containers has the same content as in versions without the field.
+	if content := save(nil); strings.Contains(content, "without_containers") {
+		t.Errorf("record = %s, want no without_containers field", content)
 	}
 }
 
@@ -436,7 +685,7 @@ func TestRemoveUnchangedDeploymentRecord(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"))
+	err = records.saveLocked(recordTestRepository, "", "app", deployedStackLabels("app", "web", recordTestNewer, "new"), nil)
 
 	if err = errors.Join(err, unix.Flock(int(lockFile.Fd()), unix.LOCK_UN), <-done); err != nil {
 		t.Fatal(err)
@@ -472,7 +721,7 @@ func TestDeploymentRecordsRequireLock(t *testing.T) {
 
 	for name, change := range map[string]func(DeploymentRecords, map[string]string) error{
 		"save": func(r DeploymentRecords, labels map[string]string) error {
-			return r.save(recordTestRepository, "", "app", labels)
+			return r.save(recordTestRepository, "", "app", labels, nil)
 		},
 		"confirm": func(r DeploymentRecords, labels map[string]string) error {
 			return r.ConfirmDeployment(recordTestRepository, "", "app", LatestServiceStatus{
@@ -651,7 +900,7 @@ func TestSelfUpdateRestoresStatusOfDeploymentRepository(t *testing.T) {
 
 			records := NewDeploymentRecords(t.TempDir())
 			if tc.recorded != "" {
-				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old")); err != nil {
+				if err := records.save(tc.recorded, "", stack, deployedStackLabels(stack, "app", recordTestOlder, "old"), nil); err != nil {
 					t.Fatal(err)
 				}
 			}

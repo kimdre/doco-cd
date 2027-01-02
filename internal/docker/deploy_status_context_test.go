@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -61,5 +62,39 @@ func TestGetLatestServiceStatusUsesContextCache(t *testing.T) {
 	status = getLatestServiceStatus(cache, services, "github.com/owner/repo", "host-a", "app")
 	if got := status.GetDeploymentComposeHash(); got != "hash-a" {
 		t.Errorf("host-a compose hash = %q, want cached %q", got, "hash-a")
+	}
+}
+
+// A stack without containers leaves nothing that shows the previous deployment mode. The status must not make the stack
+// look unchanged in the other mode, but the commit is still needed to detect stale runs.
+func TestGetLatestDeployStatusChecksDeploymentMode(t *testing.T) {
+	t.Parallel()
+
+	const repo = "example.com/owner/deployment-mode"
+
+	dockerClient := newDeployedStacksTestCli(t, nil, nil).Client()
+
+	for _, deployedInSwarmMode := range []bool{false, true} {
+		stack := "app-" + strconv.FormatBool(deployedInSwarmMode)
+
+		setDeployStatusToCache(repo, "", stack, deployStatus{CommitSHA: "commit", ComposeHash: "hash", SwarmMode: deployedInSwarmMode})
+		t.Cleanup(func() { deployStatusCache.Delete(getDeployStatusCacheKey(repo, "", stack)) })
+
+		for _, swarmMode := range []bool{false, true} {
+			status, err := GetLatestDeployStatus(t.Context(), dockerClient, swarmMode, repo, "", stack)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := ""
+			if swarmMode == deployedInSwarmMode {
+				want = "hash"
+			}
+
+			if got := status.GetDeploymentComposeHash(); got != want || status.GetDeploymentCommitSHA() != "commit" {
+				t.Errorf("deployed in Swarm mode = %t, run in Swarm mode = %t: commit %q with hash %q, want commit with hash %q",
+					deployedInSwarmMode, swarmMode, status.GetDeploymentCommitSHA(), got, want)
+			}
+		}
 	}
 }

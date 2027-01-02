@@ -70,6 +70,7 @@ state shared by parallel tests:
 | Swarm job skip        | Explicit and discovered polls skip a restart-mode Swarm job service at 0 replicas and after a run, and redeploy other replica counts |
 | Swarm memory secrets  | Swarm secret from a SOPS-encrypted dotenv variable and inline config content, rotated on value change with old revisions pruned  |
 | Swarm shared objects  | Two stacks share a labeled memory secret and config, one stack rotates its value, and destroy releases owners until the last one removes them |
+| Scale zero restart    | A stack with only `scale: 0` services is not deployed again after a restart, unlike a stack whose containers were removed         |
 | Self-update scale-out | Bootstrap adoption and labels, followed by healthy overlap and handover                                                           |
 | API key roles         | REST and MCP role presets and explicit permissions for Compose and isolated Swarm, including control and removal                   |
 | API key migration     | Failed-upgrade rollback and self-update from a pinned legacy release to the working tree and back, checking configuration and access |

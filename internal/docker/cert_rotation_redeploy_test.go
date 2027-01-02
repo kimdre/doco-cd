@@ -139,7 +139,7 @@ func TestRotateProjectCertificates_PauseAdmissionUsesLastDeployment(t *testing.T
 			containers := []container.Summary{{Labels: previous}}
 
 			if recorded {
-				if err := NewDeploymentRecords(dataMountPath).save(recordTestRepository, "", stackName, latest); err != nil {
+				if err := NewDeploymentRecords(dataMountPath).save(recordTestRepository, "", stackName, latest, nil); err != nil {
 					t.Fatal(err)
 				}
 			} else {

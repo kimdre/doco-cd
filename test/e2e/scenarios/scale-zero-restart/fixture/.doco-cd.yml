@@ -1,0 +1,9 @@
+name: e2e-scale-zero-restart
+working_dir: parked
+swarm:
+  enabled: false
+---
+name: e2e-scale-zero-restart-removed
+working_dir: removed
+swarm:
+  enabled: false

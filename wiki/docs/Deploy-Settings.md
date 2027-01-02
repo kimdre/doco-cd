@@ -820,6 +820,8 @@ doco-cd reads the deployed revision from the labels of the containers and servic
 from the source files in the [data mount](App-Settings.md#storage-settings). It does not fetch the source.
 In Docker Standalone, unchanged containers keep the labels of an older deployment. Therefore, doco-cd also stores the labels of
 the last successful deployment of each stack in the `deployment-records` directory of the data mount.
+These labels also describe stacks without containers because all their services have `scale: 0`. After a restart, doco-cd does not
+deploy such a stack again until it changes or one of its networks or volumes is missing.
 Recreating a project through the [API](Endpoints/REST-API.md) and renewing certificates also use these stored labels.
 Until the next deployment, reconciliation restores only the deployed revision, never a newer one.
 

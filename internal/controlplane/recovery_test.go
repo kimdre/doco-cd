@@ -137,6 +137,60 @@ func TestRecoveryRegisterSkipsFailures(t *testing.T) {
 	}
 }
 
+// A stack without containers has nothing to reconcile, and its source files can already be removed.
+// The startup continues before an unreachable context times out, so its status must not wait for the other contexts.
+func TestRecoveryRegisterRestoresStacksWithoutContainers(t *testing.T) {
+	t.Parallel()
+
+	recovery, jobs := newTestRecovery(t, nil, fakeContextLister{names: []string{"", "slow"}, unreachable: "none"})
+
+	restored := make(chan string, 1)
+	recovery.restoreStatus = func(stack docker.DeployedStack) { restored <- stack.Name }
+
+	release := make(chan struct{})
+
+	recovery.listStacks = func(_ context.Context, client docker.ContextClient) ([]docker.DeployedStack, error) {
+		if client.Name == "slow" {
+			<-release
+
+			return nil, errors.New("list failed")
+		}
+
+		return []docker.DeployedStack{{Name: "parked", SourceURL: recoveryTestURL, Confirmed: true, WithoutContainers: true}}, nil
+	}
+	recovery.loadSource = func(_ context.Context, stack docker.DeployedStack, _ []*deploy.Config,
+		_ docker.ScheduledComposeOptions,
+	) (docker.DeployedStackSource, error) {
+		t.Errorf("loaded the source of %s", stack.Name)
+
+		return docker.DeployedStackSource{}, errors.New("no artifact")
+	}
+
+	finished := make(chan struct{})
+
+	go func() {
+		defer close(finished)
+
+		recovery.register(t.Context())
+	}()
+
+	select {
+	case name := <-restored:
+		if name != "parked" {
+			t.Errorf("restored %s, want parked", name)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the status was not restored while another context was slow")
+	}
+
+	close(release)
+	<-finished
+
+	if len(jobs.stacks) != 0 {
+		t.Fatalf("recovered %+v, want no stack", jobs.stacks)
+	}
+}
+
 func TestRecoveryDeployRequest(t *testing.T) {
 	t.Parallel()
 

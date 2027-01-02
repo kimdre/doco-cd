@@ -10,10 +10,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/client"
 
+	"github.com/kimdre/doco-cd/internal/common/types/set"
 	"github.com/kimdre/doco-cd/internal/config"
 	"github.com/kimdre/doco-cd/internal/config/app"
 	"github.com/kimdre/doco-cd/internal/config/deploy"
@@ -51,6 +53,9 @@ type DeployedStack struct {
 	// Confirmed is set if CommitSHA is known to be the last deployed revision. Otherwise, it comes from the labels of
 	// Compose containers, which can be older, see DeploymentRecord.
 	Confirmed bool
+	// WithoutContainers is set if the stack has no containers because all its services are scaled to zero. Only its
+	// deployment record describes it, and there is nothing to reconcile.
+	WithoutContainers bool
 
 	// record is the deployment record that confirmed the revision.
 	record         *DeploymentRecord
@@ -75,7 +80,8 @@ type DeployedStackSource struct {
 
 // ListDeployedStacks returns the stacks that doco-cd deployed to one Docker context.
 // A Swarm manager can also run Compose projects, so both kinds are listed there.
-// It removes the deployment records of stacks that no longer have containers.
+// It removes the deployment records of stacks that no longer have containers, unless all their services are scaled to
+// zero and their networks and volumes still exist.
 func ListDeployedStacks(ctx context.Context, contextClient ContextClient, records DeploymentRecords) ([]DeployedStack, error) {
 	// List the records first. A stack that is deployed for the first time in the meantime then keeps its record.
 	recorded, err := records.List(contextClient.Name)
@@ -132,9 +138,42 @@ func ListDeployedStacks(ctx context.Context, contextClient ContextClient, record
 		}
 	}
 
+	// The startup does not wait long for the recovery, so all stacks share one list.
+	listResources := sync.OnceValues(func() (existingResources, error) {
+		existing, err := listExistingResources(ctx, apiClient)
+		if err != nil {
+			slog.Default().Warn("failed to check the networks and volumes of stacks without containers, they are deployed again",
+				logger.ErrAttr(err))
+		}
+
+		if len(existing.volumeWarnings) > 0 {
+			slog.Default().Warn("the list of volumes is incomplete, stacks without containers are deployed again if one of their volumes is not listed",
+				slog.Any("warnings", existing.volumeWarnings))
+		}
+
+		return existing, err
+	})
+
 	for _, record := range recorded {
 		if collector.applyRecord(record) {
 			continue
+		}
+
+		if collector.mayHaveNoContainers(record) {
+			existing, err := listResources()
+			if err != nil {
+				continue
+			}
+
+			hasNetworks, hasVolumes := existing.contain(*record.WithoutContainers)
+			if hasNetworks && hasVolumes && collector.addWithoutContainers(record) {
+				continue
+			}
+
+			// A volume that is not in an incomplete list can still exist.
+			if hasNetworks && !hasVolumes && len(existing.volumeWarnings) > 0 {
+				continue
+			}
 		}
 
 		if err = records.removeUnchanged(record); err != nil {
@@ -200,6 +239,71 @@ func (c *deployedStackCollector) applyRecord(record DeploymentRecord) bool {
 	c.stacks[key] = stack
 
 	return true
+}
+
+// mayHaveNoContainers reports whether the recorded deployment created no containers. The record is outdated if the stack
+// now runs as Swarm services.
+func (c *deployedStackCollector) mayHaveNoContainers(record DeploymentRecord) bool {
+	_, swarmStack := c.stacks[deployedStackKey(record.Stack, true)]
+
+	return record.WithoutContainers != nil && !swarmStack
+}
+
+// addWithoutContainers adds a stack that has no containers because its deployment creates none. It returns false if the
+// labels of the record are unusable.
+func (c *deployedStackCollector) addWithoutContainers(record DeploymentRecord) bool {
+	ref, err := composeScheduledServiceRefFromLabels(record.Labels)
+	if err != nil {
+		return false
+	}
+
+	stack := c.newStack(record.Labels, ref, false)
+	stack.Confirmed = true
+	stack.WithoutContainers = true
+	stack.record = &record
+	c.stacks[deployedStackKey(stack.Name, false)] = stack
+
+	return true
+}
+
+// existingResources are the names of all networks and volumes of a Docker context.
+type existingResources struct {
+	networks, volumes set.Set[string]
+	// volumeWarnings is set if Docker could not list all volumes, for example because a volume driver does not respond.
+	volumeWarnings []string
+}
+
+func listExistingResources(ctx context.Context, apiClient client.APIClient) (existingResources, error) {
+	networks, err := apiClient.NetworkList(ctx, client.NetworkListOptions{})
+	if err != nil {
+		return existingResources{}, fmt.Errorf("list networks: %w", err)
+	}
+
+	volumes, err := apiClient.VolumeList(ctx, client.VolumeListOptions{})
+	if err != nil {
+		return existingResources{}, fmt.Errorf("list volumes: %w", err)
+	}
+
+	existing := existingResources{networks: set.New[string](), volumes: set.New[string](), volumeWarnings: volumes.Warnings}
+
+	for _, network := range networks.Items {
+		existing.networks.Add(network.Name)
+	}
+
+	for _, volume := range volumes.Items {
+		existing.volumes.Add(volume.Name)
+	}
+
+	return existing, nil
+}
+
+// contain reports whether all networks and whether all volumes of a stack exist.
+func (r existingResources) contain(resources ComposeResources) (networks, volumes bool) {
+	missing := func(existing set.Set[string]) func(string) bool {
+		return func(name string) bool { return !existing.Contains(name) }
+	}
+
+	return !slices.ContainsFunc(resources.Networks, missing(r.networks)), !slices.ContainsFunc(resources.Volumes, missing(r.volumes))
 }
 
 func deployedStackKey(name string, swarmMode bool) string {

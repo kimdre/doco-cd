@@ -389,6 +389,7 @@ func (s *LockedStack) deploy(ctx context.Context, req DeployRequest) error {
 		deployStatus{
 			CommitSHA:   req.LatestCommit,
 			ComposeHash: projectHash,
+			SwarmMode:   req.SwarmMode,
 		},
 	)
 
