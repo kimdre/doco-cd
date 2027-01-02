@@ -324,8 +324,8 @@ func (m *Manager) deployWithContexts(ctx context.Context, req DeployRequest, con
 			}
 
 			// A waiting stack still needs drift recovery.
-			m.deployments.start(req.Repository.Name, dc.Context, dc.Name)
-			defer m.deployments.finish(req.Repository.Name, dc.Context, dc.Name)
+			m.deployments.start(dc.Context, dc.Name)
+			defer m.deployments.finish(dc.Context, dc.Name)
 
 			result := stackResult{config: dc, name: dc.Name, context: dc.Context}
 			result.appliedRevision, deployErr = m.handleOneDeploy(ctx, req, deployLog, entry.cli, entry.swarmMode, &result, gitChanges, gitAncestry, gate)

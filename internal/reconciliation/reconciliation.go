@@ -431,7 +431,7 @@ func (j *job) handleEvent(ctx context.Context, jobLog *slog.Logger, event events
 
 	// The deployment can finish before it sees the change behind this event, so the stack is checked again afterwards.
 	// This runs after the checks for intentional events, which need no further check.
-	if j.manager.deployments.isInProgress(j.info.Metadata.Repository, contextName, stackName) {
+	if j.manager.deployments.isInProgress(contextName, stackName) {
 		jobLog.Debug("suppressing reconciliation event while stack deployment is in progress",
 			slog.String("event", action),
 			slog.String("stack", stackName),
