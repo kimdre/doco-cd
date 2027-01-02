@@ -17,6 +17,7 @@ import (
 	opsdk "github.com/1password/onepassword-sdk-go"
 	"github.com/avast/retry-go/v5"
 	openbao "github.com/openbao/openbao/api/v2"
+	"github.com/scaleway/scaleway-sdk-go/scw"
 
 	secrettypes "github.com/kimdre/doco-cd/internal/secretprovider/types"
 )
@@ -57,6 +58,10 @@ func isRetryable(err error) bool {
 
 	if connectErr, ok := errors.AsType[*connectonepassword.Error](err); ok {
 		return isRetryableStatus(connectErr.StatusCode)
+	}
+
+	if scwErr, ok := errors.AsType[*scw.ResponseError](err); ok {
+		return isRetryableStatus(scwErr.StatusCode)
 	}
 
 	if _, ok := errors.AsType[*opsdk.RateLimitExceededError](err); ok {
