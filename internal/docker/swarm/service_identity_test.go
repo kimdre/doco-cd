@@ -399,7 +399,7 @@ func TestScaleServiceIdentityOnUpdateFailure(t *testing.T) {
 
 	cli := testServiceIdentityCLI(apiClient, io.Discard, io.Discard)
 
-	err := ScaleService(t.Context(), cli, "stack_api", 2, false, false)
+	_, err := ScaleService(t.Context(), cli, "stack_api", 2, false, false)
 	if !errors.Is(err, updateErr) || !strings.Contains(err.Error(), "stack_api (id=full-service-id)") {
 		t.Fatalf("ScaleService() error = %v, want name, ID and wrapped daemon error", err)
 	}

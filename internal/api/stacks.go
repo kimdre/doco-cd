@@ -15,6 +15,29 @@ import (
 	"github.com/kimdre/doco-cd/internal/restapi"
 )
 
+// isValidStackActionRequest reports whether StackActionApiHandler accepts the method and the parameters of a request.
+func isValidStackActionRequest(r *http.Request, action string) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+
+	if action != "scale" {
+		return true
+	}
+
+	query := r.URL.Query()
+
+	if wait := query.Get("wait"); wait != "" {
+		if _, err := strconv.ParseBool(wait); err != nil {
+			return false
+		}
+	}
+
+	replicas, err := strconv.Atoi(query.Get("replicas"))
+
+	return err == nil && replicas >= 0
+}
+
 // StackActionApiHandler applies an action to matching services in a Swarm stack.
 func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -60,8 +83,9 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 
 	jobLog = jobLog.With(slog.String("context", contextName))
 
-	services, err := controlplane.GetStackServices(ctx, dockerCli, stackName)
-	if err != nil {
+	// A running deployment can still create a missing stack, so a valid request waits for it and looks up the stack again.
+	_, err = controlplane.GetStackServices(ctx, dockerCli, stackName)
+	if err != nil && (!errors.Is(err, controlplane.ErrStackNotFound) || !isValidStackActionRequest(r, action)) {
 		if errors.Is(err, controlplane.ErrStackNotFound) {
 			restapi.JSONError(w, "stack not found: "+stackName, "", jobID, http.StatusNotFound)
 
@@ -105,8 +129,14 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	results, err := controlplane.RunStackActionOnServices(ctx, dockerCli, services, stackName, action, serviceName, replicas, waitForServices, jobLog)
+	results, err := controlplane.RunStackAction(ctx, dockerCli, contextName, stackName, action, serviceName, replicas, waitForServices, jobLog)
 	if err != nil {
+		if errors.Is(err, controlplane.ErrStackNotFound) {
+			restapi.JSONError(w, "stack not found: "+stackName, "", jobID, http.StatusNotFound)
+
+			return
+		}
+
 		if _, ok := errors.AsType[*controlplane.StackServiceNotFoundError](err); ok {
 			restapi.JSONError(w, err.Error(), "", jobID, http.StatusNotFound)
 
@@ -135,7 +165,7 @@ func (h *Handler) StackActionApiHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// runStackActionOnServices returns errNoApplicableStackServices when nothing
+	// RunStackAction returns ErrNoApplicableStackServices when nothing
 	// succeeded, so at least one service succeeded on this path.
 	switch action {
 	case "scale":
@@ -234,7 +264,7 @@ func (h *Handler) StackApiHandler(w http.ResponseWriter, r *http.Request) {
 
 		restapi.JSONResponse(w, services, jobID, http.StatusOK)
 	case http.MethodDelete:
-		err := controlplane.RemoveStack(ctx, dockerCli, stackName, jobLog)
+		err := controlplane.RemoveStack(ctx, dockerCli, contextName, stackName, jobLog)
 		if err != nil {
 			errMsg := "failed to remove stack: " + stackName
 			jobLog.With(logger.ErrAttr(err), slog.String("stack", stackName)).Error("failed to remove stack")

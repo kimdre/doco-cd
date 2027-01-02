@@ -244,7 +244,7 @@ func (h *Handler) destroyProject(
 		return nil, destroyProjectOutput{}, err
 	}
 
-	result, err := controlplane.DestroyProject(ctx, contextClient.Cli, projectName, timeout, removeVolumes, removeImages, jobLog)
+	result, err := controlplane.DestroyProject(ctx, contextClient.Cli, docker.NormalizeContextName(input.Context), projectName, timeout, removeVolumes, removeImages, jobLog)
 	if err != nil {
 		return nil, destroyProjectOutput{}, err
 	}

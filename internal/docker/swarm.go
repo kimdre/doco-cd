@@ -914,7 +914,9 @@ func RestartScheduledSwarmService(ctx context.Context, dockerCLI command.Cli, se
 
 	if svc.Spec.Mode.Replicated != nil {
 		replicas := scheduledRestartReplicas(svc.Spec)
-		return swarmInternal.ScaleService(ctx, dockerCLI, serviceName, replicas, false, true)
+		_, err = swarmInternal.ScaleService(ctx, dockerCLI, serviceName, replicas, false, true)
+
+		return err
 	}
 
 	return RestartService(ctx, apiClient, serviceName)
@@ -1025,7 +1027,7 @@ func StopSwarmService(ctx context.Context, dockerCLI command.Cli, serviceName st
 	}
 
 	// Scale to 0.
-	if err := swarmInternal.ScaleService(ctx, dockerCLI, serviceName, 0, false, false); err != nil {
+	if _, err := swarmInternal.ScaleService(ctx, dockerCLI, serviceName, 0, false, false); err != nil {
 		return 0, fmt.Errorf("scale to 0: %w", err)
 	}
 
@@ -1118,7 +1120,7 @@ func StartSwarmService(ctx context.Context, dockerCLI command.Cli, serviceName s
 		return nil
 	}
 
-	if err := swarmInternal.ScaleService(ctx, dockerCLI, serviceName, replicas, false, false); err != nil {
+	if _, err := swarmInternal.ScaleService(ctx, dockerCLI, serviceName, replicas, false, false); err != nil {
 		return fmt.Errorf("scale back to %d: %w", replicas, err)
 	}
 

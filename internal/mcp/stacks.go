@@ -11,6 +11,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kimdre/doco-cd/internal/controlplane"
+	"github.com/kimdre/doco-cd/internal/docker"
 	"github.com/kimdre/doco-cd/internal/docker/swarm"
 	"github.com/kimdre/doco-cd/internal/restapi"
 )
@@ -190,6 +191,7 @@ func (h *Handler) controlStack(
 	results, err := controlplane.RunStackAction(
 		ctx,
 		contextClient.Cli,
+		docker.NormalizeContextName(input.Context),
 		stackName,
 		input.Action,
 		strings.TrimSpace(input.Service),
@@ -233,7 +235,7 @@ func (h *Handler) removeStack(
 	}
 
 	jobLog := h.log.With(slog.String("mcp_tool", "remove_stack"))
-	if err := controlplane.RemoveStack(ctx, contextClient.Cli, stackName, jobLog); err != nil {
+	if err := controlplane.RemoveStack(ctx, contextClient.Cli, docker.NormalizeContextName(input.Context), stackName, jobLog); err != nil {
 		return nil, removeStackOutput{}, fmt.Errorf("failed to remove stack: %s: %w", stackName, err)
 	}
 
